@@ -111,6 +111,25 @@ TEST_CASE("Truncated packet is rejected", "[protocol.robustness]")
     REQUIRE(acceptedTruncations == 0);
 }
 
+TEST_CASE("A zero-bit read limit hides the backing buffer", "[protocol.readlimit]")
+{
+    Buffer buffer(16);
+    Buffer::Reader reader(&buffer);
+    const uint64_t originalLimit = ReaderTotalBits(reader);
+
+    {
+        const ReadLimitScope outer(8);
+        REQUIRE(HasRemainingBits(reader, 8));
+        {
+            const ReadLimitScope empty(0);
+            REQUIRE(ReaderTotalBits(reader) == 0);
+            REQUIRE_FALSE(HasRemainingBits(reader, 1));
+        }
+        REQUIRE(ReaderTotalBits(reader) == 8);
+    }
+    REQUIRE(ReaderTotalBits(reader) == originalLimit);
+}
+
 TEST_CASE("Bounded string reader matches the library wire format", "[protocol.robustness]")
 {
     for (const char* text : {"", "a", "Hello", "a longer string with spaces and 123"})

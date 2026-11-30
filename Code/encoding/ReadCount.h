@@ -5,13 +5,14 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 
 // Strict decoding (EVB-NET-01 N2). The TiltedCore reader has no persistent failure state: a ReadBits that does not fit
 // returns false, writes 0 and does NOT advance, so a truncated packet decodes as zeroed fields. The factories therefore
 // decode from a zero-padded copy and reject the message when the reader moved past the REAL end of the payload (see
 // StrictExtract in the message factories). While that is happening the true payload size is published here, so the
 // bounded readers and HasRemainingBits keep seeing the real size instead of the padded one.
-inline thread_local uint64_t t_readLimitBits = 0;
+inline thread_local std::optional<uint64_t> t_readLimitBits;
 
 // Set by any decoder that detects an impossible claim (a count or length larger than the data left). A valid packet never
 // triggers it; DecodeStrict turns it into a rejection instead of letting the claim be silently clamped.
@@ -33,13 +34,13 @@ struct ReadLimitScope
     ReadLimitScope& operator=(const ReadLimitScope&) = delete;
 
 private:
-    uint64_t m_previous;
+    std::optional<uint64_t> m_previous;
 };
 
 // Total number of readable bits of the payload being decoded.
 [[nodiscard]] inline uint64_t ReaderTotalBits(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    return t_readLimitBits != 0 ? t_readLimitBits : static_cast<uint64_t>(aReader.GetBuffer()->GetSize()) * 8u;
+    return t_readLimitBits.value_or(static_cast<uint64_t>(aReader.GetBuffer()->GetSize()) * 8u);
 }
 
 // Decodes one message through aDecode(reader) from a zero-padded copy of the unread payload and returns true only if the
@@ -134,7 +135,10 @@ template <typename TDecode> [[nodiscard]] bool DecodeStrict(TiltedPhoques::Buffe
     uint8_t scratch = 0;
     uint8_t* const pDestination = result.empty() ? &scratch : reinterpret_cast<uint8_t*>(result.data());
     if (!aReader.ReadBytes(pDestination, static_cast<size_t>(cLength)))
+    {
+        NoteReadViolation();
         result.clear();
+    }
     return result;
 }
 
