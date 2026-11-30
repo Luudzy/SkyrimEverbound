@@ -169,14 +169,14 @@ void PlayerService::OnPlayerRespawnRequest(const PacketEvent<PlayerRespawnReques
             auto& inventoryComponent = view.get<InventoryComponent>(*it);
 
             GameId goldId(0, 0xF);
-            int32_t goldCount = inventoryComponent.Content.GetEntryCountById(goldId);
+            int32_t goldCount = inventoryComponent.GetContent().GetEntryCountById(goldId);
             int32_t goldToRemove = static_cast<int32_t>(goldCount * goldLossFactor);
 
             Inventory::Entry entry{};
             entry.BaseId = goldId;
             entry.Count = -goldToRemove;
 
-            inventoryComponent.Content.AddOrRemoveEntry(entry);
+            inventoryComponent.ApplyDelta(entry);
 
             NotifyInventoryChanges notifyInventoryChanges{};
             notifyInventoryChanges.ServerId = World::ToInteger(*character);

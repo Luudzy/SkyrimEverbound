@@ -52,3 +52,5 @@ Em v3, InventoryService atualiza InventoryComponent antes de encaminhar os delta
 - Usar capacidade negociada para o novo contrato e atualizar o par cliente/servidor. O v3 mantém sua política atual até o v4 ser implementado e testado. O número de protocolo continua em 3 enquanto esta proposta estiver em revisão.
 
 Critérios offline: fase de transferência sem perder a última revisão, resposta atrasada, lacuna provocada por supressão de delta, remoção e reutilização de entidade, envio duplicado, overflow e tentativas limitadas. Critérios em jogo: validar equipamento em duas mãos, inventário em carregamento, saída e reentrada na área e conservação de itens entre dois clientes.
+
+O servidor já mantém um contador interno em InventoryComponent. Inicialização, substituição canônica, deltas aceitos com contagem diferente de zero e atualizações aceitas de equipamento avançam a revisão. Ela aparece no log trace do snapshot de transferência e ainda não é transmitida. O replay v3 continua sendo o melhor esforço disponível após overflow até existir uma resposta autoritativa.

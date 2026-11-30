@@ -85,7 +85,7 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
             objectData.CurrentLockData = objectComponent.CurrentLockData;
 
             auto& inventoryComponent = view.get<InventoryComponent>(*iter);
-            objectData.CurrentInventory = inventoryComponent.Content;
+            objectData.CurrentInventory = inventoryComponent.GetContent();
 
             objectData.IsSenderFirst = false;
 
@@ -102,7 +102,7 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
 
             m_world.emplace<CellIdComponent>(cEntity, object.CellId, object.WorldSpaceId, object.CurrentCoords);
             auto& inventoryComp = m_world.emplace<InventoryComponent>(cEntity);
-            inventoryComp.Content = object.CurrentInventory;
+            inventoryComp.Replace(object.CurrentInventory);
 
             ObjectData objectData;
             objectData.Id = object.Id;

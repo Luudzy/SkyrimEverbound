@@ -100,7 +100,7 @@ void CharacterService::Serialize(World& aRegistry, entt::entity aEntity, Charact
     const auto* pInventoryComponent = aRegistry.try_get<InventoryComponent>(aEntity);
     if (pInventoryComponent)
     {
-        apSpawnRequest->InventoryContent = pInventoryComponent->Content;
+        apSpawnRequest->InventoryContent = pInventoryComponent->GetContent();
     }
 
     const auto* pActorValuesComponent = aRegistry.try_get<ActorValuesComponent>(aEntity);
@@ -305,7 +305,7 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                     movement.Rotation = {message.Rotation.x, 0.f, message.Rotation.y};
                     character.SetDead(message.CurrentActorData.IsDead);
                     character.SetWeaponDrawn(message.CurrentActorData.IsWeaponDrawn);
-                    questView.get<InventoryComponent>(cEntity).Content = message.CurrentActorData.InitialInventory;
+                    questView.get<InventoryComponent>(cEntity).Replace(message.CurrentActorData.InitialInventory);
                     questView.get<ActorValuesComponent>(cEntity).CurrentActorValues = message.CurrentActorData.InitialActorValues;
                     if (!sameOwner)
                         TransferOwnership(acMessage.pPlayer, cEntity, OwnershipTransferReason::Reclaim);
@@ -361,7 +361,7 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
             if (message.LeveledNpcPickId != GameId{})
                 character.LeveledNpcPickId = FormIdComponent(message.LeveledNpcPickId);
 
-            dynamicView.get<InventoryComponent>(cEntity).Content = message.CurrentActorData.InitialInventory;
+            dynamicView.get<InventoryComponent>(cEntity).Replace(message.CurrentActorData.InitialInventory);
             dynamicView.get<ActorValuesComponent>(cEntity).CurrentActorValues = message.CurrentActorData.InitialActorValues;
 
             // Hand the actor back to the client that holds the live reference; other clients receive the transfer.
@@ -869,7 +869,7 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     characterComponent.SetPlayerSummon(message.IsPlayerSummon);
 
     auto& inventoryComponent = m_world.emplace<InventoryComponent>(cEntity);
-    inventoryComponent.Content = message.CurrentActorData.InitialInventory;
+    inventoryComponent.Replace(message.CurrentActorData.InitialInventory);
 
     auto& actorValuesComponent = m_world.emplace<ActorValuesComponent>(cEntity);
     actorValuesComponent.CurrentActorValues = message.CurrentActorData.InitialActorValues;
@@ -918,7 +918,7 @@ void CharacterService::PopulateAssignmentResponse(const entt::entity aEntity, As
         aResponse.AllActorValues = pActorValuesComponent->CurrentActorValues;
 
     if (const auto* pInventoryComponent = m_world.try_get<InventoryComponent>(aEntity))
-        aResponse.CurrentInventory = pInventoryComponent->Content;
+        aResponse.CurrentInventory = pInventoryComponent->GetContent();
 
     if (const auto* pCharacterComponent = m_world.try_get<CharacterComponent>(aEntity))
     {
@@ -1118,7 +1118,8 @@ ActorData CharacterService::BuildActorData(const entt::entity acEntity) const no
     const auto* pInventoryComponent = m_world.try_get<InventoryComponent>(acEntity);
     if (pInventoryComponent)
     {
-        actorData.InitialInventory = pInventoryComponent->Content;
+        actorData.InitialInventory = pInventoryComponent->GetContent();
+        spdlog::trace("Built actor inventory snapshot for {:X} at revision {}", World::ToInteger(acEntity), pInventoryComponent->GetRevision());
     }
 
     actorData.IsDead = false;
