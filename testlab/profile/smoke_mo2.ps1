@@ -254,4 +254,5 @@ if ($PSBoundParameters.ContainsKey('ExpectedLauncherExitCode')) {
     if ($windows.Count -ne 0 -or $exitCodes.Count -ne 1 -or $exitCodes[0] -ne $ExpectedLauncherExitCode) { exit 1 }
     exit 0
 }
-if ($simultaneousWindows -lt $ClientCount) { exit 1 }
+if ($simultaneousWindows -lt $ClientCount -or $exitCodes.Count -ne $ClientCount) { exit 1 }
+if ($exitCodes | Where-Object { $_ -ne 0 }) { exit 1 }
