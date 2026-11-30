@@ -26,6 +26,7 @@
 #include <Games/ActorExtension.h>
 #include <Forms/TESNPC.h>
 #include <DefaultObjectManager.h>
+#include <DeferredEquipmentQueue.h>
 
 InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport) noexcept
     : m_world(aWorld)
@@ -241,13 +242,17 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
         // Equipping before the 3D exists is lost when the spawn snapshot is applied; replay it afterwards.
         // Bounded: a stuck 3D load must not grow the queue forever. The oldest change is dropped first; the snapshot the
         // server holds stays authoritative and is re-applied on the next reconciliation.
-        constexpr size_t cMaxDeferredEquipment = 64;
-        if (pWaiting->DeferredEquipment.size() >= cMaxDeferredEquipment)
+        // Equipment is persistent state: a later change of the same item/slot replaces the earlier one (coalescing), so only
+        // more than 64 DISTINCT pending changes overflow. Then the queue is cleared, never trimmed silently, and the actor is
+        // flagged so the loss is logged at replay time and an authoritative snapshot is needed (protocol v4 item).
+        constexpr size_t cMaxDistinctDeferredEquipment = 64;
+        const auto pushResult = DeferredEquipmentQueue::Push(pWaiting->DeferredEquipment, acMessage, cMaxDistinctDeferredEquipment);
+        if (pushResult == DeferredEquipmentQueue::PushResult::Overflow)
         {
-            spdlog::warn("[Deferred] equipment queue for actor {:X} is full ({}), dropping the oldest change", acMessage.ServerId, cMaxDeferredEquipment);
-            pWaiting->DeferredEquipment.erase(pWaiting->DeferredEquipment.begin());
+            pWaiting->DeferredEquipmentOverflowed = true;
+            spdlog::error("[Deferred] equipment queue for actor {:X} overflowed ({} distinct changes): cleared, an authoritative resync is required", acMessage.ServerId, cMaxDistinctDeferredEquipment);
+            return;
         }
-        pWaiting->DeferredEquipment.push_back(acMessage);
         spdlog::info("[Deferred] equipment change for actor {:X} queued until its 3D is ready (epoch {}, queued {})", acMessage.ServerId, acMessage.OwnershipEpoch, pWaiting->DeferredEquipment.size());
         return;
     }

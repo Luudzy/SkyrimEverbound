@@ -20,4 +20,8 @@ struct WaitingFor3D
     // is applied wholesale (RemoveAllItems + re-add) when the 3D appears, so anything applied earlier would be wiped.
     // Inventory deltas are folded into the snapshot; equipment is replayed after it, in arrival order.
     Vector<NotifyEquipmentChanges> DeferredEquipment{};
+
+    // Set when more distinct equipment changes than the bounded queue holds were pending: the queue was cleared and the
+    // actor's equipment may be stale until an authoritative snapshot is applied.
+    bool DeferredEquipmentOverflowed{false};
 };
