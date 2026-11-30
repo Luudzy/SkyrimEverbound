@@ -108,3 +108,14 @@ TEST_CASE("inventory.delta.fold: count arithmetic stays within the snapshot repr
     snapshot.AddOrRemoveEntry(MakeEntry(0x6000, cMin));
     REQUIRE(snapshot.Entries.empty());
 }
+
+TEST_CASE("inventory.delta.fold: a zero delta leaves the snapshot unchanged", "[inventory.delta]")
+{
+    Inventory snapshot;
+    snapshot.AddOrRemoveEntry(MakeEntry(0x7000, 5));
+    snapshot.AddOrRemoveEntry(MakeEntry(0x7000, 0));
+    snapshot.AddOrRemoveEntry(MakeEntry(0x7001, 0));
+
+    REQUIRE(snapshot.Entries.size() == 1);
+    REQUIRE(snapshot.Entries.front().Count == 5);
+}

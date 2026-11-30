@@ -149,6 +149,9 @@ int32_t Inventory::GetEntryCountById(GameId& aItemId) const noexcept
 // TODO: unit testing
 void Inventory::AddOrRemoveEntry(const Entry& acEntry) noexcept
 {
+    if (acEntry.Count == 0)
+        return;
+
     auto duplicate = std::find_if(Entries.begin(), Entries.end(), [&acEntry](const Entry& entry) { return entry.CanBeMerged(acEntry); });
 
     if (duplicate != Entries.end())
