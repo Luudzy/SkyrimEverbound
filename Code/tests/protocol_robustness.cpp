@@ -19,6 +19,7 @@
 #include <Messages/ClientMessageFactory.h>
 #include <Messages/ServerMessageFactory.h>
 #include <Messages/ActivateRequest.h>
+#include <Messages/AssignCharacterResponse.h>
 #include <ReadCount.h>
 #include <Protocol.h>
 
@@ -366,4 +367,48 @@ TEST_CASE("Protagonist mode survives login and live settings changes", "[protoco
     NotifySettingsChange update;
     update.Settings.Difficulty = 4;
     checkSettings(update);
+}
+
+TEST_CASE("Populated character inventory survives server message decoding", "[protocol.inventory]")
+{
+    AssignCharacterResponse snapshot;
+    snapshot.ServerId = 0x102304;
+    snapshot.OwnershipEpoch = 257;
+    auto& inventory = snapshot.CurrentInventory;
+    auto& weapon = inventory.Entries.emplace_back();
+    weapon.BaseId = GameId(1, 0x156);
+    weapon.Count = 1;
+    weapon.ExtraWornLeft = true;
+    weapon.ExtraEnchantId = GameId(2, 0x178);
+    weapon.ExtraEnchantCharge = 512;
+    weapon.EnchantData.IsWeapon = true;
+    weapon.EnchantData.Effects.push_back({12.5f, 3, 20, 8.0f, GameId(2, 0x179)});
+    auto& consumable = inventory.Entries.emplace_back();
+    consumable.BaseId = GameId(0, 0x201);
+    consumable.Count = 300;
+    inventory.CurrentMagicEquipment.RightHandSpell = GameId(3, 0x350);
+    inventory.CurrentMagicEquipment.Shout = GameId(0, 0x351);
+
+    Buffer buffer(1024);
+    Buffer::Writer writer(&buffer);
+    snapshot.Serialize(writer);
+    ViewBuffer packet(const_cast<uint8_t*>(buffer.GetData()), (writer.GetBitPosition() + 7) / 8);
+    Buffer::Reader reader(&packet);
+    const ServerMessageFactory factory;
+    auto decoded = factory.Extract(reader);
+    REQUIRE(decoded);
+    REQUIRE(decoded->GetOpcode() == AssignCharacterResponse::Opcode);
+    const auto& result = *static_cast<const AssignCharacterResponse*>(decoded.get());
+    CHECK(result == snapshot);
+
+    REQUIRE(result.CurrentInventory.Entries.size() == 2);
+    const auto& enchantment = result.CurrentInventory.Entries.front().EnchantData;
+    CHECK(enchantment.IsWeapon);
+    REQUIRE(enchantment.Effects.size() == 1);
+    const auto& effect = enchantment.Effects.front();
+    CHECK(effect.Magnitude == 12.5f);
+    CHECK(effect.Area == 3);
+    CHECK(effect.Duration == 20);
+    CHECK(effect.RawCost == 8.0f);
+    CHECK(effect.EffectId == GameId(2, 0x179));
 }
