@@ -225,7 +225,7 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
 
 void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& acMessage) noexcept
 {
-    auto view = m_world.view<RemoteComponent, FormIdComponent>(entt::exclude<LocalComponent>);
+    auto view = m_world.view<RemoteComponent>(entt::exclude<LocalComponent>);
     const auto it = std::find_if(view.begin(), view.end(), [view, &acMessage](const entt::entity aEntity)
     {
         const auto& remoteComponent = view.get<RemoteComponent>(aEntity);
@@ -240,8 +240,6 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
     if (auto* pWaiting = m_world.try_get<WaitingFor3D>(*it))
     {
         // Equipping before the 3D exists is lost when the spawn snapshot is applied; replay it afterwards.
-        // Bounded: a stuck 3D load must not grow the queue forever. The oldest change is dropped first; the snapshot the
-        // server holds stays authoritative and is re-applied on the next reconciliation.
         // Equipment is persistent state: a later change of the same item/slot replaces the earlier one (coalescing), so only
         // more than 64 DISTINCT pending changes overflow. Then the queue is cleared, never trimmed silently, and the actor is
         // flagged so the loss is logged at replay time and an authoritative snapshot is needed (protocol v4 item).
@@ -257,7 +255,11 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
         return;
     }
 
-    Actor* pActor = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(*it).Id));
+    const auto* pFormId = m_world.try_get<FormIdComponent>(*it);
+    if (!pFormId)
+        return;
+
+    Actor* pActor = Cast<Actor>(TESForm::GetById(pFormId->Id));
     if (!pActor)
         return;
 
