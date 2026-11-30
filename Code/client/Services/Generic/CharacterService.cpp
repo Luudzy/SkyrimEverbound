@@ -2080,9 +2080,10 @@ void CharacterService::RunRemoteUpdates() noexcept
         Vector<NotifyEquipmentChanges> deferredEquipment;
         if (auto* pWaiting = m_world.try_get<WaitingFor3D>(entity))
         {
-            deferredEquipment = std::move(pWaiting->DeferredEquipment);
             if (pWaiting->DeferredEquipmentOverflowed)
                 spdlog::error("[Deferred] actor {:X} became ready after its equipment queue overflowed: equipment may be stale until the next authoritative snapshot", m_world.get<FormIdComponent>(entity).Id);
+            else
+                deferredEquipment = std::move(pWaiting->DeferredEquipment);
         }
 
         m_world.remove<WaitingFor3D>(entity);

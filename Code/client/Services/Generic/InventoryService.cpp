@@ -245,6 +245,9 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
         // Equipment is persistent state: a later change of the same item/slot replaces the earlier one (coalescing), so only
         // more than 64 DISTINCT pending changes overflow. Then the queue is cleared, never trimmed silently, and the actor is
         // flagged so the loss is logged at replay time and an authoritative snapshot is needed (protocol v4 item).
+        if (pWaiting->DeferredEquipmentOverflowed)
+            return;
+
         constexpr size_t cMaxDistinctDeferredEquipment = 64;
         const auto pushResult = DeferredEquipmentQueue::Push(pWaiting->DeferredEquipment, acMessage, cMaxDistinctDeferredEquipment);
         if (pushResult == DeferredEquipmentQueue::PushResult::Overflow)
