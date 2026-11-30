@@ -1,5 +1,6 @@
 
 #include <Services/TransportService.h>
+#include <Protocol.h>
 
 #include <Events/ConnectedEvent.h>
 #include <Events/ConnectionErrorEvent.h>
@@ -112,6 +113,8 @@ void TransportService::OnConsume(const void* apData, uint32_t aSize)
 
 void TransportService::OnConnected()
 {
+    m_negotiatedCapabilities = 0;
+
     AuthenticationRequest request{};
     request.Version = BUILD_COMMIT;
     request.SKSEActive = IsScriptExtenderLoaded();
@@ -181,6 +184,7 @@ void TransportService::OnDisconnected(EDisconnectReason aReason)
 {
     m_connected = false;
 
+    m_negotiatedCapabilities = 0;
     spdlog::warn("Disconnected from server {}", aReason);
 
     m_dispatcher.trigger(DisconnectedEvent());
@@ -215,9 +219,11 @@ void TransportService::HandleDisconnected(const DisconnectedEvent& acEvent) noex
 
 void TransportService::HandleAuthenticationResponse(const AuthenticationResponse& acMessage) noexcept
 {
+    m_negotiatedCapabilities = 0;
     using AR = AuthenticationResponse::ResponseType;
     if (acMessage.Type == AR::kAccepted)
     {
+        m_negotiatedCapabilities = acMessage.Capabilities & kProtocolCapabilities;
         m_connected = true;
 
         m_world.SetServerSettings(acMessage.Settings);

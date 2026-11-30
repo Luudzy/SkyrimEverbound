@@ -34,6 +34,7 @@ struct TransportService : Client
     void OnUpdate() override;
 
     [[nodiscard]] bool IsOnline() const noexcept { return m_connected; }
+    [[nodiscard]] uint64_t GetCapabilities() const noexcept { return m_negotiatedCapabilities; }
     void SetServerPassword(const std::string& acPassword) noexcept { m_serverPassword = acPassword; }
     const uint32_t& GetLocalPlayerId() const noexcept { return m_localPlayerId; }
 
@@ -61,6 +62,7 @@ private:
     bool m_connected{false};
     String m_serverPassword{};
     uint32_t m_localPlayerId{0};
+    uint64_t m_negotiatedCapabilities{0};
     double m_lastPollTime{};
 
     entt::scoped_connection m_updateConnection;
