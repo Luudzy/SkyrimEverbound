@@ -76,6 +76,11 @@ private:
                 break;
             }
         }
+        const auto [remaining, remainingEnd] = m_byForm.equal_range(binding->second.FormId);
+        // A binding that becomes unique again must not revive jobs captured before the ambiguity.
+        if (remaining != remainingEnd && std::next(remaining) == remainingEnd)
+            m_byEntity.find(remaining->second)->second.Revision = ++m_revision;
+
         m_byEntity.erase(binding);
     }
 

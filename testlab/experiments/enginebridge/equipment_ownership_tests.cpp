@@ -49,6 +49,22 @@ void TestCaptureAndHandoff()
     Require(!bindings.IsCurrent(*updated), "A republished identity revived a queued event");
 }
 
+void TestAmbiguityDoesNotReviveCapturedWork()
+{
+    EquipmentOwnership bindings;
+    bindings.Publish(1, 44, 100, 8);
+    const auto before = bindings.Capture(44);
+    Require(before.has_value(), "Initial capture missing");
+
+    bindings.Publish(2, 44, 200, 4);
+    Require(!bindings.IsCurrent(*before), "Ambiguous actor accepted stale work");
+    bindings.Revoke(2);
+
+    Require(!bindings.IsCurrent(*before), "Resolving ambiguity revived an earlier capture");
+    const auto after = bindings.Capture(44);
+    Require(after && after->EntityId == 1 && bindings.IsCurrent(*after), "Unique binding did not recover");
+}
+
 void TestBindingReplacementAndAmbiguity()
 {
     EquipmentOwnership bindings;
@@ -71,5 +87,6 @@ int main()
 {
     TestCaptureAndHandoff();
     TestBindingReplacementAndAmbiguity();
+    TestAmbiguityDoesNotReviveCapturedWork();
     return 0;
 }
