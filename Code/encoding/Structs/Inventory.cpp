@@ -170,28 +170,37 @@ void Inventory::AddOrRemoveEntry(const Entry& acEntry) noexcept
 
 void Inventory::UpdateEquipment(const Inventory& acNewInventory) noexcept
 {
-    while (true)
-    {
-        auto wornEntry = std::find_if(Entries.begin(), Entries.end(), [](auto& aEntry) { return aEntry.IsWorn(); });
-        if (wornEntry == Entries.end())
-            break;
-
-        wornEntry->ExtraWorn = wornEntry->ExtraWornLeft = false;
-    }
+    for (auto& entry : Entries)
+        entry.ExtraWorn = entry.ExtraWornLeft = false;
 
     for (const auto& newEntry : acNewInventory.Entries)
     {
         if (!newEntry.IsWorn())
             continue;
 
-        auto entry = std::find_if(Entries.begin(), Entries.end(), [&newEntry](auto& aEntry) { return aEntry.BaseId == newEntry.BaseId; });
+        Entry unwornEntry = newEntry;
+        unwornEntry.ExtraWorn = unwornEntry.ExtraWornLeft = false;
+        const auto sameBase = [&newEntry](const Entry& aEntry) { return aEntry.BaseId == newEntry.BaseId && aEntry.Count > 0; };
+        auto entry = std::find_if(Entries.begin(), Entries.end(), [&sameBase, &unwornEntry](const Entry& aEntry)
+        {
+            if (!sameBase(aEntry))
+                return false;
 
-        // This shouldn't happen
+            unwornEntry.ExtraWorn = aEntry.ExtraWorn;
+            unwornEntry.ExtraWornLeft = aEntry.ExtraWornLeft;
+            return aEntry.CanBeMerged(unwornEntry);
+        });
+
+        // Mutable extras can differ from the stored inventory. A unique base stack is still identifiable.
         if (entry == Entries.end())
-            continue;
+        {
+            entry = std::find_if(Entries.begin(), Entries.end(), sameBase);
+            if (entry == Entries.end() || std::find_if(entry + 1, Entries.end(), sameBase) != Entries.end())
+                continue;
+        }
 
-        entry->ExtraWorn = newEntry.ExtraWorn;
-        entry->ExtraWornLeft = newEntry.ExtraWornLeft;
+        entry->ExtraWorn |= newEntry.ExtraWorn;
+        entry->ExtraWornLeft |= newEntry.ExtraWornLeft;
     }
 
     CurrentMagicEquipment = acNewInventory.CurrentMagicEquipment;

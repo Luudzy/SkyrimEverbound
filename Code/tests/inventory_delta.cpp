@@ -119,3 +119,26 @@ TEST_CASE("inventory.delta.fold: a zero delta leaves the snapshot unchanged", "[
     REQUIRE(snapshot.Entries.size() == 1);
     REQUIRE(snapshot.Entries.front().Count == 5);
 }
+
+TEST_CASE("inventory equipment: same-base variants keep their own worn hand", "[inventory.delta]")
+{
+    Inventory snapshot;
+    auto plain = MakeEntry(0x8000, 1);
+    auto tempered = plain;
+    tempered.ExtraHealth = 1.25f;
+    snapshot.Entries = {plain, tempered};
+
+    Inventory equipment;
+    plain.ExtraWornLeft = true;
+    tempered.ExtraWorn = true;
+    equipment.Entries = {tempered, plain};
+
+    snapshot.UpdateEquipment(equipment);
+
+    REQUIRE(snapshot.Entries[0].ExtraWornLeft);
+    REQUIRE_FALSE(snapshot.Entries[0].ExtraWorn);
+    REQUIRE(snapshot.Entries[1].ExtraWorn);
+    REQUIRE_FALSE(snapshot.Entries[1].ExtraWornLeft);
+    REQUIRE(snapshot.Entries[0].Count == 1);
+    REQUIRE(snapshot.Entries[1].Count == 1);
+}
