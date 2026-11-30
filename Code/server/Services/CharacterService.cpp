@@ -270,9 +270,13 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                 auto& origin = questView.get<QuestOriginComponent>(cEntity);
                 auto& character = questView.get<CharacterComponent>(cEntity);
 
+                const auto& ownerComponent = questView.get<OwnerComponent>(cEntity);
+                const auto* pCurrentOwner = ownerComponent.GetOwner();
+                const bool sameOwner = pCurrentOwner == acMessage.pPlayer;
                 auto& partyService = m_world.GetPartyService();
-                const bool narrativeAuthority = QuestService::IsProtagonistModeEnabled() && partyService.IsPlayerInParty(acMessage.pPlayer) && partyService.IsPlayerLeader(acMessage.pPlayer);
-                const bool sameOwner = questView.get<OwnerComponent>(cEntity).GetOwner() == acMessage.pPlayer;
+                const auto& partyId = acMessage.pPlayer->GetParty().JoinedPartyId;
+                const bool narrativeAuthority = QuestService::IsProtagonistModeEnabled() && partyId && pCurrentOwner
+                    && pCurrentOwner->GetParty().JoinedPartyId == partyId && partyService.IsPlayerLeader(acMessage.pPlayer);
 
                 if ((sameOwner || narrativeAuthority) && character.IsDead() && !message.CurrentActorData.IsDead)
                 {
@@ -312,7 +316,7 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
 
                 AssignCharacterResponse response{};
                 response.Cookie = message.Cookie;
-                response.Owner = sameOwner || narrativeAuthority;
+                response.Owner = ownerComponent.GetOwner() == acMessage.pPlayer;
                 PopulateAssignmentResponse(cEntity, response);
                 acMessage.pPlayer->Send(response);
                 return;

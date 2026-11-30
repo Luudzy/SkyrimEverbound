@@ -16,13 +16,14 @@ Separar **identidade canônica**, FormId local, id de entidade do servidor, **po
 - Cliente (`CharacterService::RequestServerAssignment`): para ator dinâmico, resolve o alias com `TESQuest::GetAliasedRef` (ID 25066, já usado em cenas) e envia `QuestId` + `QuestAliasId` (seção final opcional de `AssignCharacterRequest`). **Não liga nem apaga alias.**
 - Servidor: valida contra a tabela (provenance desconhecida é ignorada com aviso) e usa `QuestOriginComponent`. Registro repetido da mesma chave:
   - mesmo dono → atualiza e devolve a mesma entidade;
-  - **autoridade narrativa** (líder do grupo com Modo Protagonista) → assume a posse (`Reclaim`), a descrição dele é a verdadeira;
+  - **autoridade narrativa** (líder do grupo do dono atual, com Modo Protagonista ativo) → assume a posse (`Reclaim`), a descrição dele é a verdadeira;
   - outro jogador → recebe `Owner=0` e **adota** a entidade como réplica (o cliente já suporta esse caminho para atores já gerenciados);
-  - o ator canônico está morto e chega um vivo → **nova geração** (respawn legítimo do alias), não réplica.
+  - o dono atual ou a autoridade narrativa registra um ator vivo para um alias canônico morto → **nova geração**. Uma réplica sem essa autoridade adota a geração existente.
 - **Instância da quest** (`QuestService::GetQuestInstance`): abre-se uma nova execução só num `Started` com a quest parada; `Stopped` a encerra. Antes do primeiro start usa-se a instância pendente (atual+1), porque o registro dos atores pode chegar antes do start.
 - A adoção por criador (STAB-033) **não** se aplica a registros com provenance verificada, para nunca cruzar a fronteira de instância.
 
 ## Consequências
+- A instância da quest e a busca canônica ainda são globais no servidor. A restrição de autoridade protege a adoção dentro do grupo do dono, mas falta definir o isolamento de execuções simultâneas entre grupos.
 - Testado em loopback (`testlab/tests/test_quest_entity_registry.py`, 7 casos) e em unidade (`[qer]`). **Nada validado em jogo.**
 - Fora do piloto: outras quests, estado dormente, sincronização de cena, bloqueio de diálogo.
 - Risco: o cliente replica o ator canônico sobre o ator local (via `Received remote actor`); o efeito sobre scripts da cena do convidado só se verifica em jogo.
