@@ -56,6 +56,16 @@ function Get-QaClient {
         Where-Object { $_.Path -eq $launcher }
 }
 
+$overlayHelper = Join-Path $bin 'TPProcess.exe'
+function Get-QaOverlayHelper {
+    Get-Process TPProcess -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $overlayHelper }
+}
+
+if (Get-QaOverlayHelper) {
+    throw "A process is already using the selected QA overlay executable: $overlayHelper"
+}
+
 if (-not ('EverboundQaWindow' -as [type])) {
     Add-Type -TypeDefinition @"
 using System;
@@ -182,6 +192,22 @@ finally {
             Stop-Process -Id $parent.Id
         }
     }
+    foreach ($helper in @(Get-QaOverlayHelper)) {
+        try {
+            if ($helper.StartTime -ge $started -and !$helper.WaitForExit(2000)) {
+                Write-Output "overlay_helper_forced_stop pid=$($helper.Id)"
+                $helper.Kill()
+                [void]$helper.WaitForExit(2000)
+            }
+        }
+        catch [InvalidOperationException] {
+            Write-Output "overlay_helper_already_exited"
+        }
+        catch [ComponentModel.Win32Exception] {
+            Write-Warning "Could not stop the staged overlay helper: $_"
+        }
+        finally { $helper.Dispose() }
+    }
     foreach ($entry in $seen.GetEnumerator()) {
         $client = $entry.Value
         try {
@@ -212,6 +238,7 @@ finally {
 $artifacts = Get-ChildItem -LiteralPath $bin,$game -Recurse -File -ErrorAction SilentlyContinue |
     Where-Object { $_.LastWriteTime -ge $started -and $_.Extension -in '.log','.dmp' }
 $artifacts | Select-Object Name,Length
+if (Get-QaOverlayHelper) { throw "The staged QA overlay helper is still running." }
 if ($PSBoundParameters.ContainsKey('ExpectedLauncherExitCode')) {
     if ($windows.Count -ne 0 -or $exitCodes.Count -ne 1 -or $exitCodes[0] -ne $ExpectedLauncherExitCode) { exit 1 }
     exit 0
