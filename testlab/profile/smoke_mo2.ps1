@@ -10,6 +10,7 @@ param(
     [Parameter(Mandatory)][string]$VerifiedBackup,
     [ValidatePattern('^bin(?:-[A-Za-z0-9]+)*$')][string]$BinDirectory = 'bin',
     [switch]$EquipmentPilot,
+    [int]$ExpectedLauncherExitCode,
     [ValidateRange(1,2)][int]$ClientCount = 1,
     [ValidateRange(1024,65534)][int]$CefDebugPortBase,
     [ValidateRange(5,3600)][int]$ObserveSeconds = 35
@@ -135,10 +136,11 @@ function Set-ClientDebugPort([int]$offset) {
 }
 Set-ClientDebugPort 0
 $started = Get-Date
-$seen = [Collections.Generic.HashSet[int]]::new()
+$seen = [Collections.Generic.Dictionary[int,Diagnostics.Process]]::new()
 $windows = [Collections.Generic.HashSet[int]]::new()
 $parents = [Collections.Generic.List[Diagnostics.Process]]::new()
 $simultaneousWindows = 0
+$exitCodes = [Collections.Generic.List[int]]::new()
 try {
     $parents.Add([Diagnostics.Process]::Start($start))
     Write-Output "QA organizer pid=$($parents[0].Id)"
@@ -146,7 +148,17 @@ try {
     while ((Get-Date) -lt $until) {
         $clients = @(Get-QaClient)
         $visible = @($clients | Where-Object { [EverboundQaWindow]::Find($_.Id) -ne [IntPtr]::Zero })
-        foreach ($client in $clients) { [void]$seen.Add($client.Id) }
+        foreach ($client in $clients) {
+            if ($seen.ContainsKey($client.Id)) { continue }
+            try {
+                # Retain a handle while the launcher is alive so its status survives process exit.
+                [void]$client.Handle
+                $seen.Add($client.Id, $client)
+            }
+            catch [InvalidOperationException] {
+                Write-Output "launcher_handle_unavailable pid=$($client.Id)"
+            }
+        }
         foreach ($client in $visible) { [void]$windows.Add($client.Id) }
         $simultaneousWindows = [Math]::Max($simultaneousWindows, $visible.Count)
         if ($visible.Count -gt 0 -and $parents.Count -lt $ClientCount) {
@@ -170,6 +182,16 @@ finally {
             Stop-Process -Id $parent.Id
         }
     }
+    foreach ($entry in $seen.GetEnumerator()) {
+        $client = $entry.Value
+        try {
+            if ($client.HasExited) {
+                $exitCodes.Add($client.ExitCode)
+                Write-Output "launcher_exit pid=$($entry.Key) code=$($client.ExitCode)"
+            }
+        }
+        finally { $client.Dispose() }
+    }
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($registryPath, $true)
     if ($null -ne $key) {
         try {
@@ -190,4 +212,8 @@ finally {
 $artifacts = Get-ChildItem -LiteralPath $bin,$game -Recurse -File -ErrorAction SilentlyContinue |
     Where-Object { $_.LastWriteTime -ge $started -and $_.Extension -in '.log','.dmp' }
 $artifacts | Select-Object Name,Length
+if ($PSBoundParameters.ContainsKey('ExpectedLauncherExitCode')) {
+    if ($windows.Count -ne 0 -or $exitCodes.Count -ne 1 -or $exitCodes[0] -ne $ExpectedLauncherExitCode) { exit 1 }
+    exit 0
+}
 if ($simultaneousWindows -lt $ClientCount) { exit 1 }
