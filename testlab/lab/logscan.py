@@ -30,8 +30,8 @@ EVENTS = {
     "item_request": re.compile(r"^Sending (item|equipment) request"),
     "inventory_request": re.compile(r"^Sending item request"),
     "equipment_request": re.compile(r"^Sending equipment request"),
-    "server_player_authenticated": re.compile(r"^New player '.*' \[[0-9a-f]+\] connected with \d+ mods$"),
-    "server_player_disconnected": re.compile(r"^Connection ended [0-9a-f]+ - '(?!NULL').*' disconnected$"),
+    "server_player_authenticated": re.compile(r"^New player '.*' \[(?P<session>[0-9a-f]+)\] connected with \d+ mods$"),
+    "server_player_disconnected": re.compile(r"^Connection ended (?P<session>[0-9a-f]+) - '(?!NULL').*' disconnected$"),
     "server_shutdown_requested": re.compile(r"^Server shutdown requested$"),
     "spawn_request_dup": re.compile(r"already has a spawn request in progress"),
     "remote_already_spawned": re.compile(r"already spawned"),
@@ -106,9 +106,12 @@ def scan(path: Path, date=None, since=None, until=None, *, start_at=None, end_at
     last: dict[str, str] = {}
     problems: dict[str, dict] = defaultdict(lambda: {"count": 0, "first": None, "last": None, "example": None})
     samples: dict[str, list] = defaultdict(list)
+    sessions: list[dict[str, str]] = []
     for d, t, level, msg in parse(path, date, since, until, start_at=start_at, end_at=end_at):
         for name, rx in EVENTS.items():
-            if rx.search(msg):
+            if match := rx.search(msg):
+                if session := match.groupdict().get("session"):
+                    sessions.append({"time": f"{d} {t}" if len(t) == 8 else t, "event": name, "connection": session})
                 counts[name] += 1
                 first.setdefault(name, t)
                 last[name] = t
@@ -123,6 +126,7 @@ def scan(path: Path, date=None, since=None, until=None, *, start_at=None, end_at
             p["example"] = p["example"] or msg[:160]
     return {
         "file": path.name,
+        "sessions": sessions,
         "events": {k: {"count": counts[k], "first": first.get(k), "last": last.get(k), "samples": samples[k]} for k in EVENTS if counts[k]},
         "problems": dict(sorted(problems.items(), key=lambda kv: -kv[1]["count"])),
     }
@@ -135,6 +139,9 @@ def to_markdown(results: dict[str, dict]) -> str:
         out += [f"| {k} | {v['count']} | {v['first']} | {v['last']} |" for k, v in r["events"].items()] or ["| (nenhum) | 0 | | |"]
         out += ["", "| Problema (ids mascarados) | Qtd | Primeiro | Último |", "| --- | ---: | --- | --- |"]
         out += [f"| {k} | {v['count']} | {v['first']} | {v['last']} |" for k, v in r["problems"].items()] or ["| (nenhum) | 0 | | |"]
+        if r.get("sessions"):
+            out += ["", "| Sessão | Evento | Horário |", "| --- | --- | --- |"]
+            out += [f"| {e['connection']} | {e['event']} | {e['time']} |" for e in r["sessions"]]
         out.append("")
     return "\n".join(out)
 

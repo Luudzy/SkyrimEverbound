@@ -74,11 +74,12 @@ def test_scan_preserves_authenticated_session_events_across_midnight(tmp_path):
         encoding="utf-8",
     )
 
-    events = scan(
+    result = scan(
         log,
         start_at=datetime(2026, 11, 28, 23, 59, 59, 100000),
         end_at=datetime(2026, 11, 29, 0, 0, 6),
-    )["events"]
+    )
+    events = result["events"]
 
     assert {key: value["count"] for key, value in events.items()} == {
         "server_player_authenticated": 2,
@@ -87,3 +88,9 @@ def test_scan_preserves_authenticated_session_events_across_midnight(tmp_path):
     }
     assert events["server_player_authenticated"]["first"] == "2026-11-28 23:59:59.100"
     assert events["server_player_authenticated"]["last"] == "2026-11-29 00:00:05.222"
+
+    assert [(e["connection"], e["event"]) for e in result["sessions"]] == [
+        ("bcd", "server_player_authenticated"),
+        ("bcd", "server_player_disconnected"),
+        ("def", "server_player_authenticated"),
+    ]
