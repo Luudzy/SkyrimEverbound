@@ -56,3 +56,9 @@ Somente leitura; nada foi compilado, executado ou editado em resposta. Todos os 
 | — | `TESObjectREFR.cpp:47-59` ainda consulta o ECS no produtor de inventário (fora do piloto); a checagem de thread só diagnostica | `TESObjectREFR.cpp:47-59` | fora do piloto |
 
 Consequência para o gate: o piloto continua **em QA**, sem promoção; o item 2 (`ActorExtension`) e a prova de sobreposição de `Update` seguem como bloqueios do ciclo de vida.
+
+## Revisão Codex de 2026-11-30
+
+O build do cliente passou após f454b95d e 6b7202a2. TPTests: 38 casos, 385 asserções. CTest EngineBridge (Release): 2/2. A correção preserva deltas de equipamento e inventário para atores remotos que já têm ID de rede e época, mas ainda aguardam a referência local. Reproduzir com o receptor fora da área de criação do ator, aplicar deltas no emissor, entrar na área e conferir uma única aplicação do estado esperado. Repetir em troca de posse e comparar o controle legado com o piloto.
+
+O gate segue aberto. A matriz com dois clientes, o attach negativo, a reconexão e a comparação de desempenho continuam pendentes.
