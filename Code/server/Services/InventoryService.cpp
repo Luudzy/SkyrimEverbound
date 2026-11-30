@@ -108,30 +108,20 @@ void InventoryService::OnEquipmentChanges(const PacketEvent<RequestEquipmentChan
 {
     auto& message = acMessage.Packet;
 
-    auto view = m_world.view<InventoryComponent>();
+    auto view = m_world.view<InventoryComponent, CharacterComponent, OwnerComponent>();
 
     const auto it = view.find(static_cast<entt::entity>(message.ServerId));
 
     if (it == view.end())
         return;
 
-    const auto* pOwnerComponent = m_world.try_get<OwnerComponent>(*it);
-    if (pOwnerComponent)
+    const auto& owner = view.get<OwnerComponent>(*it);
+    if (owner.GetOwner() != acMessage.pPlayer || owner.OwnershipEpoch != message.OwnershipEpoch)
     {
-        if (pOwnerComponent->GetOwner() != acMessage.pPlayer || pOwnerComponent->OwnershipEpoch != message.OwnershipEpoch)
-        {
-            const uint32_t ownerId = pOwnerComponent->GetOwner() ? pOwnerComponent->GetOwner()->GetId() : 0;
-            spdlog::debug(
-                "Rejected equipment change from player {:X} for actor {:X}; current owner is {:X} and requested epoch {} does not match {}",
-                acMessage.pPlayer->GetId(), message.ServerId, ownerId, message.OwnershipEpoch, pOwnerComponent->OwnershipEpoch);
-            return;
-        }
-    }
-    else if (message.OwnershipEpoch != 0)
-    {
-        spdlog::warn(
-            "Rejected equipment change from player {:X} because object {:X} unexpectedly carried ownership epoch {}",
-            acMessage.pPlayer->GetId(), message.ServerId, message.OwnershipEpoch);
+        const uint32_t ownerId = owner.GetOwner() ? owner.GetOwner()->GetId() : 0;
+        spdlog::debug(
+            "Rejected equipment change from player {:X} for actor {:X}; current owner is {:X} at epoch {}, requested epoch {}",
+            acMessage.pPlayer->GetId(), message.ServerId, ownerId, owner.OwnershipEpoch, message.OwnershipEpoch);
         return;
     }
 
