@@ -920,7 +920,8 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
 
     if (itor != std::end(view))
     {
-        if (auto* pFormIdComponent = m_world.try_get<FormIdComponent>(*itor))
+        const auto cEntity = *itor;
+        if (auto* pFormIdComponent = m_world.try_get<FormIdComponent>(cEntity))
         {
             Actor* pActor = Cast<Actor>(TESForm::GetById(pFormIdComponent->Id));
             if (pActor && pActor->IsTemporary())
@@ -929,7 +930,12 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
                 pActor->GetExtension()->SetRemote(false);
         }
 
-        DeleteRemoteEntityComponents(*itor);
+        if (!m_world.valid(cEntity))
+            return;
+
+        DeleteRemoteEntityComponents(cEntity);
+        if (m_world.orphan(cEntity))
+            m_world.destroy(cEntity);
     }
 }
 
