@@ -12,7 +12,7 @@ import pytest
 
 from lab.server import DedicatedServer
 
-CLIENT = Path(__file__).resolve().parents[1] / "headless/build/windows/x64/releasedbg/everbound_headless_quest.exe"
+CLIENT = Path(__file__).resolve().parents[1] / "headless/build/windows/x64/releasedbg/everbound_headless.exe"
 LEADER_STAGE, GUEST_STAGE = 10, 20
 
 
@@ -62,7 +62,7 @@ def test_protagonist_mode_ignores_guest_but_keeps_leader(run_dir):
 
 @pytest.mark.server
 def test_connected_client_receives_mode_toggles(run_dir):
-    client = Path(__file__).resolve().parents[2] / "build/windows/x64/releasedbg/everbound_headless.exe"
+    client = CLIENT
     if not client.exists():
         pytest.skip("Build with xmake build -P testlab/headless -y everbound_headless from the repo root")
     helper = Path(__file__).resolve().parents[1] / "lab/console_quit.py"
