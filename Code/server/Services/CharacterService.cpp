@@ -270,7 +270,11 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                 auto& origin = questView.get<QuestOriginComponent>(cEntity);
                 auto& character = questView.get<CharacterComponent>(cEntity);
 
-                if (character.IsDead() && !message.CurrentActorData.IsDead)
+                auto& partyService = m_world.GetPartyService();
+                const bool narrativeAuthority = QuestService::IsProtagonistModeEnabled() && partyService.IsPlayerInParty(acMessage.pPlayer) && partyService.IsPlayerLeader(acMessage.pPlayer);
+                const bool sameOwner = questView.get<OwnerComponent>(cEntity).GetOwner() == acMessage.pPlayer;
+
+                if ((sameOwner || narrativeAuthority) && character.IsDead() && !message.CurrentActorData.IsDead)
                 {
                     // The alias respawned a dead actor: a new creation generation of the same alias, not a replica.
                     const uint32_t nextGeneration = origin.Generation + 1;
@@ -279,10 +283,6 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                     CreateCharacter(acMessage, nextGeneration);
                     return;
                 }
-
-                auto& partyService = m_world.GetPartyService();
-                const bool narrativeAuthority = QuestService::IsProtagonistModeEnabled() && partyService.IsPlayerInParty(acMessage.pPlayer) && partyService.IsPlayerLeader(acMessage.pPlayer);
-                const bool sameOwner = questView.get<OwnerComponent>(cEntity).GetOwner() == acMessage.pPlayer;
 
                 spdlog::debug(
                     "Quest alias {} ({}) instance {} generation {} maps to entity {:X}; registrant {:X} is {}",
