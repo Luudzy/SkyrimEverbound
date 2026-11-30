@@ -94,10 +94,10 @@ Veja o [protocolo de rede](docs/NETWORK.md).
 | Modo Protagonista — controle de diálogo no cliente | 🚧 pesquisa (classificador de INFO pronto, sem bloqueio ainda) |
 | Sincronização da cena e do pouso do dragão | 🚧 desenhado, não implementado |
 | Sincronização de mobília e ragdoll | ⛔ bloqueado: ainda não há contratos nativos validados |
-| Rejeição genérica de pacote truncado (N2) | ⛔ exige patch no leitor externo TiltedCore |
+| Rejeição de pacote truncado ou malformado (N2) | ✅ decodificação estrita nas fábricas de mensagens, verificada offline |
 | Validação em jogo | ⏳ aguardando a primeira sessão de dois jogadores no MQ104 |
 
-Totais dos testes offline: **TestLab 67 passam / 2 ignorados**, **TPTests 25 passam / 1 falha esperada (N2)**.
+Totais dos testes offline: **TestLab 67 passam / 2 ignorados**, **TPTests todos passam** (sem falhas esperadas).
 
 ## 🎯 Alvo de suporte
 

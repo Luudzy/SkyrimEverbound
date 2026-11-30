@@ -94,10 +94,10 @@ See [Network protocol](docs/NETWORK.md).
 | Protagonist Mode — client dialogue control | 🚧 research (INFO classifier ready, no blocking yet) |
 | Dragon Rising scene and dragon landing sync | 🚧 designed, not implemented |
 | Furniture / ragdoll synchronisation | ⛔ blocked: no validated native contracts yet |
-| Generic truncated-packet rejection (N2) | ⛔ needs a patch in the external TiltedCore reader |
+| Truncated / malformed packet rejection (N2) | ✅ strict decoding in the message factories, offline-verified |
 | In-game validation | ⏳ pending the first two-player MQ104 session |
 
-Offline test totals: **TestLab 67 passed / 2 skipped**, **TPTests 25 passed / 1 expected failure (N2)**.
+Offline test totals: **TestLab 67 passed / 2 skipped**, **TPTests all passing** (no expected failures).
 
 ## 🎯 Support target
 
