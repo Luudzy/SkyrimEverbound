@@ -20,6 +20,7 @@ import psutil
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lab import logscan  # noqa: E402
 from lab.monitor import ResourceMonitor  # noqa: E402
+from scripts.package_manifest import sha256_file  # noqa: E402
 from lab.server import DedicatedServer  # noqa: E402
 
 CLIENT_LOGS = Path(__file__).resolve().parents[2] / "distrib-latest" / "bin" / "logs"
@@ -30,6 +31,7 @@ def main() -> int:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--duration", type=float, default=1800)
     ap.add_argument("--port", type=int, default=10578)
+    ap.add_argument("--protagonist", action="store_true", help="enable Protagonist Mode for the round")
     ap.add_argument("--item-drops", action="store_true", help="Gameplay:bEnableItemDrops=true")
     ap.add_argument("--no-misc-quests", action="store_true", help="leave bEnableMiscQuestSync at its default (false)")
     ap.add_argument("--no-calendar", action="store_true", help="leave bSyncPlayerCalendar at its default (false)")
@@ -41,6 +43,8 @@ def main() -> int:
     client_exe = a.client_exe.resolve(strict=True) if a.client_exe else None
 
     gameplay = {"bAutoPartyJoin": "true", "bEnableItemDrops": str(a.item_drops).lower()}
+    if a.protagonist:
+        gameplay["bProtagonistMode"] = "true"
     if not a.no_misc_quests:
         gameplay["bEnableMiscQuestSync"] = "true"
     if not a.no_calendar:
@@ -65,6 +69,10 @@ def main() -> int:
     n_clients = 0
     deadline = time.time() + a.duration
     try:
+        binary_hashes = {name: sha256_file(srv.run_dir / name)
+                         for name in ("SkyrimTogetherServer.exe", "STServer.dll")}
+        if client_exe is not None:
+            binary_hashes["SkyrimTogether.exe"] = sha256_file(client_exe)
         while time.time() < deadline and not stop_file.exists() and srv.proc.poll() is None:
             for p in psutil.process_iter(["pid", "name"]):
                 if p.info["name"] != "SkyrimTogether.exe" or p.info["pid"] in monitors:
@@ -89,7 +97,7 @@ def main() -> int:
 
     t_end = time.time()
     result = {"started_epoch": t_wall, "ended_epoch": t_end, "server_startup_s": round(startup, 2), "settings": settings,
-              "server_quit_exit_code": quit_code, "processes": {}}
+              "server_quit_exit_code": quit_code, "binary_sha256": binary_hashes, "processes": {}}
     for pid, m in monitors.items():
         result["processes"][labels[pid]] = {"pid": pid, "summary": m.summary(), "samples": m.samples}
     (out / "round.json").write_text(json.dumps(result, indent=1), "utf-8")
