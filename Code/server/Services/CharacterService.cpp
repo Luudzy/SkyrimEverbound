@@ -297,12 +297,9 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                 {
                     // The registrant holds the live reference that drives the story: its description is authoritative.
                     auto& cell = questView.get<CellIdComponent>(cEntity);
-                    cell.Cell = message.CellId;
-                    if (message.WorldSpaceId != GameId{})
-                    {
-                        cell.WorldSpaceId = message.WorldSpaceId;
-                        cell.CenterCoords = GridCellCoords::CalculateGridCellCoords(message.Position);
-                    }
+                    cell = message.WorldSpaceId == GameId{}
+                        ? CellIdComponent(message.CellId)
+                        : CellIdComponent(message.CellId, message.WorldSpaceId, GridCellCoords::CalculateGridCellCoords(message.Position));
                     auto& movement = questView.get<MovementComponent>(cEntity);
                     movement.Position = message.Position;
                     movement.Rotation = {message.Rotation.x, 0.f, message.Rotation.y};
@@ -350,12 +347,9 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
 
             // The registering client holds the live reference, so its description replaces the stale one.
             auto& cell = dynamicView.get<CellIdComponent>(cEntity);
-            cell.Cell = message.CellId;
-            if (message.WorldSpaceId != GameId{})
-            {
-                cell.WorldSpaceId = message.WorldSpaceId;
-                cell.CenterCoords = GridCellCoords::CalculateGridCellCoords(message.Position);
-            }
+            cell = message.WorldSpaceId == GameId{}
+                ? CellIdComponent(message.CellId)
+                : CellIdComponent(message.CellId, message.WorldSpaceId, GridCellCoords::CalculateGridCellCoords(message.Position));
 
             auto& movement = dynamicView.get<MovementComponent>(cEntity);
             movement.Position = message.Position;
