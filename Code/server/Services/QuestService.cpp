@@ -7,6 +7,7 @@
 #include <Messages/RequestQuestUpdate.h>
 #include <Messages/NotifyQuestUpdate.h>
 
+#include <QuestEntityRegistry.h>
 #include <Setting.h>
 namespace
 {
@@ -49,18 +50,21 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         return;
     }
 
-    // Quest execution instance: a start while the quest was not running opens a new run; a stop closes it.
-    if (message.Status == RequestQuestUpdate::Started)
+    if (message.Id == GameId{0, QuestEntityRegistry::kMq104QuestFormId})
     {
-        auto& run = m_questRuns[{message.Id.ModId, message.Id.BaseId}];
-        if (!run.Running)
+        // Quest execution instance: a start while the quest was not running opens a new run; a stop closes it.
+        if (message.Status == RequestQuestUpdate::Started)
         {
-            ++run.Instance;
-            run.Running = true;
+            auto& run = m_questRuns[{message.Id.ModId, message.Id.BaseId}];
+            if (!run.Running)
+            {
+                ++run.Instance;
+                run.Running = true;
+            }
         }
+        else if (message.Status == RequestQuestUpdate::Stopped)
+            m_questRuns[{message.Id.ModId, message.Id.BaseId}].Running = false;
     }
-    else if (message.Status == RequestQuestUpdate::Stopped)
-        m_questRuns[{message.Id.ModId, message.Id.BaseId}].Running = false;
 
     auto& questComponent = pPlayer->GetQuestLogComponent();
     auto& entries = questComponent.QuestContent.Entries;
