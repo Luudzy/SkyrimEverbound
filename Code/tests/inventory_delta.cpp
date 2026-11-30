@@ -8,6 +8,8 @@
 
 #include <catch2/catch.hpp>
 
+#include <limits>
+
 #include <Structs/Inventory.h>
 #include <Messages/NotifyEquipmentChanges.h>
 
@@ -90,4 +92,19 @@ TEST_CASE("equipment.deferred: a queued NotifyEquipmentChanges keeps every field
     REQUIRE(replayed == original);
     REQUIRE(replayed.OwnershipEpoch == 2);
     REQUIRE(replayed.ServerId == 0x300046);
+}
+
+TEST_CASE("inventory.delta.fold: count arithmetic stays within the snapshot representation", "[inventory.delta]")
+{
+    constexpr int32_t cMax = std::numeric_limits<int32_t>::max();
+    constexpr int32_t cMin = std::numeric_limits<int32_t>::min();
+    Inventory snapshot;
+
+    snapshot.AddOrRemoveEntry(MakeEntry(0x6000, cMax));
+    snapshot.AddOrRemoveEntry(MakeEntry(0x6000, 1));
+    REQUIRE(snapshot.Entries.size() == 1);
+    REQUIRE(snapshot.Entries.front().Count == cMax);
+
+    snapshot.AddOrRemoveEntry(MakeEntry(0x6000, cMin));
+    REQUIRE(snapshot.Entries.empty());
 }

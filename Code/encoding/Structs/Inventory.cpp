@@ -2,6 +2,8 @@
 #include <ReadCount.h>
 #include <TiltedCore/Serialization.hpp>
 
+#include <limits>
+
 using TiltedPhoques::Serialization;
 
 void Inventory::EffectItem::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
@@ -147,13 +149,15 @@ int32_t Inventory::GetEntryCountById(GameId& aItemId) const noexcept
 // TODO: unit testing
 void Inventory::AddOrRemoveEntry(const Entry& acEntry) noexcept
 {
-    auto duplicate = std::find_if(Entries.begin(), Entries.end(), [acEntry](Entry& entry) { return entry.CanBeMerged(acEntry); });
+    auto duplicate = std::find_if(Entries.begin(), Entries.end(), [&acEntry](const Entry& entry) { return entry.CanBeMerged(acEntry); });
 
     if (duplicate != Entries.end())
     {
-        duplicate->Count += acEntry.Count;
-        if (duplicate->Count <= 0)
+        const int64_t combinedCount = static_cast<int64_t>(duplicate->Count) + acEntry.Count;
+        if (combinedCount <= 0)
             Entries.erase(duplicate);
+        else
+            duplicate->Count = static_cast<int32_t>(std::min<int64_t>(combinedCount, std::numeric_limits<int32_t>::max()));
     }
     else
     {
