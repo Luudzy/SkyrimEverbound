@@ -119,17 +119,23 @@ void AnimationVariables::ApplyDiff(TiltedPhoques::Buffer::Reader& aReader)
     // valid packet can never claim more elements than it has bits left. A forged count used to reach assign()/vector
     // construction, throw bad_alloc inside this noexcept decode path and terminate the server (EVB-NET-01 N5).
     // Validate before touching any state; an invalid packet leaves the variables unchanged.
-    const uint64_t cTotalBits = static_cast<uint64_t>(aReader.GetBuffer()->GetSize()) * 8u;
+    const uint64_t cTotalBits = ReaderTotalBits(aReader);
     const uint64_t cPosition = static_cast<uint64_t>(aReader.GetBitPosition());
     const uint64_t cRemainingBits = cTotalBits > cPosition ? cTotalBits - cPosition : 0u;
     if (booleansSize > cRemainingBits || integersSize > cRemainingBits || floatsSize > cRemainingBits ||
         booleansSize + integersSize + floatsSize > cRemainingBits)
+    {
+        NoteReadViolation();
         return;
+    }
 
     const size_t changedSize = static_cast<size_t>(booleansSize + integersSize + floatsSize);
     auto chars = ReadBoundedString(aReader);
     if (chars.size() < ((changedSize + 7) >> 3))
+    {
+        NoteReadViolation();
         return;
+    }
 
     if (Integers.size() != integersSize)
         Integers.assign(static_cast<size_t>(integersSize), 0);

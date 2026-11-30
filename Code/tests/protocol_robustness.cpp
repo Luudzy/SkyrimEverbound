@@ -81,10 +81,11 @@ TEST_CASE("Server factory survives random packets", "[protocol.robustness]")
     FuzzFactory<ServerMessageFactory, kServerOpcodeMax>("server");
 }
 
-TEST_CASE("Truncated packet is rejected", "[protocol.robustness][!mayfail]")
+TEST_CASE("Truncated packet is rejected", "[protocol.robustness]")
 {
-    // EVB-NET-01 N2: DeserializeRaw ignores ReadBits results, so a short packet is accepted with zeroed fields.
-    // This test states the desired behaviour and is allowed to fail until ADR-0012 validation exists.
+    // EVB-NET-01 N2: DeserializeRaw ignores ReadBits results and the TiltedCore reader has no failure state, so a short
+    // packet used to be accepted with zeroed fields. The factories now decode strictly (DecodeStrict in ReadCount.h) and
+    // reject any message whose decoder read past the real end of the payload. This is a real gate, not an expected failure.
     ActivateRequest request;
     request.Id = GameId(0x100, 0x2000);
     request.CellId = GameId(0x100, 0x3000);

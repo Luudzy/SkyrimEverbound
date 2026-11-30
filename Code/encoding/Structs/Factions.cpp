@@ -40,6 +40,7 @@ void Factions::Deserialize(TiltedPhoques::Buffer::Reader& aReader)
     // network must not throw. An out-of-range count drops the whole faction list instead (EVB-NET-01 N5).
     if (npcCount > 0x1FF)
     {
+        NoteReadViolation(); // impossible count: the whole message is rejected by the strict decoder
         NpcFactions.clear();
         ExtraFactions.clear();
         return;
@@ -55,6 +56,7 @@ void Factions::Deserialize(TiltedPhoques::Buffer::Reader& aReader)
     const uint64_t extraCount = Serialization::ReadVarInt(aReader);
     if (extraCount > 0x1FF)
     {
+        NoteReadViolation(); // impossible count: the whole message is rejected by the strict decoder
         NpcFactions.clear();
         ExtraFactions.clear();
         return;

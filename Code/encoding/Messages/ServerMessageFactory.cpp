@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Messages/ServerMessageFactory.h>
+#include <ReadCount.h>
 
 static std::function<UniquePtr<ServerMessage>(TiltedPhoques::Buffer::Reader& aReader)> s_serverMessageExtractor[kServerOpcodeMax];
 
@@ -31,12 +32,19 @@ static struct ServerMessageFactoryInit
 
 UniquePtr<ServerMessage> ServerMessageFactory::Extract(TiltedPhoques::Buffer::Reader& aReader) const noexcept
 {
-    uint64_t data;
-    aReader.ReadBits(data, sizeof(ServerOpcode) * 8);
+    // Strict decoding (EVB-NET-01 N2): reject a message whose decoder read past the real end of the payload.
+    UniquePtr<ServerMessage> message;
+    const bool ok = DecodeStrict(aReader,
+                                 [&message](TiltedPhoques::Buffer::Reader& aStrictReader)
+                                 {
+                                     uint64_t data = 0;
+                                     if (!aStrictReader.ReadBits(data, sizeof(ServerOpcode) * 8) || data >= kServerOpcodeMax) [[unlikely]]
+                                         return false;
 
-    if (data >= kServerOpcodeMax) [[unlikely]]
+                                     message = s_serverMessageExtractor[static_cast<ServerOpcode>(data)](aStrictReader);
+                                     return message != nullptr;
+                                 });
+    if (!ok)
         return {nullptr};
-
-    const auto opcode = static_cast<ServerOpcode>(data);
-    return s_serverMessageExtractor[opcode](aReader);
+    return message;
 }

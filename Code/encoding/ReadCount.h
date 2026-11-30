@@ -6,6 +6,89 @@
 #include <algorithm>
 #include <cstdint>
 
+// Strict decoding (EVB-NET-01 N2). The TiltedCore reader has no persistent failure state: a ReadBits that does not fit
+// returns false, writes 0 and does NOT advance, so a truncated packet decodes as zeroed fields. The factories therefore
+// decode from a zero-padded copy and reject the message when the reader moved past the REAL end of the payload (see
+// StrictExtract in the message factories). While that is happening the true payload size is published here, so the
+// bounded readers and HasRemainingBits keep seeing the real size instead of the padded one.
+inline thread_local uint64_t t_readLimitBits = 0;
+
+// Set by any decoder that detects an impossible claim (a count or length larger than the data left). A valid packet never
+// triggers it; DecodeStrict turns it into a rejection instead of letting the claim be silently clamped.
+inline thread_local bool t_readViolation = false;
+inline void NoteReadViolation() noexcept
+{
+    t_readViolation = true;
+}
+
+struct ReadLimitScope
+{
+    explicit ReadLimitScope(const uint64_t aBits) noexcept
+        : m_previous(t_readLimitBits)
+    {
+        t_readLimitBits = aBits;
+    }
+    ~ReadLimitScope() { t_readLimitBits = m_previous; }
+    ReadLimitScope(const ReadLimitScope&) = delete;
+    ReadLimitScope& operator=(const ReadLimitScope&) = delete;
+
+private:
+    uint64_t m_previous;
+};
+
+// Total number of readable bits of the payload being decoded.
+[[nodiscard]] inline uint64_t ReaderTotalBits(TiltedPhoques::Buffer::Reader& aReader) noexcept
+{
+    return t_readLimitBits != 0 ? t_readLimitBits : static_cast<uint64_t>(aReader.GetBuffer()->GetSize()) * 8u;
+}
+
+// Decodes one message through aDecode(reader) from a zero-padded copy of the unread payload and returns true only if the
+// decoder never read past the real end. Use it in the message factories; it never mutates state itself.
+template <typename TDecode> [[nodiscard]] bool DecodeStrict(TiltedPhoques::Buffer::Reader& aReader, TDecode&& aDecode) noexcept
+{
+    constexpr size_t cSlackBytes = 32; // larger than any single read (64 bits), so an over-read always advances
+    const size_t cRealBytes = aReader.GetBuffer()->GetSize();
+    const size_t cStartBits = aReader.GetBitPosition();
+    if (cStartBits > cRealBytes * 8u)
+        return false;
+
+    TiltedPhoques::Buffer padded(cRealBytes + cSlackBytes);
+    uint8_t* const pWrite = padded.GetWriteData();
+    std::copy_n(aReader.GetBuffer()->GetData(), cRealBytes, pWrite);
+    std::fill(pWrite + cRealBytes, pWrite + cRealBytes + cSlackBytes, uint8_t{0});
+
+    TiltedPhoques::Buffer::Reader paddedReader(&padded);
+    paddedReader.Advance(cStartBits / 8u);
+    if (cStartBits % 8u != 0)
+    {
+        uint64_t skipped = 0;
+        (void)paddedReader.ReadBits(skipped, cStartBits % 8u);
+    }
+
+    bool decoded = false;
+    const bool cPreviousViolation = t_readViolation;
+    t_readViolation = false;
+    {
+        const ReadLimitScope scope(static_cast<uint64_t>(cRealBytes) * 8u);
+        decoded = aDecode(paddedReader);
+    }
+    const bool cViolation = t_readViolation;
+    t_readViolation = cPreviousViolation;
+    if (!decoded || cViolation || paddedReader.GetBitPosition() > static_cast<uint64_t>(cRealBytes) * 8u)
+        return false;
+
+    // Leave the caller's reader where the strict decoder ended.
+    const size_t cEndBits = paddedReader.GetBitPosition();
+    aReader.Reset();
+    aReader.Advance(cEndBits / 8u);
+    if (cEndBits % 8u != 0)
+    {
+        uint64_t skipped = 0;
+        (void)aReader.ReadBits(skipped, cEndBits % 8u);
+    }
+    return true;
+}
+
 // Reads an element count from an UNTRUSTED packet and bounds it by the bits still unread.
 //
 // Every serialized element takes at least one bit, so a valid packet never has a count larger than the bits left
@@ -16,10 +99,12 @@
 {
     const uint64_t cCount = TiltedPhoques::Serialization::ReadVarInt(aReader);
 
-    const uint64_t cTotalBits = static_cast<uint64_t>(aReader.GetBuffer()->GetSize()) * 8u;
+    const uint64_t cTotalBits = ReaderTotalBits(aReader);
     const uint64_t cPosition = static_cast<uint64_t>(aReader.GetBitPosition());
     const uint64_t cRemainingBits = cTotalBits > cPosition ? cTotalBits - cPosition : 0u;
 
+    if (cCount > cRemainingBits)
+        NoteReadViolation();
     return static_cast<uint32_t>(std::min(cCount, cRemainingBits));
 }
 
@@ -32,13 +117,16 @@
 {
     const uint64_t cLength = TiltedPhoques::Serialization::ReadVarInt(aReader);
 
-    const uint64_t cTotalBits = static_cast<uint64_t>(aReader.GetBuffer()->GetSize()) * 8u;
+    const uint64_t cTotalBits = ReaderTotalBits(aReader);
     const uint64_t cPosition = static_cast<uint64_t>(aReader.GetBitPosition());
     const uint64_t cRemainingBytes = (cTotalBits > cPosition ? cTotalBits - cPosition : 0u) / 8u;
 
     TiltedPhoques::String result;
     if (cLength > cRemainingBytes)
+    {
+        NoteReadViolation();
         return result;
+    }
 
     // The library format aligns to the next byte boundary after the length, even for an empty string, and ReadBytes
     // is what performs that alignment. Always call it (with 0 bytes when empty) so the reader position stays identical.
@@ -54,7 +142,7 @@
 // format: a legacy sender simply does not include them.
 [[nodiscard]] inline bool HasRemainingBits(TiltedPhoques::Buffer::Reader& aReader, uint64_t aBits) noexcept
 {
-    const uint64_t cTotalBits = static_cast<uint64_t>(aReader.GetBuffer()->GetSize()) * 8u;
+    const uint64_t cTotalBits = ReaderTotalBits(aReader);
     const uint64_t cPosition = static_cast<uint64_t>(aReader.GetBitPosition());
     return cTotalBits > cPosition && cTotalBits - cPosition >= aBits;
 }

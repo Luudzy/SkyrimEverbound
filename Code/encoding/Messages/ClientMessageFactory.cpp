@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Messages/ClientMessageFactory.h>
+#include <ReadCount.h>
 
 static std::function<UniquePtr<ClientMessage>(TiltedPhoques::Buffer::Reader& aReader)> s_clientMessageExtractor[kClientOpcodeMax];
 
@@ -31,10 +32,20 @@ static struct ClientMessageFactoryInit
 
 UniquePtr<ClientMessage> ClientMessageFactory::Extract(TiltedPhoques::Buffer::Reader& aReader) const noexcept
 {
-    uint64_t data = 0;
-    if (!aReader.ReadBits(data, sizeof(ClientOpcode) * 8) || data >= kClientOpcodeMax) [[unlikely]]
-        return {nullptr};
+    // Strict decoding (EVB-NET-01 N2): a message whose decoder read past the real end of the payload is truncated or
+    // malformed and is rejected here, before anything is dispatched, so it can never mutate server state.
+    UniquePtr<ClientMessage> message;
+    const bool ok = DecodeStrict(aReader,
+                                 [&message](TiltedPhoques::Buffer::Reader& aStrictReader)
+                                 {
+                                     uint64_t data = 0;
+                                     if (!aStrictReader.ReadBits(data, sizeof(ClientOpcode) * 8) || data >= kClientOpcodeMax) [[unlikely]]
+                                         return false;
 
-    const auto opcode = static_cast<ClientOpcode>(data);
-    return s_clientMessageExtractor[opcode](aReader);
+                                     message = s_clientMessageExtractor[static_cast<ClientOpcode>(data)](aStrictReader);
+                                     return message != nullptr;
+                                 });
+    if (!ok)
+        return {nullptr};
+    return message;
 }
