@@ -247,6 +247,20 @@ bool CharacterService::RequestOwnership(const uint32_t aFormId, const uint32_t a
     return true;
 }
 
+namespace
+{
+const QuestEntityRegistry::PilotAlias* FindLocalPilotAlias(const Actor* apActor) noexcept
+{
+    for (const auto& alias : QuestEntityRegistry::kPilotAliases)
+    {
+        auto* pQuest = Cast<TESQuest>(TESForm::GetById(alias.QuestFormId));
+        if (pQuest && pQuest->GetAliasedRef(alias.AliasId) == apActor)
+            return &alias;
+    }
+    return nullptr;
+}
+}
+
 void CharacterService::DeleteTempActor(const uint32_t aFormId) noexcept
 {
     Actor* pActor = Cast<Actor>(TESForm::GetById(aFormId));
@@ -356,10 +370,14 @@ void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const
         if (formIdComponent.Id > 0xFF000000)
         {
             Actor* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-            if (pActor)
-                pActor->Delete();
+            if (!pActor)
+                continue;
 
-            continue;
+            if (!FindLocalPilotAlias(pActor))
+            {
+                pActor->Delete();
+                continue;
+            }
         }
 
         ProcessNewEntity(entity);
@@ -924,7 +942,7 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
         if (auto* pFormIdComponent = m_world.try_get<FormIdComponent>(cEntity))
         {
             Actor* pActor = Cast<Actor>(TESForm::GetById(pFormIdComponent->Id));
-            if (pActor && pActor->IsTemporary())
+            if (pActor && pActor->IsTemporary() && !FindLocalPilotAlias(pActor))
                 CharacterService::DeleteTempActor(pFormIdComponent->Id);
             else if (pActor)
                 pActor->GetExtension()->SetRemote(false);
@@ -1459,18 +1477,11 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     // used for scenes); the alias table is limited to the verified MQ104 actor aliases. Nothing is bound or deleted here.
     if (isTemporary && !isPlayer)
     {
-        for (const auto& alias : QuestEntityRegistry::kPilotAliases)
+        const auto* pAlias = FindLocalPilotAlias(pActor);
+        if (pAlias && m_world.GetModSystem().GetServerModId(pAlias->QuestFormId, message.QuestId))
         {
-            auto* pQuest = Cast<TESQuest>(TESForm::GetById(alias.QuestFormId));
-            if (!pQuest || pQuest->GetAliasedRef(alias.AliasId) != pActor)
-                continue;
-
-            if (m_world.GetModSystem().GetServerModId(alias.QuestFormId, message.QuestId))
-            {
-                message.QuestAliasId = alias.AliasId;
-                spdlog::info("[QER] local actor {:X} is quest alias {} ({}) of quest {:X}", pActor->formID, alias.Name, alias.AliasId, alias.QuestFormId);
-            }
-            break;
+            message.QuestAliasId = pAlias->AliasId;
+            spdlog::info("[QER] local actor {:X} is quest alias {} ({}) of quest {:X}", pActor->formID, pAlias->Name, pAlias->AliasId, pAlias->QuestFormId);
         }
     }
 
@@ -1591,7 +1602,7 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
 
         if (pActor)
         {
-            if (pActor->IsTemporary())
+            if (pActor->IsTemporary() && !FindLocalPilotAlias(pActor))
             {
                 spdlog::info("Temporary Remote Deleted {:X}", aFormId);
                 pActor->Delete();
