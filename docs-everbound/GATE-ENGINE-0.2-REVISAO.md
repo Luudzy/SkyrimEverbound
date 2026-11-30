@@ -35,7 +35,7 @@ Na rodada manual com o candidato, os dois clientes autenticaram, e equip e unequ
 | EVB-ENG-05 CommonLibSSE | **Fechado por dispensa do dono (2026-11-29)** | [ADR-0011](../docs/adr/0011-commonlibsse-adoption.md): não adotar. Comparação em jogo NOT_RUN e dispensada; sem evidência de paridade. |
 | Testes automáticos | **PASS** | `xmake -y` OK; TPTests 63 asserções, Console_Tests 6, Resources_Tests 13; CTest EngineBridge 2/2; TestLab 23 passed, 2 skipped. ESLoader_Tests e TiltedReverse_Tests seguem com falhas conhecidas (não reexecutados). |
 
-**Conclusão: a v0.2 não pode ser declarada concluída.** Faltam V1, V2, attach negativo, desempenho e a dispensa formal (ou execução) da comparação de bibliotecas. Entrada no save de teste: `coc qasmoke`.
+**Conclusão em 2026-11-29: gate aberto.** Ver a revisão de 2026-11-30 para a disposição atual. Entrada no save de teste: `coc qasmoke`.
 
 ## Aprovação
 
@@ -66,3 +66,5 @@ O gate segue aberto. A matriz com dois clientes, o attach negativo, a reconexão
 No candidato fe659dd0 (tag de autenticação v1.8.4-33-gfe659dd0), o smoke no perfil isolado EverboundQATest abriu uma janela no modo legado. No piloto, duas janelas simultâneas abriram e cada cliente registrou preflight com sete assinaturas e attach com sete hooks. Nas duas rodadas, 2.064 arquivos pessoais tiveram os mesmos hashes antes e depois. O smoke termina na abertura das janelas e comprova startup e attach positivo. A matriz de gameplay, reconexão, attach negativo e comparação de desempenho continuam pendentes.
 
 O smoke negativo no artefato instrumentado histórico bin-attachneg confirmou a recusa em runtime. O preflight aprovou sete assinaturas e a verificação pós-attach injetou a falha para o ID 38934. O cliente registrou o erro fatal e encerrou sem abrir janela de jogo. A integridade dos 2.064 arquivos pessoais foi confirmada antes e depois. A injeção simula o resultado da checagem pós-attach. A repetição com -ExpectedLauncherExitCode 4 capturou diretamente o código 4 do cliente e confirmou zero janelas de jogo. Ainda falta observar uma falha real de MinHook.
+
+A repetição do preflight negativo com bin-preflightneg e -ExpectedLauncherExitCode 4 confirmou a saída 4, zero janelas e diagnóstico no log de preflight. Os 2.064 arquivos pessoais também permaneceram intactos. QA2-ENG-01 tem evidência de recusa anterior à instalação e QA2-ENG-03 tem evidência de recusa pós-attach simulada. O gate segue aberto pela matriz comparável V0/V1/V2, reconexão, ciclo de vida e desempenho. A disposição de CommonLibSSE permanece registrada no ADR-0011.
