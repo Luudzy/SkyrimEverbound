@@ -7,10 +7,10 @@ questing, combat and exploration for 2-8 players.
   submodules). The UI is Angular (`Code/skyrim_ui`).
 - Platforms: the client and launcher are Windows x64 only. The server also runs on Linux (amd64 and arm64),
   so keep server and shared code portable.
-- Game versions: SE **1.7.104** is the main target (`kSupportedGameVersions` in `Code/client/main.cpp`).
-  1.6.1170 is also supported (guarded by `#ifdef TP_SKYRIM_1_6_1170`). Engine code and address IDs are
+- Game versions: SE **1.7.104.0** is the primary Everbound certification target (`kSupportedGameVersions` in `Code/client/main.cpp`).
+  The existing 1.6.1170 build configuration is retained (guarded by `#ifdef TP_SKYRIM_1_6_1170`). Engine code and address IDs are
   effectively identical.
-- Branches: open PRs against `dev`. `master` is the release branch.
+- Branches: target `everbound-dev` for Everbound development. Upstream branch conventions apply only to upstream work.
 - Logs: `build\windows\x64\<mode>\logs`.
 
 ## Architecture
@@ -24,7 +24,7 @@ It never simulates Skyrim.
 - Every synced actor or object has one owner client that runs the real AI and physics and streams its state.
   Other clients show a *remote* copy that replays it. Ownership moves when the owner leaves the cell or
   disconnects. Players are always owned by their own client.
-- Clients are trusted. Validate on the server only where it matters (parties, ownership, admin commands).
+- Clients are untrusted for shared-state mutations. Validate authorization, ownership, scope, and input before changing or relaying shared state.
 
 **Engine integration (not an SKSE plugin).** `SkyrimTogether.exe` (`Code/immersive_launcher`) loads
 `SkyrimSE.exe` into its own process, with the client (`Code/client`) linked in. `Code/client/main.cpp` loads
@@ -69,8 +69,7 @@ plugins keep working.
   and registration.
 - Reuse payload types from `Code/encoding/Structs`: `GameId` (`ModId` + `BaseId`, **never raw runtime form
   IDs**), `Vector3_NetQuantize`, `Rotator2_NetQuantize`.
-- **No backward compatibility:** the client sends `BUILD_COMMIT` in `AuthenticationRequest` and the server
-  rejects any mismatch (`kWrongVersion`), so reorder or change opcodes and fields freely.
+- The server enforces build identity and negotiates protocol versions and capabilities. Preserve explicitly supported legacy behavior, validate wire changes on both sides, and version new contracts.
 - Watch bandwidth. Sends are reliable by default; send high-rate, loss-tolerant data (movement) unreliably.
 
 ## Building
@@ -101,19 +100,14 @@ xmake project -k vsxmake                 # regenerate the VS solution; rerun aft
 - **Most gameplay features can only be verified by hand:** run a local server plus two or more game clients
   on one machine and exercise the feature from both sides. Say plainly when a change still needs an
   in-game test. Compiling is not proof that it works.
-- Add unit tests only for mission-critical, Skyrim-independent code: protocol encoding, timing and
-  interpolation math, pure data structures. Such code can be compiled into `TPTests`. Ask before writing
-  tests for gameplay code.
+- Add deterministic, engine-independent regressions where they protect a confirmed contract. Automated tests for the active Everbound scope are authorized. Use isolated profiles and disposable saves for runtime tests.
 
 ## Reverse engineering
 
-- **IMPORTANT: if a task depends on engine behavior the source doesn't show (hook points, struct layouts,
-  vtable slots, threading) and no IDA or Ghidra MCP tools are available, stop before implementing.**
-  Say what needs verifying in the binary, warn that a source-only version may be wrong or suboptimal (guessed
-  offsets, wrong hook point, missed side effects), and ask whether to go ahead.
+- Verify native contracts before invasive changes. Use available MCPs, Ghidra headless, existing scripts, or disassembly. If evidence is incomplete, defer the invasive change and continue independent work.
 - For changes that depend on engine behavior, the PR body must list what was verified (IDA/Ghidra evidence)
-  and what remains assumed; anything not checked through an MCP counts as assumed.
-- With an MCP, check the Skyrim SE 1.6.1170 database first. Use 1.7.104 only when something differs.
+  and what remains assumed; cite the actual evidence, including offline binary analysis where applicable.
+- Check the Skyrim SE 1.7.104.0 binary first for Everbound certification. Label evidence for other runtimes separately.
 - Map Address Library IDs to IDB addresses and back with `python Tools/Scripts/addrlib.py <decimal id | IDB address>...`
   (1.6.1170 by default, `-v 1.7.104` for another version; usage at the top of the script).
 - `Tools/Scripts` has other helpers for addresses, RTTI dumps and IDB matching.
@@ -140,3 +134,5 @@ xmake project -k vsxmake                 # regenerate the VS solution; rerun aft
 - Use the project checkpoint in the Obsidian vault under 06-Projetos/Skyrim-EverBound/docs and consult docs-everbound/GATE-ENGINE-0.2-REVISAO.md and docs-everbound/PENDENTE-INGAME.md for current acceptance evidence.
 - Run TestLab from testlab/ using its virtual environment and pytest configuration, or point pytest directly at testlab/tests. The reports directory can contain third-party test suites.
 - Use isolated profiles and disposable saves for gameplay. Record build identities and distinguish offline checks from runtime certification. Advance to v0.3 only after the Engine Integration gate passes and the maintainer explicitly approves.
+- CommonLibSSE adoption was declined in ADR-0011. Reopen only with new evidence and explicit approval.
+- Keep the canonical Obsidian engineering ledger current and record tested source identities, authorized Git commits, evidence, and blockers.
