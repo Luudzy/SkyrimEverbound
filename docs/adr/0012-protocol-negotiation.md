@@ -36,3 +36,19 @@ Testes (offline): round-trip dos campos e decodificação de pacote legado como 
 - O servidor só envia a mensagem a pares com o bit. Em `Kill()`, notifica esses pares e espera o período de graça de 500 ms antes de `Close()`, para o pacote ser entregue; sem pares capazes fecha de imediato.
 - Cliente: registra o aviso e mostra "The server is shutting down." no chat como mensagem de sistema.
 - Testes offline: round-trip e capacidade em TPTests (`[protocol.shutdown]`); teste de TestLab com o cliente headless. Pendente em jogo: P03-6 e P03-7.
+
+## Proposta v4 para recuperação de inventário e equipamento
+
+Em v3, InventoryService atualiza InventoryComponent antes de encaminhar os deltas. CharacterService usa esse componente para construir o snapshot da transferência. A época diferencia transferências de posse, mas dois estados sucessivos da mesma época são indistinguíveis. A fila de equipamento pode perder alterações ao saturar, mesmo quando o servidor ainda tem o estado correspondente.
+
+### Contrato proposto
+
+- Usar a identidade de entidade do servidor com geração explícita para a instância de replicação. A geração muda quando a instância é recriada, mesmo se o slot ECS for reutilizado. A época muda somente quando a autoridade de simulação é transferida. A revisão de estado é independente dos dois campos.
+- O servidor atribui uma revisão de 64 bits ao confirmar uma mutação de inventário ou equipamento para uma instância. Uma revisão não deve ser consumida por pedido rejeitado ou operação duplicada. O snapshot identifica a última revisão incorporada. A transferência captura o estado e a revisão antes de habilitar a próxima época.
+- O cursor de um cliente só pode exigir revisões consecutivas quando receber todas as mutações dessa projeção. Hoje o servidor exclui o emissor do relay e pode suprimir deltas de inventário com UpdateClients=false. Para os observadores v4, uma mutação suprimida que muda o snapshot precisa produzir uma confirmação de revisão ou invalidar a projeção. O emissor precisa de confirmação própria, sem reaplicar o seu delta.
+- Ao detectar lacuna ou overflow, marcar a projeção como pendente de recuperação e solicitar um snapshot com identidade, geração, época e última revisão aplicada. O servidor autoriza apenas entidades atualmente visíveis para aquele cliente e limita a frequência por conexão, com teto de trabalho e tamanho de resposta. O cliente mantém um pedido em curso por instância, com limite global e tentativas limitadas. Remoção, perda de visibilidade e troca de sessão cancelam a recuperação pendente.
+- Aceitar resposta somente para a instância e época atuais. Um snapshot atrasado não substitui um estado de revisão mais recente. Após aplicar a resposta, descartar deltas já representados e aplicar apenas o sufixo consecutivo válido. Se faltar parte desse sufixo, manter a projeção pendente. Sem 3D, atualizar o snapshot pendente e reservar a aplicação nativa para a inicialização.
+- Replicar somente estado persistente nesse mecanismo. Um snapshot de recuperação não repete drop no mundo, animação ou outro efeito transitório. Separar reconciliação de inventário e de apresentação para verificar conservação sem depender de efeitos de equip do motor.
+- Usar capacidade negociada para o novo contrato e atualizar o par cliente/servidor. O v3 mantém sua política atual até o v4 ser implementado e testado. O número de protocolo continua em 3 enquanto esta proposta estiver em revisão.
+
+Critérios offline: fase de transferência sem perder a última revisão, resposta atrasada, lacuna provocada por supressão de delta, remoção e reutilização de entidade, envio duplicado, overflow e tentativas limitadas. Critérios em jogo: validar equipamento em duas mãos, inventário em carregamento, saída e reentrada na área e conservação de itens entre dois clientes.
