@@ -132,3 +132,11 @@ xmake project -k vsxmake                 # regenerate the VS solution; rerun aft
   `Code/client/ModCompat`.
 - Commits: short imperative title describing the user-visible effect ("Fix X when Y", "Stop X doing Y"), and
   a short body explaining why.
+
+## Everbound development continuity
+
+- Integrate focused changes into everbound-dev. Preserve unrelated local edits and review explicit staged paths before every commit.
+- Keep Protagonist Mode supported, including legitimate guest exploration, combat, commerce, and ordinary dialogue. Keep narrative authority separate from actor simulation ownership.
+- Use the project checkpoint in the Obsidian vault under 06-Projetos/Skyrim-EverBound/docs and consult docs-everbound/GATE-ENGINE-0.2-REVISAO.md and docs-everbound/PENDENTE-INGAME.md for current acceptance evidence.
+- Run TestLab from testlab/ using its virtual environment and pytest configuration, or point pytest directly at testlab/tests. The reports directory can contain third-party test suites.
+- Use isolated profiles and disposable saves for gameplay. Record build identities and distinguish offline checks from runtime certification. Advance to v0.3 only after the Engine Integration gate passes and the maintainer explicitly approves.
