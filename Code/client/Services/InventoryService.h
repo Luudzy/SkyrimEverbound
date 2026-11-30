@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+
 struct World;
 struct TransportService;
 
@@ -9,6 +11,7 @@ struct NotifyInventoryChanges;
 struct InventoryChangeEvent;
 struct EquipmentChangeEvent;
 struct NotifyEquipmentChanges;
+struct NotifyInventorySnapshot;
 
 /**
  * @brief Manages inventories of actors and containers.
@@ -56,12 +59,17 @@ private:
      * and if so, send the new states to the server.
      */
     void RunWeaponStateUpdates() noexcept;
+    void RunEquipmentRecovery() noexcept;
+    void OnInventorySnapshot(const NotifyInventorySnapshot& acMessage) noexcept;
 
     World& m_world;
     entt::dispatcher& m_dispatcher;
     TransportService& m_transport;
     uint64_t m_nextOperationId{1}; // idempotency key for RequestInventoryChanges (server ignores repeats)
 
+    uint32_t m_nextRecoveryCookie{1};
+    std::chrono::steady_clock::time_point m_nextRecoveryRequest{};
+    entt::scoped_connection m_snapshotConnection;
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_inventoryConnection;
     entt::scoped_connection m_equipmentConnection;

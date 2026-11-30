@@ -5,6 +5,7 @@
 #endif
 
 #include <Structs/Inventory.h>
+#include <chrono>
 
 struct RemoteComponent
 {
@@ -21,4 +22,8 @@ struct RemoteComponent
 
     // Zero means no equipment recovery is pending. A new ownership epoch supersedes this marker.
     uint32_t EquipmentRecoveryEpoch{};
+    uint32_t EquipmentRecoveryCookie{};
+    uint8_t EquipmentRecoveryAttempts{};
+    std::chrono::steady_clock::time_point EquipmentRecoveryDeadline{};
+    uint64_t LastRecoveredInventoryRevision{};
 };

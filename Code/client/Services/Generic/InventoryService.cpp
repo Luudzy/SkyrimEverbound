@@ -4,6 +4,9 @@
 #include <Messages/NotifyObjectInventoryChanges.h>
 #include <Messages/RequestInventoryChanges.h>
 #include <Messages/NotifyInventoryChanges.h>
+#include <Messages/RequestInventorySnapshot.h>
+#include <Messages/NotifyInventorySnapshot.h>
+#include <Protocol.h>
 #include <Messages/RequestEquipmentChanges.h>
 #include <Messages/NotifyEquipmentChanges.h>
 #include <Messages/DrawWeaponRequest.h>
@@ -33,6 +36,7 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher,
     , m_dispatcher(aDispatcher)
     , m_transport(aTransport)
 {
+    m_snapshotConnection = m_dispatcher.sink<NotifyInventorySnapshot>().connect<&InventoryService::OnInventorySnapshot>(this);
     m_updateConnection = m_dispatcher.sink<UpdateEvent>().connect<&InventoryService::OnUpdate>(this);
     m_inventoryConnection = m_dispatcher.sink<InventoryChangeEvent>().connect<&InventoryService::OnInventoryChangeEvent>(this);
     m_equipmentConnection = m_dispatcher.sink<EquipmentChangeEvent>().connect<&InventoryService::OnEquipmentChangeEvent>(this);
@@ -43,6 +47,89 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher,
 void InventoryService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
 {
     RunWeaponStateUpdates();
+    RunEquipmentRecovery();
+}
+
+void InventoryService::RunEquipmentRecovery() noexcept
+{
+    if (!m_transport.IsOnline() || !(m_transport.GetCapabilities() & kCapInventorySnapshotRecovery))
+        return;
+
+    const auto now = std::chrono::steady_clock::now();
+    if (now < m_nextRecoveryRequest)
+        return;
+
+    auto view = m_world.view<RemoteComponent, FormIdComponent>(entt::exclude<LocalComponent, WaitingFor3D>);
+    for (auto entity : view)
+    {
+        auto& remote = view.get<RemoteComponent>(entity);
+        if (!remote.EquipmentRecoveryEpoch || remote.EquipmentRecoveryEpoch != remote.OwnershipEpoch ||
+            remote.EquipmentRecoveryAttempts >= 3 || now < remote.EquipmentRecoveryDeadline)
+            continue;
+
+        auto* pActor = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(entity).Id));
+        if (!pActor || !pActor->GetNiNode())
+            continue;
+
+        RequestInventorySnapshot request;
+        request.ServerId = remote.Id;
+        request.OwnershipEpoch = remote.OwnershipEpoch;
+        request.Cookie = m_nextRecoveryCookie++;
+        if (request.Cookie == 0)
+            request.Cookie = m_nextRecoveryCookie++;
+
+        ++remote.EquipmentRecoveryAttempts;
+        remote.EquipmentRecoveryDeadline = now + std::chrono::seconds(3);
+        m_nextRecoveryRequest = now + std::chrono::milliseconds(1250);
+        remote.EquipmentRecoveryCookie = m_transport.Send(request) ? request.Cookie : 0;
+        return;
+    }
+}
+
+void InventoryService::OnInventorySnapshot(const NotifyInventorySnapshot& acMessage) noexcept
+{
+    if (!m_transport.IsOnline() || !(m_transport.GetCapabilities() & kCapInventorySnapshotRecovery) || !acMessage.Cookie)
+        return;
+
+    auto view = m_world.view<RemoteComponent, FormIdComponent>(entt::exclude<LocalComponent, WaitingFor3D>);
+    for (auto entity : view)
+    {
+        auto& remote = view.get<RemoteComponent>(entity);
+        if (remote.Id != acMessage.ServerId || remote.OwnershipEpoch != acMessage.OwnershipEpoch ||
+            remote.EquipmentRecoveryEpoch != acMessage.OwnershipEpoch || remote.EquipmentRecoveryCookie != acMessage.Cookie ||
+            std::chrono::steady_clock::now() >= remote.EquipmentRecoveryDeadline || acMessage.Revision < remote.LastRecoveredInventoryRevision)
+            continue;
+
+        auto* pActor = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(entity).Id));
+        if (!pActor || !pActor->GetNiNode())
+            return;
+
+        remote.EquipmentRecoveryCookie = 0;
+        const uint32_t formId = view.get<FormIdComponent>(entity).Id;
+        pActor->SetActorInventory(acMessage.CurrentInventory);
+
+        if (!m_world.valid(entity) || m_world.any_of<LocalComponent, WaitingFor3D>(entity))
+            return;
+
+        auto* pRemote = m_world.try_get<RemoteComponent>(entity);
+        pActor = Cast<Actor>(TESForm::GetById(formId));
+        const auto* pForm = m_world.try_get<FormIdComponent>(entity);
+        if (!pRemote || !pActor || !pForm || pForm->Id != formId || pRemote->Id != acMessage.ServerId ||
+            pRemote->OwnershipEpoch != acMessage.OwnershipEpoch || pRemote->EquipmentRecoveryEpoch != acMessage.OwnershipEpoch)
+            return;
+
+        pRemote->LastRecoveredInventoryRevision = acMessage.Revision;
+        if (pActor->GetActorInventory() == acMessage.CurrentInventory)
+        {
+            pRemote->EquipmentRecoveryEpoch = 0;
+            pRemote->EquipmentRecoveryAttempts = 0;
+        }
+        else
+        {
+            spdlog::warn("[Deferred] inventory recovery did not converge for actor {:X} at revision {}", acMessage.ServerId, acMessage.Revision);
+        }
+        return;
+    }
 }
 
 void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEvent) noexcept
@@ -253,7 +340,14 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
         if (pushResult == DeferredEquipmentQueue::PushResult::Overflow)
         {
             pWaiting->DeferredEquipmentOverflowed = true;
-            view.get<RemoteComponent>(*it).EquipmentRecoveryEpoch = acMessage.OwnershipEpoch;
+            auto& remote = view.get<RemoteComponent>(*it);
+            if (remote.EquipmentRecoveryEpoch != acMessage.OwnershipEpoch)
+            {
+                remote.EquipmentRecoveryEpoch = acMessage.OwnershipEpoch;
+                remote.EquipmentRecoveryCookie = 0;
+                remote.EquipmentRecoveryAttempts = 0;
+                remote.EquipmentRecoveryDeadline = {};
+            }
             spdlog::error("[Deferred] equipment queue for actor {:X} overflowed ({} distinct changes): cleared, an authoritative resync is required", acMessage.ServerId, cMaxDistinctDeferredEquipment);
             return;
         }
