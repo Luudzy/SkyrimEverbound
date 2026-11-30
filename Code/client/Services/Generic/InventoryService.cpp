@@ -151,10 +151,9 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
 {
     if (acMessage.OwnershipEpoch != 0)
     {
-        Actor* pActor = nullptr;
         entt::entity actorEntity = entt::null;
 
-        auto remoteView = m_world.view<RemoteComponent, FormIdComponent>(entt::exclude<LocalComponent>);
+        auto remoteView = m_world.view<RemoteComponent>(entt::exclude<LocalComponent>);
         const auto remoteIt = std::find_if(remoteView.begin(), remoteView.end(), [remoteView, &acMessage](const entt::entity aEntity)
         {
             const auto& remoteComponent = remoteView.get<RemoteComponent>(aEntity);
@@ -164,11 +163,10 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
         if (remoteIt != remoteView.end())
         {
             actorEntity = *remoteIt;
-            pActor = Cast<Actor>(TESForm::GetById(remoteView.get<FormIdComponent>(*remoteIt).Id));
         }
         else
         {
-            auto localView = m_world.view<LocalComponent, FormIdComponent>();
+            auto localView = m_world.view<LocalComponent>();
             const auto localIt = std::find_if(localView.begin(), localView.end(), [localView, &acMessage](const entt::entity aEntity)
             {
                 const auto& localComponent = localView.get<LocalComponent>(aEntity);
@@ -178,27 +176,31 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
             if (localIt != localView.end())
             {
                 actorEntity = *localIt;
-                pActor = Cast<Actor>(TESForm::GetById(localView.get<FormIdComponent>(*localIt).Id));
             }
         }
 
-        if (!pActor)
+        if (actorEntity == entt::null)
         {
             spdlog::debug("Discarded an inventory update for actor {:X} because epoch {} is no longer current", acMessage.ServerId, acMessage.OwnershipEpoch);
             return;
         }
 
         // The 3D is not ready: SetActorInventory will replace the inventory with the spawn snapshot, which would
-        // wipe this change. Fold it into the snapshot instead of touching the actor (idempotent per message).
-        if (actorEntity != entt::null)
+        // wipe this change. Fold it into the snapshot instead of touching the actor.
+        if (auto* pWaiting = m_world.try_get<WaitingFor3D>(actorEntity))
         {
-            if (auto* pWaiting = m_world.try_get<WaitingFor3D>(actorEntity))
-            {
-                pWaiting->SpawnRequest.InventoryContent.AddOrRemoveEntry(acMessage.Item);
-                spdlog::info("[Deferred] inventory change for actor {:X} folded into the pending spawn snapshot (epoch {})", acMessage.ServerId, acMessage.OwnershipEpoch);
-                return;
-            }
+            pWaiting->SpawnRequest.InventoryContent.AddOrRemoveEntry(acMessage.Item);
+            spdlog::info("[Deferred] inventory change for actor {:X} folded into the pending spawn snapshot (epoch {})", acMessage.ServerId, acMessage.OwnershipEpoch);
+            return;
         }
+
+        const auto* pFormId = m_world.try_get<FormIdComponent>(actorEntity);
+        if (!pFormId)
+            return;
+
+        Actor* pActor = Cast<Actor>(TESForm::GetById(pFormId->Id));
+        if (!pActor)
+            return;
 
         ScopedInventoryOverride _;
 
