@@ -27,7 +27,19 @@ Player::Player(Player&& aRhs) noexcept
     , m_party{std::exchange(aRhs.m_party, {})}
     , m_questLog{std::exchange(aRhs.m_questLog, {})}
     , m_cell{std::exchange(aRhs.m_cell, {})}
+    , m_capabilities{std::exchange(aRhs.m_capabilities, 0)}
+    , m_nextInventorySnapshotRequest{std::exchange(aRhs.m_nextInventorySnapshotRequest, {})}
 {
+}
+
+bool Player::TryConsumeInventorySnapshotBudget() noexcept
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (now < m_nextInventorySnapshotRequest)
+        return false;
+
+    m_nextInventorySnapshotRequest = now + std::chrono::seconds(1);
+    return true;
 }
 
 CellIdComponent& Player::GetCellComponent() noexcept

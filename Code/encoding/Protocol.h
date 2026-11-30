@@ -12,5 +12,7 @@ inline constexpr uint32_t kProtocolVersion = 3;
 inline constexpr uint64_t kCapServerShutdownNotice = 1ull << 0; // peer understands NotifyServerShutdown
 inline constexpr uint64_t kCapOwnershipEpochEvents = 1ull << 1;  // peer sends/validates ownership epochs on DrawWeaponRequest and RequestActionEvents
 
+inline constexpr uint64_t kCapInventorySnapshotRecovery = 1ull << 2; // reserved until both recovery handlers are ready
+
 // What this build supports. The effective set for a session is the intersection of both peers.
 inline constexpr uint64_t kProtocolCapabilities = kCapServerShutdownNotice | kCapOwnershipEpochEvents;

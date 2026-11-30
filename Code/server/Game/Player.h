@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <deque>
 #include <unordered_set>
 
@@ -63,6 +64,8 @@ struct Player
         return true;
     }
 
+    [[nodiscard]] bool TryConsumeInventorySnapshotBudget() noexcept;
+
     void Send(const ServerMessage& acServerMessage, TiltedPhoques::EPacketFlags aPacketFlags = TiltedPhoques::kReliable) const;
 
 private:
@@ -80,6 +83,7 @@ private:
     uint32_t m_stringCacheId{0};
     uint16_t m_level{0};
     uint64_t m_capabilities{0};
+    std::chrono::steady_clock::time_point m_nextInventorySnapshotRequest{};
     static constexpr size_t kOperationWindow = 1024;
     std::deque<uint64_t> m_recentOperationOrder;
     std::unordered_set<uint64_t> m_recentOperationSet;

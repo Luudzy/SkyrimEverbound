@@ -6,6 +6,7 @@ struct World;
 struct UpdateEvent;
 struct RequestObjectInventoryChanges;
 struct RequestInventoryChanges;
+struct RequestInventorySnapshot;
 struct RequestEquipmentChanges;
 struct DrawWeaponRequest;
 struct PlayerLeaveCellEvent;
@@ -32,7 +33,11 @@ public:
     void OnWeaponDrawnRequest(const PacketEvent<DrawWeaponRequest>& acMessage) noexcept;
 
 private:
+    void OnInventorySnapshotRequest(const PacketEvent<RequestInventorySnapshot>& acEvent) noexcept;
+
     World& m_world;
+
+    entt::scoped_connection m_inventorySnapshotConnection;
 
     entt::scoped_connection m_inventoryChangeConnection;
     entt::scoped_connection m_equipmentChangeConnection;

@@ -7,6 +7,9 @@
 #include <Messages/NotifyObjectInventoryChanges.h>
 #include <Messages/RequestInventoryChanges.h>
 #include <Messages/NotifyInventoryChanges.h>
+#include <Messages/RequestInventorySnapshot.h>
+#include <Messages/NotifyInventorySnapshot.h>
+#include <Protocol.h>
 #include <Messages/RequestEquipmentChanges.h>
 #include <Messages/NotifyEquipmentChanges.h>
 #include <Messages/DrawWeaponRequest.h>
@@ -22,7 +25,57 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher)
 {
     m_inventoryChangeConnection = aDispatcher.sink<PacketEvent<RequestInventoryChanges>>().connect<&InventoryService::OnInventoryChanges>(this);
     m_equipmentChangeConnection = aDispatcher.sink<PacketEvent<RequestEquipmentChanges>>().connect<&InventoryService::OnEquipmentChanges>(this);
+    m_inventorySnapshotConnection = aDispatcher.sink<PacketEvent<RequestInventorySnapshot>>().connect<&InventoryService::OnInventorySnapshotRequest>(this);
     m_drawWeaponConnection = aDispatcher.sink<PacketEvent<DrawWeaponRequest>>().connect<&InventoryService::OnWeaponDrawnRequest>(this);
+}
+
+void InventoryService::OnInventorySnapshotRequest(const PacketEvent<RequestInventorySnapshot>& acEvent) noexcept
+{
+    auto* pPlayer = acEvent.GetSender();
+    if (!pPlayer || !(pPlayer->GetCapabilities() & kCapInventorySnapshotRecovery) || !pPlayer->TryConsumeInventorySnapshotBudget())
+        return;
+
+    const auto& request = acEvent.Packet;
+    if (request.Cookie == 0 || request.OwnershipEpoch == 0)
+        return;
+
+    const auto entity = static_cast<entt::entity>(request.ServerId);
+    if (!m_world.valid(entity))
+        return;
+
+    const auto* pCharacter = m_world.try_get<CharacterComponent>(entity);
+    const auto* pOwner = m_world.try_get<OwnerComponent>(entity);
+    const auto* pCell = m_world.try_get<CellIdComponent>(entity);
+    const auto* pInventory = m_world.try_get<InventoryComponent>(entity);
+    if (!pCharacter || !pOwner || !pOwner->GetOwner() || !pCell || !pInventory || pOwner->OwnershipEpoch != request.OwnershipEpoch)
+        return;
+
+    const auto& playerCell = pPlayer->GetCellComponent();
+    if (!playerCell || !*pCell || !pCell->IsInRange(playerCell, pCharacter->IsDragon()))
+        return;
+
+    // Bound the work and wire size before copying the snapshot, including nested effects.
+    constexpr size_t cMaxEntries = 512;
+    constexpr size_t cMaxEffects = 1024;
+    const auto& inventory = pInventory->GetContent();
+    if (inventory.Entries.size() > cMaxEntries)
+        return;
+
+    size_t remainingEffects = cMaxEffects;
+    for (const auto& entry : inventory.Entries)
+    {
+        if (entry.EnchantData.Effects.size() > remainingEffects)
+            return;
+        remainingEffects -= entry.EnchantData.Effects.size();
+    }
+
+    NotifyInventorySnapshot response;
+    response.ServerId = request.ServerId;
+    response.OwnershipEpoch = request.OwnershipEpoch;
+    response.Cookie = request.Cookie;
+    response.Revision = pInventory->GetRevision();
+    response.CurrentInventory = inventory;
+    pPlayer->Send(response);
 }
 
 void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept
