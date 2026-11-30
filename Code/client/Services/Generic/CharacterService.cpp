@@ -146,6 +146,12 @@ void CharacterService::ReconcileActorData(
 {
     if (auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(aEntity))
     {
+        if (pWaitingFor3D->SpawnRequest.OwnershipEpoch != aOwnershipEpoch)
+        {
+            pWaitingFor3D->DeferredEquipment.clear();
+            pWaitingFor3D->DeferredEquipmentOverflowed = false;
+        }
+
         pWaitingFor3D->SpawnRequest.InitialActorValues = acActorData.InitialActorValues;
         pWaitingFor3D->SpawnRequest.InventoryContent = acActorData.InitialInventory;
         pWaitingFor3D->SpawnRequest.IsDead = acActorData.IsDead;
@@ -842,6 +848,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
             else if (cachedRefId != 0)
                 m_world.emplace<RemoteComponent>(cEntity, acMessage.ServerId, cachedRefId, acMessage.OwnershipEpoch);
 
+            ReconcileActorData(cEntity, nullptr, acMessage.OwnershipEpoch, acMessage.CurrentActorData, false, false);
             spdlog::warn("Declined ownership of actor {:X} at epoch {} because the actor is not ready", acMessage.ServerId, acMessage.OwnershipEpoch);
             DeclineOwnership(acMessage.ServerId, acMessage.OwnershipEpoch);
             return;
