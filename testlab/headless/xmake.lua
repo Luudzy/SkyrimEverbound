@@ -30,6 +30,7 @@ local root = path.join(os.scriptdir(), "..", "..")
 
 target("everbound_headless")
     set_kind("binary")
+    set_targetdir(path.join(os.scriptdir(), "build", "$(plat)", "$(arch)", "$(mode)"))
     add_files("main.cpp")
     add_defines("STEAMNETWORKINGSOCKETS_STATIC_LINK")
     add_includedirs(

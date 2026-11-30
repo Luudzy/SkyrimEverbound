@@ -32,8 +32,12 @@ namespace
 {
 extern "C" const IMAGE_DOS_HEADER __ImageBase;
 
-constinit const uint8_t* pBasePtr = reinterpret_cast<const uint8_t*>(&__ImageBase);
-const uint8_t* kpImageEnd{pBasePtr + ((PIMAGE_NT_HEADERS)(pBasePtr + __ImageBase.e_lfanew))->OptionalHeader.SizeOfImage};
+const uint8_t* GetImageBase() noexcept
+{
+    return reinterpret_cast<const uint8_t*>(&__ImageBase);
+}
+
+const uint8_t* kpImageEnd = GetImageBase() + reinterpret_cast<const IMAGE_NT_HEADERS*>(GetImageBase() + __ImageBase.e_lfanew)->OptionalHeader.SizeOfImage;
 
 bool InRange(const uint8_t* apObj, const uint8_t* apLo, const uint8_t* apHi)
 {
@@ -44,7 +48,7 @@ bool InRange(const uint8_t* apObj, const uint8_t* apLo, const uint8_t* apHi)
 #define EXP __declspec(dllexport)
 bool EXP IsThisExeAddress(const uint8_t* apAddress)
 {
-    return InRange(apAddress, pBasePtr, kpImageEnd);
+    return InRange(apAddress, GetImageBase(), kpImageEnd);
 }
 
 bool EXP IsGameMemoryAddress(const uint8_t* apAddress)
