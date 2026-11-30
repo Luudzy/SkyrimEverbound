@@ -387,22 +387,33 @@ void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const
 
 void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEvent) noexcept
 {
-    auto remoteView = m_world.view<FormIdComponent, RemoteComponent>();
-    for (auto entity : remoteView)
+    const auto remoteView = m_world.view<RemoteComponent>();
+    const Vector<entt::entity> remoteEntities(remoteView.begin(), remoteView.end());
+    for (const auto entity : remoteEntities)
     {
-        auto& formIdComponent = remoteView.get<FormIdComponent>(entity);
-
-        auto pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-        if (!pActor)
+        if (!m_world.valid(entity))
             continue;
 
-        if (pActor->GetExtension()->IsRemotePlayer())
-            pActor->Delete();
-        else
-            pActor->GetExtension()->SetRemote(false);
+        if (const auto* pFormId = m_world.try_get<FormIdComponent>(entity))
+        {
+            if (auto* pActor = Cast<Actor>(TESForm::GetById(pFormId->Id)))
+            {
+                if (pActor->GetExtension()->IsRemotePlayer())
+                    pActor->Delete();
+                else
+                    pActor->GetExtension()->SetRemote(false);
+            }
+        }
+
+        if (!m_world.valid(entity))
+            continue;
+
+        DeleteRemoteEntityComponents(entity);
+        if (m_world.orphan(entity))
+            m_world.destroy(entity);
     }
 
-    m_world.clear<WaitingForAssignmentComponent, LocalComponent, RemoteComponent>();
+    m_world.clear<WaitingForAssignmentComponent, LocalComponent>();
 
     for (const auto& [formId, pickFormId] : m_pendingLeveledConforms)
     {
