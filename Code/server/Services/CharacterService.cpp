@@ -41,6 +41,7 @@
 #include <Messages/NotifyActorTeleport.h>
 
 #include <Setting.h>
+#include <OwnershipEpoch.h>
 #include <QuestEntityRegistry.h>
 namespace
 {
@@ -1040,9 +1041,7 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
 
     const uint32_t oldOwnerId = pOldOwner ? pOldOwner->GetId() : 0;
     const uint32_t oldEpoch = ownerComponent.OwnershipEpoch;
-    uint32_t newEpoch = oldEpoch + 1;
-    if (newEpoch == 0)
-        newEpoch = 1;
+    const uint32_t newEpoch = OwnershipEpoch::Next(oldEpoch);
 
     NotifyOwnershipTransfer notify{};
     notify.ServerId = World::ToInteger(aEntity);

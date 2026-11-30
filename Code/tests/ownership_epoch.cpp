@@ -14,7 +14,9 @@
 #include <Messages/ClientMessageFactory.h>
 #include <Messages/DrawWeaponRequest.h>
 #include <Messages/RequestActionEvents.h>
+#include <OwnershipEpoch.h>
 #include <Protocol.h>
+#include <limits>
 
 using namespace TiltedPhoques;
 
@@ -201,4 +203,19 @@ TEST_CASE("truncated epoch fields fail closed", "[protocol.epoch]")
             CHECK_FALSE(usableEpoch);
         }
     }
+}
+
+TEST_CASE("Ownership transfer epochs reject stale messages across wrap", "[protocol.epoch]")
+{
+    constexpr uint32_t cLast = std::numeric_limits<uint32_t>::max();
+    CHECK(OwnershipEpoch::Next(0) == 1);
+    CHECK(OwnershipEpoch::Next(cLast) == 1);
+    CHECK(OwnershipEpoch::IsNewer(1, 0));
+    CHECK(OwnershipEpoch::IsNewer(9, 8));
+    CHECK(OwnershipEpoch::IsNewer(1, cLast));
+    CHECK_FALSE(OwnershipEpoch::IsNewer(cLast, 1));
+    CHECK_FALSE(OwnershipEpoch::IsNewer(8, 9));
+    CHECK_FALSE(OwnershipEpoch::IsNewer(8, 8));
+    CHECK_FALSE(OwnershipEpoch::IsNewer(0, cLast));
+    CHECK_FALSE(OwnershipEpoch::IsNewer(0x80000001u, 1));
 }

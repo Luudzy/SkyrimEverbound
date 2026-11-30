@@ -39,6 +39,7 @@
 
 #include <Structs/ActionEvent.h>
 #include <Messages/AssignCharacterRequest.h>
+#include <OwnershipEpoch.h>
 #include <QuestEntityRegistry.h>
 #include <Messages/AssignCharacterResponse.h>
 #include <Messages/ServerReferencesMoveRequest.h>
@@ -829,7 +830,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
             currentEpoch = pRemoteComponent->OwnershipEpoch;
     }
 
-    if (currentEpoch != 0 && acMessage.OwnershipEpoch <= currentEpoch)
+    if (!OwnershipEpoch::IsNewer(acMessage.OwnershipEpoch, currentEpoch))
     {
         spdlog::debug("Ignored stale ownership update for actor {:X} at epoch {}; current epoch is {}", acMessage.ServerId, acMessage.OwnershipEpoch, currentEpoch);
         return;
