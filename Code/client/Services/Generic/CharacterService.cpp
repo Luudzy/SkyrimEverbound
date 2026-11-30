@@ -879,7 +879,12 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
             m_world.remove<LocalAnimationComponent, LocalComponent>(cEntity);
             if (m_world.all_of<RemoteComponent>(cEntity))
-                m_world.get<RemoteComponent>(cEntity).OwnershipEpoch = acMessage.OwnershipEpoch;
+            {
+                auto& remote = m_world.get<RemoteComponent>(cEntity);
+                if (remote.OwnershipEpoch != acMessage.OwnershipEpoch)
+                    remote.EquipmentRecoveryEpoch = 0;
+                remote.OwnershipEpoch = acMessage.OwnershipEpoch;
+            }
             else if (cachedRefId != 0)
                 m_world.emplace<RemoteComponent>(cEntity, acMessage.ServerId, cachedRefId, acMessage.OwnershipEpoch);
 
@@ -931,6 +936,8 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
     }
     else if (auto* pRemoteComponent = m_world.try_get<RemoteComponent>(cEntity))
     {
+        if (pRemoteComponent->OwnershipEpoch != acMessage.OwnershipEpoch)
+            pRemoteComponent->EquipmentRecoveryEpoch = 0;
         pRemoteComponent->OwnershipEpoch = acMessage.OwnershipEpoch;
     }
 

@@ -18,4 +18,7 @@ struct RemoteComponent
     uint32_t Id;
     uint32_t CachedRefId;
     uint32_t OwnershipEpoch;
+
+    // Zero means no equipment recovery is pending. A new ownership epoch supersedes this marker.
+    uint32_t EquipmentRecoveryEpoch{};
 };

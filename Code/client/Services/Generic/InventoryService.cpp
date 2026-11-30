@@ -253,6 +253,7 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
         if (pushResult == DeferredEquipmentQueue::PushResult::Overflow)
         {
             pWaiting->DeferredEquipmentOverflowed = true;
+            view.get<RemoteComponent>(*it).EquipmentRecoveryEpoch = acMessage.OwnershipEpoch;
             spdlog::error("[Deferred] equipment queue for actor {:X} overflowed ({} distinct changes): cleared, an authoritative resync is required", acMessage.ServerId, cMaxDistinctDeferredEquipment);
             return;
         }
