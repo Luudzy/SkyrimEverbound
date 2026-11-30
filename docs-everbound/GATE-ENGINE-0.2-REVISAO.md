@@ -68,3 +68,9 @@ No candidato fe659dd0 (tag de autenticação v1.8.4-33-gfe659dd0), o smoke no pe
 O smoke negativo no artefato instrumentado histórico bin-attachneg confirmou a recusa em runtime. O preflight aprovou sete assinaturas e a verificação pós-attach injetou a falha para o ID 38934. O cliente registrou o erro fatal e encerrou sem abrir janela de jogo. A integridade dos 2.064 arquivos pessoais foi confirmada antes e depois. A injeção simula o resultado da checagem pós-attach. A repetição com -ExpectedLauncherExitCode 4 capturou diretamente o código 4 do cliente e confirmou zero janelas de jogo. Ainda falta observar uma falha real de MinHook.
 
 A repetição do preflight negativo com bin-preflightneg e -ExpectedLauncherExitCode 4 confirmou a saída 4, zero janelas e diagnóstico no log de preflight. Os 2.064 arquivos pessoais também permaneceram intactos. QA2-ENG-01 tem evidência de recusa anterior à instalação e QA2-ENG-03 tem evidência de recusa pós-attach simulada. O gate segue aberto pela matriz comparável V0/V1/V2, reconexão, ciclo de vida e desempenho. A disposição de CommonLibSSE permanece registrada no ADR-0011.
+
+## Candidato aa427374
+
+O build nativo releasedbg com MSVC 2026, o headless e a UI Angular compilada com pnpm 8.15.9 geraram o candidato local. O manifesto verificou 502 arquivos. O binário incorpora uma alteração preexistente de TiltedUI identificada no manifesto. TPTests passou em 43 casos e 411 asserções. O TestLab executado passou em 60 casos e ignorou dois, com a suíte de reprodução ofensiva fora desta rodada.
+
+Na primeira tentativa de startup o segundo cliente passou o preflight e ficou sem confirmação de attach até o timeout; o supervisor encerrou esse processo. Na repetição de 55 segundos, duas janelas abriram simultaneamente e os dois launchers saíram com código 0. Os 2.064 arquivos pessoais permaneceram idênticos nas duas tentativas. O gate de gameplay e a comparação de desempenho continuam em aberto.

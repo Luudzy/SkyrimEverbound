@@ -6,8 +6,8 @@ Tudo que foi implementado ou analisado offline e **ainda não foi verificado em 
 
 | Id | O que rodar | Esperado | Estado |
 |---|---|---|---|
-| P02-1 | V2 (piloto, `-EquipmentPilot`) com o roteiro S1–S6 do protocolo, 2 clientes, 10 min | equip/unequip nos dois sentidos, deltas de inventário, reconexão do B, célula, posse, despawn; `equip_stack` no log | NÃO RODADO (V2 abriu sem jogadores) |
-| P02-2 | Attach negativo: launcher `bin-attachneg` (`TP_EVB_ATTACH_TEST_FAIL_ID=38934`) | log `attach verification failed` + saída com código 4, sem jogo | NÃO RODADO |
+| P02-1 | V2 (piloto, `-EquipmentPilot`) com o roteiro S1–S6 do protocolo, 2 clientes, 10 min | equip/unequip nos dois sentidos, deltas de inventário, reconexão do B, célula, posse, despawn; `equip_stack` no log | PENDENTE. Smoke aa427374 confirmou duas janelas na segunda tentativa. Entrada jogável e reconexão ainda abertas |
+| P02-2 | Attach negativo: launcher `bin-attachneg` (`TP_EVB_ATTACH_TEST_FAIL_ID=38934`) | log `attach verification failed` + saída com código 4, sem jogo | PASS instrumentado, código 4 e zero janelas. Falha real de MinHook aberta |
 | P02-3 | Mesmo roteiro e mesma duração em V0, V1, V2 para desempenho comparável | CPU/RSS e frame time comparáveis | V0 ~10 min, V1 ~5 min: não equivalentes |
 | P02-4 | Servidor `/quit` com jogadores: investigar código 0xC000013A visto na V2 | código 0 e cliente avisado | anomalia sem causa |
 | P02-5 | Cadáver girando no mesmo lugar (STAB-026/027), visto também no baseline | corpo parado, loot no mesmo lugar | aberto |
