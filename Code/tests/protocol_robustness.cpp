@@ -412,3 +412,45 @@ TEST_CASE("Populated character inventory survives server message decoding", "[pr
     CHECK(effect.RawCost == 8.0f);
     CHECK(effect.EffectId == GameId(2, 0x179));
 }
+
+TEST_CASE("Inventory recovery messages preserve actor identity and revision", "[protocol.inventory]")
+{
+    auto roundTrip = [](const auto& aMessage, const auto& aFactory)
+    {
+        Buffer buffer(512);
+        Buffer::Writer writer(&buffer);
+        aMessage.Serialize(writer);
+        ViewBuffer packet(const_cast<uint8_t*>(buffer.GetData()), (writer.GetBitPosition() + 7) / 8);
+        Buffer::Reader reader(&packet);
+        auto result = aFactory.Extract(reader);
+        REQUIRE(result);
+        REQUIRE(result->GetOpcode() == aMessage.Opcode);
+        using MessageType = std::decay_t<decltype(aMessage)>;
+        return CastUnique<MessageType>(std::move(result));
+    };
+
+    RequestInventorySnapshot request;
+    request.ServerId = 0x01700041;
+    request.OwnershipEpoch = 17;
+    request.Cookie = 0x102304;
+    const auto decodedRequest = roundTrip(request, ClientMessageFactory{});
+    CHECK(decodedRequest->ServerId == request.ServerId);
+    CHECK(decodedRequest->OwnershipEpoch == request.OwnershipEpoch);
+    CHECK(decodedRequest->Cookie == request.Cookie);
+
+    NotifyInventorySnapshot response;
+    response.ServerId = request.ServerId;
+    response.OwnershipEpoch = request.OwnershipEpoch;
+    response.Cookie = request.Cookie;
+    response.Revision = 0x123456789a;
+    auto& item = response.CurrentInventory.Entries.emplace_back();
+    item.BaseId = GameId(2, 0x413);
+    item.Count = 3;
+    item.ExtraWorn = true;
+    const auto decodedResponse = roundTrip(response, ServerMessageFactory{});
+    CHECK(decodedResponse->ServerId == request.ServerId);
+    CHECK(decodedResponse->OwnershipEpoch == request.OwnershipEpoch);
+    CHECK(decodedResponse->Cookie == request.Cookie);
+    CHECK(decodedResponse->Revision == response.Revision);
+    CHECK(decodedResponse->CurrentInventory == response.CurrentInventory);
+}

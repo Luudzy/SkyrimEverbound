@@ -54,6 +54,7 @@ enum ClientOpcode : unsigned char
     kRequestRemoveWaypoint,
     kSetTimeCommandRequest,
     kRequestActionEvents,
+    kRequestInventorySnapshot,
     kClientOpcodeMax
 };
 
@@ -115,5 +116,6 @@ enum ServerOpcode : unsigned char
     kNotifySetTimeResult,
     kNotifyActionEvents,
     kNotifyServerShutdown,
+    kNotifyInventorySnapshot,
     kServerOpcodeMax
 };
