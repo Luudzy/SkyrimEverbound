@@ -83,6 +83,9 @@ public static class EverboundQaWindow {
     [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
     public static IntPtr Find(int owner) {
         IntPtr found = IntPtr.Zero;
         EnumWindows((window, state) => {
@@ -157,7 +160,16 @@ try {
     $until = $started.AddSeconds($ObserveSeconds)
     while ((Get-Date) -lt $until) {
         $clients = @(Get-QaClient)
-        $visible = @($clients | Where-Object { [EverboundQaWindow]::Find($_.Id) -ne [IntPtr]::Zero })
+        $visible = @(foreach ($client in $clients) {
+            $window = [EverboundQaWindow]::Find($client.Id)
+            if ($window -eq [IntPtr]::Zero) { continue }
+            if ($windows.Add($client.Id)) {
+                $foreground = $window -eq [EverboundQaWindow]::GetForegroundWindow()
+                $startupMs = [int]((Get-Date) - $started).TotalMilliseconds
+                Write-Information "qa_window_ready pid=$($client.Id) hwnd=$($window.ToInt64()) foreground=$foreground elapsed_ms=$startupMs" -InformationAction Continue
+            }
+            $client
+        })
         foreach ($client in $clients) {
             if ($seen.ContainsKey($client.Id)) { continue }
             try {
@@ -169,7 +181,6 @@ try {
                 Write-Output "launcher_handle_unavailable pid=$($client.Id)"
             }
         }
-        foreach ($client in $visible) { [void]$windows.Add($client.Id) }
         $simultaneousWindows = [Math]::Max($simultaneousWindows, $visible.Count)
         if ($visible.Count -gt 0 -and $parents.Count -lt $ClientCount) {
             # Forward another launch through the current organizer, sharing the same disposable profile.
