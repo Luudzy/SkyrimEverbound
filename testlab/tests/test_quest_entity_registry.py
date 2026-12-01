@@ -117,6 +117,19 @@ def test_quest_restart_opens_a_new_instance(qer_server, report):
 
 
 @pytest.mark.server
+def test_same_reference_reported_alive_after_death_is_not_a_respawn(qer_server, report):
+    r = _run(qer_server.port, "qer-stale:25:ef1:a27cc", timeout_ms=10000)
+    rs = _responses(r.stdout)
+    time.sleep(2.5)
+    log = qer_server.log_text()
+    respawned = bool(re.search(r"Quest alias Soldier1 \(25\) respawned", log))
+    noted = "not a respawn" in log
+    passed = r.returncode == 0 and len(rs) == 2 and rs[0][1] == rs[1][1] and not respawned and noted
+    report.add("QER-stale-death-not-respawn", "PASS" if passed else "FAIL", {"responses": rs, "respawn_logged": respawned, "noted": noted}, "same reference alive after dead is a state correction, not a new generation")
+    assert passed, (rs, respawned, noted)
+
+
+@pytest.mark.server
 def test_respawn_after_death_starts_a_new_generation(qer_server, report):
     r = _run(qer_server.port, "qer-respawn:25:ef0:a27cc", timeout_ms=10000)
     rs = _responses(r.stdout)

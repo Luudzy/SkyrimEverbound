@@ -438,7 +438,7 @@ public:
             {
                 m_sentAssign = true;
                 ParseQerMode();
-                const bool deadFirst = QerKind() == "respawn";
+                const bool deadFirst = QerKind() == "respawn" || QerKind() == "stale";
                 std::cout << "[client] QER register alias=" << m_qerAlias << " ref=" << std::hex << m_qerRef << " base=" << m_qerBase << std::dec << " kind=" << QerKind() << "\n" << std::flush;
                 SendMsg(MakeQerRequest(501, deadFirst));
             }
@@ -622,7 +622,14 @@ public:
             }
             else if (IsQerMode() && QerKind() == "respawn" && m_assignResponses.size() == 1)
             {
-                SendMsg(MakeQerRequest(502, false)); // the alias respawned a live actor after the dead one
+                ++m_qerRef; // the quest created a NEW actor for the alias: a different local reference
+                SendMsg(MakeQerRequest(502, false));
+            }
+            else if (IsQerMode() && QerKind() == "stale" && m_assignResponses.size() == 1)
+            {
+                // The SAME local reference is registered again as alive while the server recorded it dead: a state
+                // disagreement (late or lost death update), not evidence of a respawn.
+                SendMsg(MakeQerRequest(502, false));
             }
             else if (IsQerMode() && (QerKind() == "reg" || QerKind() == "hold"))
             {
@@ -957,7 +964,7 @@ int main(int argc, char** argv)
         if (mode.rfind("qer-", 0) == 0)
         {
             const std::string kind = mode.substr(4, mode.find(':') - 4);
-            const size_t expected = kind == "restart" ? 3 : (kind == "respawn" ? 2 : 1);
+            const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale") ? 2 : 1);
             if (kind != "hold" && client.m_assignResponses.size() >= expected)
             {
                 if (client.m_actionTime.time_since_epoch().count() == 0)
@@ -1016,7 +1023,7 @@ int main(int argc, char** argv)
     if (mode.rfind("qer-", 0) == 0)
     {
         const std::string kind = mode.substr(4, mode.find(':') - 4);
-        const size_t expected = kind == "restart" ? 3 : (kind == "respawn" ? 2 : 1);
+        const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale") ? 2 : 1);
         return (client.m_gotAuthResponse && client.m_assignResponses.size() >= expected) ? 0 : 1;
     }
 

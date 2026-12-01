@@ -279,7 +279,14 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                 const bool narrativeAuthority = QuestService::IsProtagonistModeEnabled() && partyId && pCurrentOwner
                     && pCurrentOwner->GetParty().JoinedPartyId == partyId && partyService.IsPlayerLeader(acMessage.pPlayer);
 
-                if ((sameOwner || narrativeAuthority) && character.IsDead() && !message.CurrentActorData.IsDead)
+                // A dead canonical actor that the registrant now reports alive is a respawn only when the quest created a
+                // different reference for the alias. The same local reference reported alive again is a state disagreement
+                // (late or lost death update): keep the entity and let the registrant's description correct it.
+                const bool sameLocalReference = origin.RegistrantId == acMessage.pPlayer->GetId() && origin.RegistrantLocalRef == refId.BaseId;
+                if ((sameOwner || narrativeAuthority) && character.IsDead() && !message.CurrentActorData.IsDead && sameLocalReference)
+                    spdlog::debug("Quest alias {} ({}): entity {:X} is recorded dead but the same reference {:X} reports alive; not a respawn", pAlias->Name, pAlias->AliasId, World::ToInteger(cEntity), refId.BaseId);
+
+                if ((sameOwner || narrativeAuthority) && character.IsDead() && !message.CurrentActorData.IsDead && !sameLocalReference)
                 {
                     // The alias respawned a dead actor: a new creation generation of the same alias, not a replica.
                     const uint32_t nextGeneration = origin.Generation + 1;
@@ -850,7 +857,7 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
 
         if (message.QuestId != GameId{} && QuestEntityRegistry::FindPilotAlias(message.QuestId, message.QuestAliasId))
         {
-            m_world.emplace<QuestOriginComponent>(cEntity, message.QuestId, message.QuestAliasId, m_world.GetQuestService().GetQuestInstance(message.QuestId), aQuestGeneration);
+            m_world.emplace<QuestOriginComponent>(cEntity, message.QuestId, message.QuestAliasId, m_world.GetQuestService().GetQuestInstance(message.QuestId), aQuestGeneration, acMessage.pPlayer->GetId(), gameId.BaseId);
             spdlog::debug("Entity {:X} is canonical for quest {:x}:{:x} alias {} (generation {})", World::ToInteger(cEntity), message.QuestId.ModId, message.QuestId.BaseId, message.QuestAliasId, aQuestGeneration);
         }
     }

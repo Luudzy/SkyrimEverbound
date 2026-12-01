@@ -12,11 +12,13 @@
  */
 struct QuestOriginComponent
 {
-    QuestOriginComponent(const GameId& aQuestId, uint32_t aAliasId, uint32_t aInstance, uint32_t aGeneration)
+    QuestOriginComponent(const GameId& aQuestId, uint32_t aAliasId, uint32_t aInstance, uint32_t aGeneration, uint32_t aRegistrantId = 0, uint32_t aRegistrantLocalRef = 0)
         : QuestId(aQuestId)
         , AliasId(aAliasId)
         , Instance(aInstance)
         , Generation(aGeneration)
+        , RegistrantId(aRegistrantId)
+        , RegistrantLocalRef(aRegistrantLocalRef)
     {
     }
 
@@ -24,4 +26,6 @@ struct QuestOriginComponent
     uint32_t AliasId;
     uint32_t Instance;   // quest execution instance (bumped when the quest is started or stopped)
     uint32_t Generation; // creation generation within an instance (bumped when a dead alias actor is legitimately respawned)
+    uint32_t RegistrantId;       // player that registered this generation's local actor (0 = unknown)
+    uint32_t RegistrantLocalRef; // that player's local reference id, only meaningful together with RegistrantId
 };
