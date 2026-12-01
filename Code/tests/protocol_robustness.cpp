@@ -454,3 +454,47 @@ TEST_CASE("Inventory recovery messages preserve actor identity and revision", "[
     CHECK(decodedResponse->Revision == response.Revision);
     CHECK(decodedResponse->CurrentInventory == response.CurrentInventory);
 }
+
+
+TEST_CASE("Movement factories accept legacy payloads and validate epoch trailers", "[protocol.movement]")
+{
+    const auto check = [](auto aMessage, const auto& aFactory)
+    {
+        constexpr uint32_t cActor = 0x1700041u;
+        aMessage.Tick = 101;
+        aMessage.Updates[cActor].CellId = GameId(0, 0x9644);
+        const auto decode = [&aFactory](Buffer& aBuffer, size_t aBytes)
+        {
+            ViewBuffer packet(aBuffer.GetWriteData(), aBytes);
+            Buffer::Reader reader(&packet);
+            return aFactory.Extract(reader);
+        };
+
+        Buffer legacy(512);
+        Buffer::Writer legacyWriter(&legacy);
+        aMessage.Serialize(legacyWriter);
+        auto decoded = decode(legacy, legacyWriter.Size());
+        REQUIRE(decoded);
+        CHECK(*CastUnique<decltype(aMessage)>(std::move(decoded)) == aMessage);
+
+        Buffer current(512);
+        Buffer::Writer currentWriter(&current);
+        aMessage.OwnershipEpochs[cActor] = 300;
+        aMessage.Serialize(currentWriter);
+        decoded = decode(current, currentWriter.Size());
+        REQUIRE(decoded);
+        CHECK(*CastUnique<decltype(aMessage)>(std::move(decoded)) == aMessage);
+        CHECK_FALSE(decode(current, currentWriter.Size() - 1));
+
+        // The tail must refer to a snapshot carried in this same packet.
+        Buffer unrelated(512);
+        Buffer::Writer unrelatedWriter(&unrelated);
+        aMessage.OwnershipEpochs.clear();
+        aMessage.OwnershipEpochs[cActor + 1] = 300;
+        aMessage.Serialize(unrelatedWriter);
+        CHECK_FALSE(decode(unrelated, unrelatedWriter.Size()));
+    };
+
+    check(ClientReferencesMoveRequest{}, ClientMessageFactory{});
+    check(ServerReferencesMoveRequest{}, ServerMessageFactory{});
+}

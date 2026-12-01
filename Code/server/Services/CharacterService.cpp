@@ -529,6 +529,7 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
     // The canonical position and cell must only advance on the current owner's capture timeline.
     // Packets can still be reordered between the relay and its recipients.
     Map<Player*, ServerReferencesMoveRequest> messages;
+    const bool cRequireEpoch = (acMessage.pPlayer->GetCapabilities() & kCapMovementOwnershipEpoch) != 0;
 
     for (auto& [id, movement] : message.Updates)
     {
@@ -543,6 +544,10 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
 
         auto& movementComponent = view.get<MovementComponent>(*itor);
         const uint32_t cEpoch = view.get<OwnerComponent>(*itor).OwnershipEpoch;
+        const auto epoch = message.OwnershipEpochs.find(id);
+        if (epoch == message.OwnershipEpochs.end() ? cRequireEpoch : (epoch->second == 0 || epoch->second != cEpoch))
+            continue;
+
         if (movementComponent.CaptureEpoch == cEpoch && message.Tick <= movementComponent.Tick)
             continue;
 
@@ -568,6 +573,8 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
             auto& relay = messages[pPlayer];
             relay.Tick = message.Tick;
             relay.Updates[id] = movement;
+            if (pPlayer->GetCapabilities() & kCapMovementOwnershipEpoch)
+                relay.OwnershipEpochs[id] = cEpoch;
         }
     }
 

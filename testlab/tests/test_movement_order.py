@@ -1,6 +1,7 @@
 """Out-of-order and duplicate snapshots must not rewind the server's spawn position."""
 import re
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,8 @@ HEADLESS = Path(__file__).resolve().parents[1] / "headless/build/windows/x64/rel
 
 
 @pytest.mark.server
-def test_movement_order_preserves_canonical_position(run_dir, report):
+@pytest.mark.parametrize("mode", ["movement-order", "legacy-movement-order"])
+def test_movement_order_preserves_canonical_position(run_dir, report, mode):
     assert HEADLESS.is_file(), "Build the matching TestLab headless client"
     server = DedicatedServer(run_dir / "server-movement")
     server.password = ""
@@ -19,13 +21,60 @@ def test_movement_order_preserves_canonical_position(run_dir, report):
     try:
         result = subprocess.run(
             [str(HEADLESS), "--host", "127.0.0.1", "--port", str(server.port),
-             "--mode", "movement-order", "--timeout-ms", "6000", "--password", ""],
+             "--mode", mode, "--timeout-ms", "6000", "--password", ""],
             capture_output=True, text=True, timeout=20,
         )
         observed = re.findall(r"MOVEMENT_ORDER: CanonicalX=([\d.]+)", result.stdout)
         passed = result.returncode == 0 and observed == ["102", "102"]
-        report.add("MOVE-ORDER-canonical", "PASS" if passed else "FAIL",
+        report.add(f"MOVE-ORDER-canonical-{mode}", "PASS" if passed else "FAIL",
                    {"position_x": observed}, "Ticks 100, 102, 101, then a conflicting duplicate 102")
         assert passed, result.stdout + result.stderr
     finally:
+        server.stop()
+
+
+@pytest.mark.server
+def test_movement_epoch_fences_an_a_to_b_to_a_handoff(run_dir, report):
+    assert HEADLESS.is_file(), "Build the matching TestLab headless client"
+    server = DedicatedServer(run_dir / "server-movement-handoff")
+    server.password = ""
+    server.start()
+    clients = []
+    a_log = run_dir / "movement-handoff-a.log"
+    b_log = run_dir / "movement-handoff-b.log"
+
+    def start(mode, log):
+        with log.open("w", encoding="utf-8") as stream:
+            client = subprocess.Popen(
+                [str(HEADLESS), "--host", "127.0.0.1", "--port", str(server.port),
+                 "--mode", mode, "--timeout-ms", "8000", "--password", ""],
+                stdout=stream, stderr=subprocess.STDOUT,
+            )
+        clients.append(client)
+        return client
+
+    try:
+        a = start("movement-handoff-a", a_log)
+        deadline = time.monotonic() + 5
+        while "MOVEMENT_HANDOFF: Epoch=1 CanonicalX=100" not in a_log.read_text(encoding="utf-8"):
+            if a.poll() is not None or time.monotonic() >= deadline:
+                pytest.fail(a_log.read_text(encoding="utf-8"))
+            time.sleep(0.025)
+
+        start("movement-handoff-b", b_log)
+        assert a.wait(timeout=10) == 0
+        a_output = a_log.read_text(encoding="utf-8")
+        b_output = b_log.read_text(encoding="utf-8")
+        observed = re.findall(r"MOVEMENT_HANDOFF: Epoch=(\d+) CanonicalX=([\d.]+)", a_output)
+        relay = "MOVEMENT_RELAY: Tick=10 Epoch=2 X=10" in a_output
+        passed = observed == [("1", "100"), ("3", "10"), ("3", "1")] and relay
+        report.add("MOVE-EPOCH-A-B-A", "PASS" if passed else "FAIL",
+                   {"canonical": observed, "epoch_on_relay": relay},
+                   "A to B to A, lower capture ticks and rejection of a delayed epoch-1 update")
+        assert passed, a_output + b_output
+    finally:
+        for client in clients:
+            if client.poll() is None:
+                client.kill()
+            client.wait(timeout=5)
         server.stop()

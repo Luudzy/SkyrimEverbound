@@ -33,6 +33,8 @@
 #include <Messages/PartyCreateRequest.h>
 #include <Messages/NotifyQuestUpdate.h>
 #include <Messages/ClientReferencesMoveRequest.h>
+#include <Messages/ServerReferencesMoveRequest.h>
+#include <Messages/EnterInteriorCellRequest.h>
 #include <Messages/SendChatMessageRequest.h>
 #include <Messages/RequestActionEvents.h>
 #include <vector>
@@ -193,6 +195,29 @@ public:
         req.CellId = GameId{0, 0x9644};
         req.WorldSpaceId = GameId{0, 0x3C};
         return req;
+    }
+
+    bool IsMovementOrderMode() const { return m_mode == "movement-order" || m_mode == "legacy-movement-order"; }
+
+    void SendMovement(uint32_t aServerId, uint64_t aTick, float aPosition, std::optional<uint32_t> aEpoch)
+    {
+        ClientReferencesMoveRequest snapshot;
+        snapshot.Tick = aTick;
+        auto& movement = snapshot.Updates[aServerId];
+        movement.CellId = {0, 0x9644u};
+        movement.Position = glm::vec3(aPosition, 0.f, 0.f);
+        if (aEpoch)
+            snapshot.OwnershipEpochs[aServerId] = *aEpoch;
+        SendMsg(snapshot); // Reliable delivery makes the injected arrival order deterministic.
+    }
+
+    void ReleaseMovementActor(uint32_t aServerId, uint32_t aEpoch)
+    {
+        RequestOwnershipTransfer request{};
+        request.ServerId = aServerId;
+        request.OwnershipEpoch = aEpoch;
+        request.Reason = OwnershipReleaseReason::Relinquish;
+        SendMsg(request);
     }
 
     // QER pilot modes: "qer-<kind>:<alias>:<localRefHex>:<npcBaseHex>[:<questFormHex>]", kind = reg | hold | restart | respawn.
@@ -489,10 +514,19 @@ public:
                 SendMsg(MakeNpcAssignRequest(101, refId, 0x6789u));
             }
 
-            if (m_mode == "movement-order" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            if ((IsMovementOrderMode() || m_mode == "movement-handoff-a" || m_mode == "movement-handoff-b") &&
+                pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
                 m_sentAssign = true;
-                SendMsg(MakeNpcAssignRequest(701, 0x22345u, 0x6789u));
+                EnterInteriorCellRequest enter;
+                enter.CellId = {0, 0x9644u};
+                SendMsg(enter);
+                if (m_mode != "movement-handoff-b")
+                {
+                    auto request = MakeNpcAssignRequest(701, 0x22345u, 0x6789u);
+                    request.WorldSpaceId = {};
+                    SendMsg(request);
+                }
             }
 
             if (m_mode == "dup-assign-player" &&
@@ -619,31 +653,42 @@ public:
                       << " Owner=" << (pResp->Owner ? 1 : 0)
                       << "\n" << std::flush;
 
-            if (m_mode == "movement-order" && pResp->Cookie == 701 && pResp->Owner)
+            if (IsMovementOrderMode() && pResp->Cookie == 701 && pResp->Owner)
             {
+                const std::optional<uint32_t> cEpoch = m_mode == "movement-order" ? std::optional{pResp->OwnershipEpoch} : std::nullopt;
                 for (const uint64_t tick : {100u, 102u, 101u})
-                {
-                    ClientReferencesMoveRequest snapshot;
-                    snapshot.Tick = tick;
-                    auto& movement = snapshot.Updates[pResp->ServerId];
-                    movement.CellId = {0, 0x123u};
-                    movement.Position = glm::vec3(static_cast<float>(tick), 0.f, 0.f);
-                    SendMsg(snapshot); // Reliable delivery makes the injected arrival order deterministic.
-                }
+                    SendMovement(pResp->ServerId, tick, static_cast<float>(tick), cEpoch);
                 SendMsg(MakeNpcAssignRequest(702, 0x22345u, 0x6789u));
             }
-            else if (m_mode == "movement-order" && (pResp->Cookie == 702 || pResp->Cookie == 703))
+            else if (IsMovementOrderMode() && (pResp->Cookie == 702 || pResp->Cookie == 703))
             {
                 std::cout << "[client] MOVEMENT_ORDER: CanonicalX=" << pResp->Position.x << '\n' << std::flush;
                 if (pResp->Cookie == 702)
                 {
-                    ClientReferencesMoveRequest duplicate;
-                    duplicate.Tick = 102;
-                    auto& movement = duplicate.Updates[pResp->ServerId];
-                    movement.CellId = {0, 0x123u};
-                    movement.Position = glm::vec3(900.f, 0.f, 0.f);
-                    SendMsg(duplicate);
+                    const std::optional<uint32_t> cEpoch = m_mode == "movement-order" ? std::optional{pResp->OwnershipEpoch} : std::nullopt;
+                    SendMovement(pResp->ServerId, 102, 900.f, cEpoch);
+                    if (cEpoch)
+                    {
+                        SendMovement(pResp->ServerId, 103, 901.f, std::nullopt);
+                        SendMovement(pResp->ServerId, 104, 902.f, 0u);
+                        SendMovement(pResp->ServerId, 105, 903.f, *cEpoch + 1);
+                        SendMovement(pResp->ServerId, 106, 904.f, *cEpoch - 1);
+                    }
                     SendMsg(MakeNpcAssignRequest(703, 0x22345u, 0x6789u));
+                }
+            }
+            else if (m_mode == "movement-handoff-a" && pResp->Cookie == 701 && pResp->Owner)
+            {
+                SendMovement(pResp->ServerId, 100, 100.f, pResp->OwnershipEpoch);
+                SendMsg(MakeNpcAssignRequest(704, 0x22345u, 0x6789u));
+            }
+            else if (m_mode == "movement-handoff-a" && (pResp->Cookie == 704 || pResp->Cookie == 705 || pResp->Cookie == 706))
+            {
+                std::cout << "[client] MOVEMENT_HANDOFF: Epoch=" << pResp->OwnershipEpoch << " CanonicalX=" << pResp->Position.x << '\n' << std::flush;
+                if (pResp->Cookie == 705)
+                {
+                    SendMovement(pResp->ServerId, 1, 1.f, pResp->OwnershipEpoch);
+                    SendMsg(MakeNpcAssignRequest(706, 0x22345u, 0x6789u));
                 }
             }
             else if (m_mode == "stale-ownership" && !m_sentStaleOwnership)
@@ -825,6 +870,7 @@ public:
         {
             auto pSpawn = CastUnique<CharacterSpawnRequest>(std::move(pMessage));
             ++m_spawnCount;
+
             std::cout << "[client] CharacterSpawnRequest: ServerId=" << pSpawn->ServerId
                       << " FormId=" << std::hex << pSpawn->FormId.ModId << ":" << pSpawn->FormId.BaseId << std::dec
                       << " OwnershipEpoch=" << pSpawn->OwnershipEpoch
@@ -833,10 +879,41 @@ public:
             return;
         }
 
+        if (opcode == kNotifyPlayerCellChanged && m_mode == "movement-handoff-a" && !m_sentStaleOwnership && !m_assignResponses.empty())
+        {
+            m_sentStaleOwnership = true;
+            const auto& target = m_assignResponses.front();
+            ReleaseMovementActor(target.serverId, target.ownershipEpoch);
+            return;
+        }
+
+        if (opcode == kServerReferencesMoveRequest && m_mode == "movement-handoff-a")
+        {
+            const auto pSnapshot = CastUnique<ServerReferencesMoveRequest>(std::move(pMessage));
+            for (const auto& [id, movement] : pSnapshot->Updates)
+            {
+                const auto epoch = pSnapshot->OwnershipEpochs.find(id);
+                std::cout << "[client] MOVEMENT_RELAY: Tick=" << pSnapshot->Tick
+                          << " Epoch=" << (epoch == pSnapshot->OwnershipEpochs.end() ? 0 : epoch->second)
+                          << " X=" << movement.Position.x << '\n' << std::flush;
+            }
+            return;
+        }
+
         if (opcode == kNotifyOwnershipTransfer)
         {
             auto pTransfer = CastUnique<NotifyOwnershipTransfer>(std::move(pMessage));
             ++m_ownershipTransferCount;
+            if (m_mode == "movement-handoff-b" && pTransfer->OwnershipEpoch == 2)
+            {
+                SendMovement(pTransfer->ServerId, 10, 10.f, 2u);
+                ReleaseMovementActor(pTransfer->ServerId, 2u);
+            }
+            else if (m_mode == "movement-handoff-a" && pTransfer->OwnershipEpoch == 3)
+            {
+                SendMovement(pTransfer->ServerId, 200, 900.f, 1u);
+                SendMsg(MakeNpcAssignRequest(705, 0x22345u, 0x6789u));
+            }
             std::cout << "[client] NotifyOwnershipTransfer: ServerId=" << pTransfer->ServerId
                       << " OwnershipEpoch=" << pTransfer->OwnershipEpoch
                       << "\n" << std::flush;
@@ -1039,7 +1116,8 @@ int main(int argc, char** argv)
             }
         }
 
-        if (mode == "movement-order" && client.m_assignResponses.size() >= 3)
+        if ((client.IsMovementOrderMode() && client.m_assignResponses.size() >= 3) ||
+            (mode == "movement-handoff-a" && client.m_assignResponses.size() >= 4))
         {
             client.Close();
             break;

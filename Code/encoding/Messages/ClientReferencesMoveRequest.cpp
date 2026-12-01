@@ -12,6 +12,16 @@ void ClientReferencesMoveRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aW
         Serialization::WriteVarInt(aWriter, kvp.first);
         kvp.second.Serialize(aWriter);
     }
+
+    if (OwnershipEpochs.empty())
+        return;
+
+    Serialization::WriteVarInt(aWriter, OwnershipEpochs.size());
+    for (const auto& [id, epoch] : OwnershipEpochs)
+    {
+        Serialization::WriteVarInt(aWriter, id);
+        Serialization::WriteVarInt(aWriter, epoch);
+    }
 }
 
 void ClientReferencesMoveRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -25,5 +35,29 @@ void ClientReferencesMoveRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& 
     {
         uint32_t serverId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
         Updates[serverId].Deserialize(aReader);
+    }
+
+    OwnershipEpochs.clear();
+    if (!HasRemainingBits(aReader, 8))
+        return;
+
+    const uint32_t cEpochCount = ReadBoundedCount(aReader);
+    if (cEpochCount > Updates.size())
+    {
+        NoteReadViolation();
+        return;
+    }
+
+    for (uint32_t i = 0; i < cEpochCount; ++i)
+    {
+        const uint64_t cId = Serialization::ReadVarInt(aReader);
+        const uint64_t cEpoch = Serialization::ReadVarInt(aReader);
+        if (cId > UINT32_MAX || cEpoch > UINT32_MAX ||
+            !Updates.contains(static_cast<uint32_t>(cId)) ||
+            !OwnershipEpochs.emplace(static_cast<uint32_t>(cId), static_cast<uint32_t>(cEpoch)).second)
+        {
+            NoteReadViolation();
+            return;
+        }
     }
 }

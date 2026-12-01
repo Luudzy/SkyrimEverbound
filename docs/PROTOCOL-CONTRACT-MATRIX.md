@@ -1,12 +1,12 @@
 # Matriz de contratos de mensagens de ator (auditoria de protocolo, 2026-12-01)
-Base: commit b857ee00 + correção de saúde. Método: leitura dos campos em `Code/encoding/Messages/*.h` e dos handlers do servidor em `Code/server/Services/*.cpp` (script de varredura: campos e uso de época/dono/alcance/limites). **Leitura, não prova de comportamento em jogo.** Colunas "Geração" e "Revisão": o `ServerId` é o id EnTT do servidor (20 bits de índice, 12 bits de versão); a versão muda quando o índice é reaproveitado (observado: 0x200028, 0x10009F e 0x200096 para a mesma referência), então um id velho **não** casa com a entidade nova — a geração está implícita no `ServerId`.
+Base: commit b857ee00 + correção de saúde. Método: leitura dos campos em `Code/encoding/Messages/*.h` e dos handlers do servidor em `Code/server/Services/*.cpp` (script de varredura: campos e uso de época/dono/alcance/limites). **Leitura, não prova de comportamento em jogo.** Colunas "Geração" e "Revisão": o `ServerId` é o id EnTT do servidor (20 bits de índice, 12 bits de versão); a versão muda quando o índice é reaproveitado (observado: 0x200028, 0x10009F e 0x200096 para a mesma referência), então a versão distingue recriações até o wraparound. O `ServerId` completo não garante identidade sem limite de tempo ou entre sessões.
 
 Legenda do servidor: **E** valida época de posse; **D** valida dono atual; **A** valida alcance (célula do remetente vs. entidade); **L** limites/tamanho. "—" = não valida.
 
 ## Cliente → servidor
 | Mensagem | Entidade | Época na mensagem | Validação no servidor | Canal | Observações / lacunas |
 |---|---|---|---|---|---|
-| ClientReferencesMoveRequest (movimento) | por id | **não** | D, A (relay) | não confiável | Sem época nem revisão; só o dono atual passa. `Tick` é a captura do dono e **não é verificado como monotônico** no servidor: um snapshot velho do mesmo dono sobrescreve o estado guardado (usado para novos observadores). Validar tick exige zerar na troca de dono (relógios diferentes) — **não alterado** |
+| ClientReferencesMoveRequest (movimento) | por id | obrigatória com `kCapMovementOwnershipEpoch` | E, D, A (relay) | não confiável | O servidor aceita somente ticks crescentes por entidade e época. Uma nova época pode iniciar com um tick menor. |
 | RequestActionEvents | por id | opcional (`OwnershipEpochs`) | E, D, L, A | confiável | Época opcional por compatibilidade; ações de dono antigo são descartadas e logadas |
 | DrawWeaponRequest | Id | opcional | E, D | confiável | — |
 | RequestActorValueChanges / MaxValue | Id | sim | E, D, A | confiável | — |
@@ -30,7 +30,7 @@ Legenda do servidor: **E** valida época de posse; **D** valida dono atual; **A*
 | CharacterSpawnRequest | ServerId | sim | — |
 | NotifyOwnershipTransfer | ServerId | sim | — |
 | NotifyActorValueChanges/MaxValue, NotifyDeathStateChange, NotifyEquipmentChanges, NotifyInventoryChanges, NotifyInventorySnapshot | Id | sim | — |
-| ServerReferencesMoveRequest | por id | **não** | Não confiável e fora de ordem; o receptor reordena por `Tick` (PlaybackClock). Sem época: após transferência, snapshots do dono antigo em voo podem chegar |
+| ServerReferencesMoveRequest | por id | obrigatória com `kCapMovementOwnershipEpoch` | O receptor valida a época antes de inserir o snapshot no PlaybackClock. Ainda pode reordenar por tick dentro da época recebida. |
 | NotifyActionEvents | por id | **não** | O servidor filtra por dono atual antes do relay; o cliente não revalida época |
 | NotifyDrawWeapon, NotifyHealthChangeBroadcast | Id | **não** | — |
 | NotifyRemoveCharacter | ServerId | **não** | **Não distingue** destruição explícita, perda de interesse, descarga de célula, substituição de quest ou fim de sessão — o cliente trata tudo como "remover" (ver ADR-0015) |
@@ -41,7 +41,7 @@ Legenda do servidor: **E** valida época de posse; **D** valida dono atual; **A*
 **RequestHealthChangeBroadcast** (`ActorValueService::OnHealthChangeBroadcast`): a única verificação era `isfinite`. Qualquer cliente autenticado podia reduzir/alterar o valor de saúde guardado de qualquer entidade (inclusive de outro grupo ou de outra worldspace) com magnitude arbitrária, e o servidor retransmitia o delta aos jogadores em alcance. Agora: |delta| ≤ 100000 e o remetente precisa estar no alcance da entidade (mesmo predicado do relay). Testes: `testlab/tests/test_health_broadcast.py` — remetente em outra worldspace ignorado, remetente próximo continua aplicado, delta absurdo ignorado (3 passam). Limite: a saúde no servidor segue sendo apenas espelho (TODO original).
 
 ## Lacunas registradas (não corrigidas, sem evidência de falha em jogo)
-1. Movimento sem época/tick monotônico (acima).
+1. Movimento v4: uma época recebida deve ser não zero e igual à atual. Uma época ausente só é aceita de um peer sem a capability negociada. Com a capability, um snapshot do próximo dono que chega antes da transferência confiável é descartado; o próximo snapshot válido retoma o fluxo. Na entrada do servidor, snapshots atrasados ou repetidos não são retransmitidos. Falta medir o efeito no playback, validar transições de célula e testar o cliente em jogo.
 2. Mensagens de relay sem época; cliente não revalida.
 3. `NotifyRemoveCharacter` sem motivo (bloqueia dormência de cadáveres, ADR-0015).
 4. Objetos (Activate/LockChange/AssignObjects/ScriptAnimation) sem validação de dono/alcance aparente.

@@ -45,6 +45,7 @@
 #include <Messages/AssignCharacterResponse.h>
 #include <Messages/ServerReferencesMoveRequest.h>
 #include <Messages/ClientReferencesMoveRequest.h>
+#include <Protocol.h>
 #include <Messages/RequestActionEvents.h>
 #include <Messages/NotifyActionEvents.h>
 #include <Messages/CharacterSpawnRequest.h>
@@ -758,12 +759,18 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
     const double cArrivalTime = m_transport.GetMessageReceiveTime();
 
     auto view = m_world.view<RemoteComponent, InterpolationComponent>();
+    const bool cRequireEpoch = (m_transport.GetCapabilities() & kCapMovementOwnershipEpoch) != 0;
 
     for (const auto& [serverId, movement] : acMessage.Updates)
     {
         auto itor = std::find_if(std::begin(view), std::end(view), [serverId = serverId, view](entt::entity entity) { return view.get<RemoteComponent>(entity).Id == serverId; });
 
         if (itor == std::end(view))
+            continue;
+
+        const uint32_t cEpoch = view.get<RemoteComponent>(*itor).OwnershipEpoch;
+        const auto epoch = acMessage.OwnershipEpochs.find(serverId);
+        if (epoch == acMessage.OwnershipEpochs.end() ? cRequireEpoch : (epoch->second == 0 || epoch->second != cEpoch))
             continue;
 
         auto& interpolationComponent = view.get<InterpolationComponent>(*itor);
@@ -1993,6 +2000,7 @@ void CharacterService::RunLocalUpdates() const noexcept
 
     ClientReferencesMoveRequest movementMessage;
     movementMessage.Tick = m_transport.GetClock().GetCurrentTick();
+    const bool cSendEpoch = (m_transport.GetCapabilities() & kCapMovementOwnershipEpoch) != 0;
 
     const auto* pPlayer = PlayerCharacter::Get();
     auto animatedLocalView = m_world.view<LocalComponent, LocalAnimationComponent, FormIdComponent>();
@@ -2018,9 +2026,12 @@ void CharacterService::RunLocalUpdates() const noexcept
         {
             m_transport.Send(movementMessage, TiltedPhoques::kUnreliable);
             movementMessage.Updates.clear();
+            movementMessage.OwnershipEpochs.clear();
         }
 
         AnimationSystem::SerializeMovement(m_world, pActor, movementMessage.Updates[localComponent.Id]);
+        if (cSendEpoch)
+            movementMessage.OwnershipEpochs[localComponent.Id] = localComponent.OwnershipEpoch;
     }
 
     if (!actionsMessage.Actions.empty())
