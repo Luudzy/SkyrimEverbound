@@ -30,7 +30,8 @@ void ActorValueService::OnActorValueChanges(const PacketEvent<RequestActorValueC
 
     auto it = actorValuesView.find(static_cast<entt::entity>(message.Id));
 
-    if (it == actorValuesView.end() || !actorValuesView.get<OwnerComponent>(*it).IsCurrentOwner(acMessage.pPlayer, message.OwnershipEpoch))
+    if (it == actorValuesView.end() || !actorValuesView.get<OwnerComponent>(*it).IsCurrentOwner(acMessage.pPlayer, message.OwnershipEpoch) ||
+        !m_world.IsInActorNarrativeScope(*it, *acMessage.pPlayer))
         return;
 
     auto& actorValuesComponent = actorValuesView.get<ActorValuesComponent>(*it);
@@ -57,7 +58,8 @@ void ActorValueService::OnActorMaxValueChanges(const PacketEvent<RequestActorMax
 
     auto it = actorValuesView.find(static_cast<entt::entity>(message.Id));
 
-    if (it == actorValuesView.end() || !actorValuesView.get<OwnerComponent>(*it).IsCurrentOwner(acMessage.pPlayer, message.OwnershipEpoch))
+    if (it == actorValuesView.end() || !actorValuesView.get<OwnerComponent>(*it).IsCurrentOwner(acMessage.pPlayer, message.OwnershipEpoch) ||
+        !m_world.IsInActorNarrativeScope(*it, *acMessage.pPlayer))
         return;
 
     auto& actorValuesComponent = actorValuesView.get<ActorValuesComponent>(*it);
@@ -100,7 +102,8 @@ void ActorValueService::OnHealthChangeBroadcast(const PacketEvent<RequestHealthC
     if (it == actorValuesView.end())
         return;
 
-    if (!acMessage.pPlayer->GetCellComponent().IsInRange(actorValuesView.get<CellIdComponent>(*it), actorValuesView.get<CharacterComponent>(*it).IsDragon()))
+    if (!acMessage.pPlayer->GetCellComponent().IsInRange(actorValuesView.get<CellIdComponent>(*it), actorValuesView.get<CharacterComponent>(*it).IsDragon()) ||
+        !m_world.IsInActorNarrativeScope(*it, *acMessage.pPlayer))
     {
         spdlog::debug("Ignored health change of {} for server id {:x}: the sender is out of range of the target", message.DeltaHealth, message.Id);
         return;
@@ -127,7 +130,8 @@ void ActorValueService::OnDeathStateChange(const PacketEvent<RequestDeathStateCh
     const auto it = characterView.find(static_cast<entt::entity>(message.Id));
 
     const bool cFound = it != characterView.end();
-    if (!cFound || !characterView.get<OwnerComponent>(*it).IsCurrentOwner(acMessage.pPlayer, message.OwnershipEpoch))
+    if (!cFound || !characterView.get<OwnerComponent>(*it).IsCurrentOwner(acMessage.pPlayer, message.OwnershipEpoch) ||
+        !m_world.IsInActorNarrativeScope(*it, *acMessage.pPlayer))
     {
         // Previously dropped without a trace, which made a death that never reached the other clients impossible to
         // explain from the server log (found while investigating a boss death that did not arrive).

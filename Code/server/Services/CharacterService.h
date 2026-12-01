@@ -19,6 +19,7 @@ struct CharacterRemoveEvent;
 struct CharacterExteriorCellChangeEvent;
 struct RequestOwnershipClaim;
 struct OwnershipTransferEvent;
+struct PlayerPartyChangedEvent;
 struct MountRequest;
 struct NewPackageRequest;
 struct RequestRespawn;
@@ -56,6 +57,7 @@ protected:
     void OnAssignCharacterRequest(const PacketEvent<AssignCharacterRequest>& acMessage) const noexcept;
     void OnOwnershipTransferRequest(const PacketEvent<RequestOwnershipTransfer>& acMessage) const noexcept;
     void OnOwnershipTransferEvent(const OwnershipTransferEvent& acEvent) const noexcept;
+    void OnPlayerPartyChanged(const PlayerPartyChangedEvent& acEvent) const noexcept;
     void OnOwnershipClaimRequest(const PacketEvent<RequestOwnershipClaim>& acMessage) const noexcept;
     void OnCharacterRemoveEvent(const CharacterRemoveEvent& acEvent) const noexcept;
     void OnCharacterSpawned(const CharacterSpawnedEvent& acEvent) const noexcept;
@@ -88,6 +90,7 @@ private:
     entt::scoped_connection m_characterAssignRequestConnection;
     entt::scoped_connection m_transferOwnershipConnection;
     entt::scoped_connection m_ownershipTransferEventConnection;
+    entt::scoped_connection m_playerPartyChangedConnection;
     entt::scoped_connection m_claimOwnershipConnection;
     entt::scoped_connection m_removeCharacterConnection;
     entt::scoped_connection m_characterSpawnedConnection;

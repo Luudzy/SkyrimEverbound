@@ -10,6 +10,7 @@
 #include <Events/UpdateEvent.h>
 #include <Events/CharacterRemoveEvent.h>
 #include <Events/OwnershipTransferEvent.h>
+#include <Events/PlayerPartyChangedEvent.h>
 
 #include <Game/OwnerView.h>
 
@@ -56,6 +57,7 @@ CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher)
     , m_characterAssignRequestConnection(aDispatcher.sink<PacketEvent<AssignCharacterRequest>>().connect<&CharacterService::OnAssignCharacterRequest>(this))
     , m_transferOwnershipConnection(aDispatcher.sink<PacketEvent<RequestOwnershipTransfer>>().connect<&CharacterService::OnOwnershipTransferRequest>(this))
     , m_ownershipTransferEventConnection(aDispatcher.sink<OwnershipTransferEvent>().connect<&CharacterService::OnOwnershipTransferEvent>(this))
+    , m_playerPartyChangedConnection(aDispatcher.sink<PlayerPartyChangedEvent>().connect<&CharacterService::OnPlayerPartyChanged>(this))
     , m_claimOwnershipConnection(aDispatcher.sink<PacketEvent<RequestOwnershipClaim>>().connect<&CharacterService::OnOwnershipClaimRequest>(this))
     , m_removeCharacterConnection(aDispatcher.sink<CharacterRemoveEvent>().connect<&CharacterService::OnCharacterRemoveEvent>(this))
     , m_characterSpawnedConnection(aDispatcher.sink<CharacterSpawnedEvent>().connect<&CharacterService::OnCharacterSpawned>(this))
@@ -153,7 +155,7 @@ void CharacterService::OnCharacterExteriorCellChange(const CharacterExteriorCell
 
     for (auto pPlayer : m_world.GetPlayerManager())
     {
-        if (acEvent.Owner == pPlayer)
+        if (acEvent.Owner == pPlayer || !m_world.IsInActorNarrativeScope(acEvent.Entity, *pPlayer))
             continue;
 
         if (pPlayer->GetCellComponent().WorldSpaceId != acEvent.WorldSpaceId || pPlayer->GetCellComponent().WorldSpaceId == acEvent.WorldSpaceId && !GridCellCoords::IsCellInGridCell(acEvent.CurrentCoords, pPlayer->GetCellComponent().CenterCoords, false))
@@ -177,7 +179,7 @@ void CharacterService::OnCharacterInteriorCellChange(const CharacterInteriorCell
 
     for (auto pPlayer : m_world.GetPlayerManager())
     {
-        if (acEvent.Owner == pPlayer)
+        if (acEvent.Owner == pPlayer || !m_world.IsInActorNarrativeScope(acEvent.Entity, *pPlayer))
             continue;
 
         if (acEvent.NewCell == pPlayer->GetCellComponent().Cell)
@@ -256,15 +258,14 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
         else
         {
             const uint32_t instance = m_world.GetQuestService().GetMq104Instance(*acMessage.pPlayer);
-            const uint32_t registrantParty = acMessage.pPlayer->GetParty().JoinedPartyId.value_or(QuestEntityRegistry::kNoParty);
             const auto questView = m_world.view<QuestOriginComponent, CharacterComponent, OwnerComponent>();
             const auto canonical = std::find_if(
                 std::begin(questView), std::end(questView),
                 [&](const auto entity)
                 {
                     const auto& origin = questView.get<QuestOriginComponent>(entity);
-                    return origin.QuestId == message.QuestId && origin.AliasId == message.QuestAliasId && origin.Instance == instance &&
-                           QuestEntityRegistry::SameNarrativeScope(origin.PartyId, registrantParty, origin.RegistrantId == acMessage.pPlayer->GetId());
+                    return !origin.Retired && origin.QuestId == message.QuestId && origin.AliasId == message.QuestAliasId &&
+                           origin.Instance == instance && m_world.IsInActorNarrativeScope(entity, *acMessage.pPlayer);
                 });
 
             if (canonical != std::end(questView))
@@ -299,7 +300,7 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                     // The alias respawned a dead actor: a new creation generation of the same alias, not a replica.
                     const uint32_t nextGeneration = origin.Generation + 1;
                     spdlog::debug("Quest alias {} ({}) respawned: entity {:X} is dead, starting generation {}", pAlias->Name, pAlias->AliasId, World::ToInteger(cEntity), nextGeneration);
-                    m_world.remove<QuestOriginComponent>(cEntity);
+                    origin.Retired = true;
                     CreateCharacter(acMessage, nextGeneration);
                     return;
                 }
@@ -462,6 +463,63 @@ void CharacterService::OnOwnershipTransferEvent(const OwnershipTransferEvent& ac
     TransferToNextOwner(acEvent.Entity, OwnershipTransferReason::OwnerUnavailable);
 }
 
+void CharacterService::OnPlayerPartyChanged(const PlayerPartyChangedEvent& acEvent) const noexcept
+{
+    Player* const pPlayer = acEvent.pPlayer;
+    if (!pPlayer || acEvent.OldPartyId == acEvent.NewPartyId)
+        return;
+
+    const auto questView = m_world.view<QuestOriginComponent, OwnerComponent, CellIdComponent, CharacterComponent>();
+    Vector<entt::entity> entities;
+    entities.reserve(questView.size_hint());
+    for (const auto entity : questView)
+        entities.push_back(entity);
+
+    for (const auto entity : entities)
+    {
+        if (!m_world.valid(entity))
+            continue;
+
+        const auto* pOrigin = m_world.try_get<QuestOriginComponent>(entity);
+        const auto* pOwnerComponent = m_world.try_get<OwnerComponent>(entity);
+        const auto* pCell = m_world.try_get<CellIdComponent>(entity);
+        const auto* pCharacter = m_world.try_get<CharacterComponent>(entity);
+        if (!pOrigin || !pOwnerComponent || !pCell || !pCharacter)
+            continue;
+
+        const bool cWasInScope = QuestEntityRegistry::SameNarrativeScope(
+            pOrigin->PartyId, acEvent.OldPartyId, pOrigin->RegistrantId == pPlayer->GetId());
+        const bool cIsInScope = m_world.IsInActorNarrativeScope(entity, *pPlayer);
+
+        if (cWasInScope && !cIsInScope)
+        {
+            const uint32_t cServerId = World::ToInteger(entity);
+            if (pOwnerComponent->GetOwner() == pPlayer)
+            {
+                m_world.get<OwnerComponent>(entity).InvalidOwners.clear();
+                TransferToNextOwner(entity, OwnershipTransferReason::OwnerUnavailable);
+            }
+
+            if (!acEvent.IsDisconnecting)
+            {
+                NotifyRemoveCharacter removeMessage;
+                removeMessage.ServerId = cServerId;
+                pPlayer->Send(removeMessage);
+            }
+        }
+        else if (!cWasInScope && cIsInScope && !acEvent.IsDisconnecting)
+        {
+            const auto& playerCell = pPlayer->GetCellComponent();
+            if (pOwnerComponent->GetOwner() != pPlayer && playerCell && *pCell && playerCell.IsInRange(*pCell, pCharacter->IsDragon()))
+            {
+                CharacterSpawnRequest spawnMessage;
+                Serialize(m_world, entity, &spawnMessage);
+                pPlayer->Send(spawnMessage);
+            }
+        }
+    }
+}
+
 void CharacterService::OnCharacterRemoveEvent(const CharacterRemoveEvent& acEvent) const noexcept
 {
     const auto view = m_world.view<OwnerComponent>();
@@ -475,7 +533,10 @@ void CharacterService::OnCharacterRemoveEvent(const CharacterRemoveEvent& acEven
     response.ServerId = acEvent.ServerId;
 
     for (auto pPlayer : m_world.GetPlayerManager())
-        pPlayer->Send(response);
+    {
+        if (m_world.IsInActorNarrativeScope(*it, *pPlayer))
+            pPlayer->Send(response);
+    }
 
     m_world.destroy(*it);
     spdlog::debug("Character destroyed {:X}", acEvent.ServerId);
@@ -526,6 +587,9 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
             continue;
         }
 
+        if (!m_world.IsInActorNarrativeScope(entity, *acMessage.pPlayer))
+            continue;
+
         auto& movementComponent = view.get<MovementComponent>(*itor);
         const uint32_t cEpoch = view.get<OwnerComponent>(*itor).OwnershipEpoch;
         const auto epoch = message.OwnershipEpochs.find(id);
@@ -558,7 +622,8 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
 
         for (auto pPlayer : m_world.GetPlayerManager())
         {
-            if (pPlayer == acMessage.pPlayer || !cellIdComponent.IsInRange(pPlayer->GetCellComponent(), characterComponent.IsDragon()))
+            if (pPlayer == acMessage.pPlayer || !cellIdComponent.IsInRange(pPlayer->GetCellComponent(), characterComponent.IsDragon()) ||
+                !m_world.IsInActorNarrativeScope(entity, *pPlayer))
                 continue;
 
             auto& relay = messages[pPlayer];
@@ -601,6 +666,9 @@ void CharacterService::OnActionEventsRequest(const PacketEvent<RequestActionEven
                 spdlog::debug("{:x} requested actions of {:x} but does not exist", acMessage.pPlayer->GetConnectionId(), World::ToInteger(entity));
             continue;
         }
+
+        if (!m_world.IsInActorNarrativeScope(entity, *acMessage.pPlayer))
+            continue;
 
         // Transient animation events of an earlier ownership epoch are dropped; persistent equipment, inventory and
         // weapon-drawn state travel in their own epoch-validated messages and are not affected.
@@ -651,7 +719,8 @@ void CharacterService::OnFactionsChanges(const PacketEvent<RequestFactionsChange
     {
         auto it = view.find(static_cast<entt::entity>(id));
 
-        if (it == std::end(view) || view.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer)
+        if (it == std::end(view) || view.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer ||
+            !m_world.IsInActorNarrativeScope(*it, *acMessage.pPlayer))
             continue;
 
         auto& characterComponent = view.get<CharacterComponent>(*it);
@@ -693,7 +762,8 @@ void CharacterService::OnMountRequest(const PacketEvent<MountRequest>& acMessage
     }
 
     const auto& mountCell = view.get<CellIdComponent>(*mountIt);
-    if (!acMessage.pPlayer->GetCellComponent().IsInRange(mountCell, view.get<CharacterComponent>(*mountIt).IsDragon()))
+    if (!m_world.IsInActorNarrativeScope(*riderIt, *acMessage.pPlayer) || !m_world.IsInActorNarrativeScope(*mountIt, *acMessage.pPlayer) ||
+        !acMessage.pPlayer->GetCellComponent().IsInRange(mountCell, view.get<CharacterComponent>(*mountIt).IsDragon()))
     {
         spdlog::debug("Rejected mount request from player {:X} because mount {:X} is out of range", acMessage.pPlayer->GetId(), message.MountId);
         return;
@@ -721,7 +791,8 @@ void CharacterService::OnNewPackageRequest(const PacketEvent<NewPackageRequest>&
     const entt::entity cEntity = static_cast<entt::entity>(message.ActorId);
     const auto ownerView = m_world.view<OwnerComponent, CharacterComponent>();
     const auto it = ownerView.find(cEntity);
-    if (it == ownerView.end() || ownerView.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer)
+    if (it == ownerView.end() || ownerView.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer ||
+        !m_world.IsInActorNarrativeScope(cEntity, *acMessage.pPlayer))
         return;
 
     if (!GameServer::Get()->SendToPlayersInRange(notify, cEntity, acMessage.GetSender()))
@@ -739,6 +810,9 @@ void CharacterService::OnRequestRespawn(const PacketEvent<RequestRespawn>& acMes
     }
 
     auto& ownerComponent = view.get<OwnerComponent>(*it);
+
+    if (!m_world.IsInActorNarrativeScope(*it, *acMessage.pPlayer))
+        return;
 
     // Replay cache needs to be cleared when a character respawns
     if (auto* pAnimationComponent = m_world.try_get<AnimationComponent>(*it))
@@ -793,7 +867,8 @@ void CharacterService::OnDialogueRequest(const PacketEvent<DialogueRequest>& acM
     const entt::entity cEntity = static_cast<entt::entity>(message.ServerId);
     const auto ownerView = m_world.view<OwnerComponent, CharacterComponent>();
     const auto it = ownerView.find(cEntity);
-    if (it == ownerView.end() || ownerView.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer)
+    if (it == ownerView.end() || ownerView.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer ||
+        !m_world.IsInActorNarrativeScope(cEntity, *acMessage.pPlayer))
         return;
 
     if (!GameServer::Get()->SendToPlayersInRange(notify, cEntity, acMessage.GetSender()))
@@ -813,7 +888,8 @@ void CharacterService::OnSubtitleRequest(const PacketEvent<SubtitleRequest>& acM
     const entt::entity cEntity = static_cast<entt::entity>(message.ServerId);
     const auto ownerView = m_world.view<OwnerComponent, CharacterComponent>();
     const auto it = ownerView.find(cEntity);
-    if (it == ownerView.end() || ownerView.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer)
+    if (it == ownerView.end() || ownerView.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer ||
+        !m_world.IsInActorNarrativeScope(cEntity, *acMessage.pPlayer))
         return;
 
     if (!GameServer::Get()->SendToPlayersInRange(notify, cEntity, acMessage.GetSender()))
@@ -1031,6 +1107,9 @@ bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aE
     if (characterComponent.IsMount() || characterComponent.IsPlayer())
         return reject("the actor cannot be claimed");
 
+    if (!m_world.IsInActorNarrativeScope(aEntity, *apPlayer))
+        return reject("the player is outside the actor's narrative scope");
+
     if (!apPlayer->GetCellComponent().IsInRange(cellIdComponent, characterComponent.IsDragon()))
         return reject("the actor is out of range");
 
@@ -1053,6 +1132,12 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
     if (!apPlayer || it == view.end())
     {
         spdlog::warn("Cannot transfer ownership of actor {:X} for {} because the target is invalid", World::ToInteger(aEntity), pReasonName);
+        return false;
+    }
+
+    if (!m_world.IsInActorNarrativeScope(aEntity, *apPlayer))
+    {
+        spdlog::debug("Rejected ownership transfer of actor {:X} to player {:X} outside its narrative scope", World::ToInteger(aEntity), apPlayer->GetId());
         return false;
     }
 
@@ -1080,8 +1165,8 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
     if (!GameServer::Get()->SendToPlayersInRange(notify, aEntity, pOldOwner))
         spdlog::error("Failed to broadcast ownership transfer for actor {:X}", notify.ServerId);
 
-    // The former owner may already be out of range, so notify it directly as well.
-    if (pOldOwner)
+    // The former owner may already be out of range, so notify it directly as well while it remains in scope.
+    if (pOldOwner && m_world.IsInActorNarrativeScope(aEntity, *pOldOwner))
         pOldOwner->Send(notify);
 
     spdlog::debug(
@@ -1195,7 +1280,8 @@ void CharacterService::ProcessFactionsChanges() const noexcept
             if (pPlayer == ownerComponent.GetOwner())
                 continue;
 
-            if (!cellIdComponent.IsInRange(pPlayer->GetCellComponent(), characterComponent.IsDragon()))
+            if (!cellIdComponent.IsInRange(pPlayer->GetCellComponent(), characterComponent.IsDragon()) ||
+                !m_world.IsInActorNarrativeScope(entity, *pPlayer))
                 continue;
 
             auto& message = messages[pPlayer];

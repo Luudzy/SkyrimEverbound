@@ -180,3 +180,140 @@ def test_qer_registration_preserves_confirmed_actor_state(qer_server, report):
     report.add("QER-registration-preserves-state", "PASS" if passed else "FAIL",
                {"responses": responses, "state": state}, "Re-registering a live binding preserves canonical state")
     assert passed, result.stdout + result.stderr
+
+
+@pytest.mark.server
+@pytest.mark.parametrize(
+    "observer_enters_first, owner_kind",
+    [
+        pytest.param(True, "replica-hold", id="live-spawn"),
+        pytest.param(False, "replica-hold", id="cell-entry"),
+        pytest.param(False, "replica-hold-retired", id="retired-corpse"),
+        pytest.param(False, "replica-hold-party", id="same-party"),
+    ],
+)
+def test_qer_replication_and_handoff_stay_in_scope(qer_server, observer_enters_first, owner_kind):
+    owner_args = _args(qer_server.port, f"qer-{owner_kind}:25:ef0:a27cc", 5500)
+    observer_args = _args(qer_server.port, "qer-replica-observe", 9500)
+    first, second = (observer_args, owner_args) if observer_enters_first else (owner_args, observer_args)
+    with subprocess.Popen(first, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as first_process:
+        time.sleep(2)
+        with subprocess.Popen(second, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as second_process:
+            first_out, second_out = _finish(first_process), _finish(second_process)
+    owner, observer = (second_out, first_out) if observer_enters_first else (first_out, second_out)
+
+    assigned = {cookie: server_id for cookie, server_id, _, is_owner in _responses(owner) if is_owner}
+    expected_cookies = {501, 502, 506} if owner_kind == "replica-hold-retired" else {501, 506}
+    assert set(assigned) == expected_cookies and len(set(assigned.values())) == len(assigned), owner
+    ordinary_id = assigned.pop(506)
+    quest_ids = set(assigned.values())
+    spawns = {int(actor) for actor in re.findall(r"CharacterSpawnRequest: ServerId=(\d+)", observer)}
+    transfers = {int(actor) for actor in re.findall(r"NotifyOwnershipTransfer: ServerId=(\d+)", observer)}
+    movements = {int(actor) for actor in re.findall(r"QER_MOVEMENT: ServerId=(\d+)", observer)}
+    actions = {int(actor) for actor in re.findall(r"QER_ACTION: ServerId=(\d+)", observer)}
+
+    assert ordinary_id in spawns and ordinary_id in transfers, observer
+    if observer_enters_first:
+        assert ordinary_id in movements and ordinary_id in actions, observer
+    if owner_kind == "replica-hold-party":
+        assert quest_ids <= spawns and quest_ids <= transfers, observer
+    else:
+        assert quest_ids.isdisjoint(spawns | transfers | movements | actions), observer
+
+
+@pytest.fixture
+def qer_server_manual_party(run_dir):
+    if not HEADLESS.exists():
+        pytest.skip("BLOCKED: headless client not built (xmake -P testlab/headless)")
+    srv = DedicatedServer(run_dir / "server-qer-manual-party", extra={"General": {"sLogLevel": "debug"}, "Gameplay": {"bAutoPartyJoin": "false"}})
+    srv.password = ""
+    srv.start()
+    yield srv
+    srv.stop()
+
+
+@pytest.mark.server
+def test_qer_independent_parties_stay_isolated_while_sharing_ordinary_actors(qer_server_manual_party):
+    party_a_args = _args(qer_server_manual_party.port, "qer-replica-hold-party:25:ef0:a27cc", 5500)
+    party_b_args = _args(qer_server_manual_party.port, "qer-replica-hold-party:25:123:a27cc", 9500)
+    with subprocess.Popen(party_a_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc_a:
+        time.sleep(2)
+        with subprocess.Popen(party_b_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc_b:
+            out_a, out_b = _finish(proc_a), _finish(proc_b)
+
+    resp_a = {cookie: (server_id, is_owner) for cookie, server_id, _, is_owner in _responses(out_a)}
+    resp_b = {cookie: (server_id, is_owner) for cookie, server_id, _, is_owner in _responses(out_b)}
+    assert {501, 506} <= set(resp_a) and {501, 506} <= set(resp_b), (out_a, out_b)
+
+    quest_a, owner_a = resp_a[501]
+    quest_b, owner_b = resp_b[501]
+    ordinary_a, ord_owner_a = resp_a[506]
+    ordinary_b, ord_owner_b = resp_b[506]
+
+    assert owner_a == 1 and owner_b == 1 and quest_a != quest_b, (resp_a, resp_b)
+    assert ordinary_a == ordinary_b and ord_owner_a == 1 and ord_owner_b == 0, (resp_a, resp_b)
+
+    for other_quest, out in ((quest_a, out_b), (quest_b, out_a)):
+        spawns = {int(actor) for actor in re.findall(r"CharacterSpawnRequest: ServerId=(\d+)", out)}
+        transfers = {int(actor) for actor in re.findall(r"NotifyOwnershipTransfer: ServerId=(\d+)", out)}
+        movements = {int(actor) for actor in re.findall(r"QER_MOVEMENT: ServerId=(\d+)", out)}
+        actions = {int(actor) for actor in re.findall(r"QER_ACTION: ServerId=(\d+)", out)}
+        removes = {int(actor) for actor in re.findall(r"QER_REMOVE: ServerId=(\d+)", out)}
+        assert other_quest not in (spawns | transfers | movements | actions | removes), out
+
+    transfers_b = {int(actor) for actor in re.findall(r"NotifyOwnershipTransfer: ServerId=(\d+)", out_b)}
+    assert ordinary_a in transfers_b, out_b
+
+
+@pytest.mark.server
+def test_qer_out_of_scope_inventory_health_and_magic_interactions_are_rejected(qer_server_manual_party):
+    owner_args = _args(qer_server_manual_party.port, "qer-interact-owner:25:ef0:a27cc", 10000)
+    with subprocess.Popen(owner_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as owner_proc:
+        owner_lines = []
+        soldier_id = None
+        deadline = time.time() + 8.0
+        while time.time() < deadline and soldier_id is None:
+            line = owner_proc.stdout.readline()
+            if not line:
+                break
+            owner_lines.append(line)
+            m = RESP.search(line)
+            if m and int(m.group(1)) == 501:
+                soldier_id = int(m.group(2))
+        assert soldier_id is not None, "".join(owner_lines)
+
+        intruder_args = _args(qer_server_manual_party.port, "qer-interact-intruder", 5000) + ["--claim-id", str(soldier_id)]
+        intruder = subprocess.run(intruder_args, capture_output=True, text=True, timeout=20)
+        rest_out = _finish(owner_proc)
+
+    owner_out = "".join(owner_lines) + rest_out
+    assert intruder.returncode == 0, intruder.stdout + intruder.stderr
+    assert "QER_INTRUSION:" not in owner_out, owner_out
+    state = re.findall(r"QER_STATE: Gold=(\d+) Health=([\d.]+) Dead=(\d+)", owner_out)
+    assert state == [("5", "100", "0")], owner_out
+
+
+@pytest.mark.server
+def test_qer_party_join_leader_change_leave_and_disband_reconcile_scope(qer_server_manual_party):
+    host_args = _args(qer_server_manual_party.port, "qer-party-lifecycle-host:25:ef0:a27cc", 8000)
+    guest_args = _args(qer_server_manual_party.port, "qer-party-lifecycle-guest", 9000)
+    with subprocess.Popen(host_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as host_proc:
+        time.sleep(2.0)
+        with subprocess.Popen(guest_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as guest_proc:
+            host_out, guest_out = _finish(host_proc), _finish(guest_proc)
+
+    host_assigned = {cookie: server_id for cookie, server_id, _, is_owner in _responses(host_out) if is_owner}
+    assert 501 in host_assigned, host_out
+    soldier_id = host_assigned[501]
+
+    guest_spawns = {int(actor) for actor in re.findall(r"CharacterSpawnRequest: ServerId=(\d+)", guest_out)}
+    guest_transfers = {int(actor) for actor in re.findall(r"NotifyOwnershipTransfer: ServerId=(\d+)", guest_out)}
+    guest_removes = {int(actor) for actor in re.findall(r"QER_REMOVE: ServerId=(\d+)", guest_out)}
+    host_transfers = {int(actor) for actor in re.findall(r"NotifyOwnershipTransfer: ServerId=(\d+)", host_out)}
+    host_removes = {int(actor) for actor in re.findall(r"QER_REMOVE: ServerId=(\d+)", host_out)}
+
+    assert soldier_id in guest_spawns, (host_out, guest_out)
+    assert soldier_id in guest_transfers, (host_out, guest_out)
+    assert soldier_id in host_removes and soldier_id not in host_transfers, host_out
+    assert soldier_id in guest_removes, guest_out
+

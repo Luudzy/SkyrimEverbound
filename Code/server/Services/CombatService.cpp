@@ -53,7 +53,8 @@ void CombatService::OnProjectileLaunchRequest(const PacketEvent<ProjectileLaunch
     const auto cShooterEntity = static_cast<entt::entity>(packet.ShooterID);
     const auto ownerView = m_world.view<OwnerComponent, CharacterComponent>();
     const auto it = ownerView.find(cShooterEntity);
-    if (it == ownerView.end() || ownerView.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer)
+    if (it == ownerView.end() || ownerView.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer ||
+        !m_world.IsInActorNarrativeScope(cShooterEntity, *acMessage.pPlayer))
         return;
 
     if (!GameServer::Get()->SendToPlayersInRange(notify, cShooterEntity, acMessage.GetSender()))

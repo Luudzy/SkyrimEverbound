@@ -1,5 +1,6 @@
 #include <World.h>
 #include <Components.h>
+#include <QuestEntityRegistry.h>
 
 #include <Services/CharacterService.h>
 #include <Services/ObjectService.h>
@@ -53,4 +54,11 @@ World::World()
 World::~World()
 {
     m_pScriptService.reset();
+}
+
+bool World::IsInActorNarrativeScope(const entt::entity aEntity, const Player& acPlayer) const noexcept
+{
+    const auto* pOrigin = try_get<QuestOriginComponent>(aEntity);
+    return !pOrigin || QuestEntityRegistry::SameNarrativeScope(
+                           pOrigin->PartyId, acPlayer.GetParty().JoinedPartyId.value_or(QuestEntityRegistry::kNoParty), pOrigin->RegistrantId == acPlayer.GetId());
 }

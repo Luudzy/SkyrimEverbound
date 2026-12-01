@@ -55,7 +55,8 @@ void InventoryService::OnInventorySnapshotRequest(const PacketEvent<RequestInven
         return;
 
     const auto& playerCell = pPlayer->GetCellComponent();
-    if (!playerCell || !*pCell || !pCell->IsInRange(playerCell, pCharacter->IsDragon()))
+    if (!playerCell || !*pCell || !pCell->IsInRange(playerCell, pCharacter->IsDragon()) ||
+        !m_world.IsInActorNarrativeScope(entity, *pPlayer))
         return;
 
     // Bound the work and wire size before copying the snapshot, including nested effects.
@@ -98,6 +99,9 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     const auto* pOwnerComponent = m_world.try_get<OwnerComponent>(*it);
     if (pOwnerComponent)
     {
+        if (!m_world.IsInActorNarrativeScope(*it, *acMessage.pPlayer))
+            return;
+
         const auto* pOwner = pOwnerComponent->GetOwner();
         if (pOwnerComponent->OwnershipEpoch != message.OwnershipEpoch)
         {
@@ -179,7 +183,8 @@ void InventoryService::OnEquipmentChanges(const PacketEvent<RequestEquipmentChan
         return;
 
     const auto& owner = view.get<OwnerComponent>(*it);
-    if (owner.GetOwner() != acMessage.pPlayer || owner.OwnershipEpoch != message.OwnershipEpoch)
+    if (owner.GetOwner() != acMessage.pPlayer || owner.OwnershipEpoch != message.OwnershipEpoch ||
+        !m_world.IsInActorNarrativeScope(*it, *acMessage.pPlayer))
     {
         const uint32_t ownerId = owner.GetOwner() ? owner.GetOwner()->GetId() : 0;
         spdlog::debug(
@@ -213,7 +218,8 @@ void InventoryService::OnWeaponDrawnRequest(const PacketEvent<DrawWeaponRequest>
     auto characterView = m_world.view<CharacterComponent, OwnerComponent>();
     const auto it = characterView.find(static_cast<entt::entity>(message.Id));
 
-    if (it != std::end(characterView) && characterView.get<OwnerComponent>(*it).GetOwner() == acMessage.pPlayer)
+    if (it != std::end(characterView) && characterView.get<OwnerComponent>(*it).GetOwner() == acMessage.pPlayer &&
+        m_world.IsInActorNarrativeScope(*it, *acMessage.pPlayer))
     {
         // Persistent state: a request from an earlier ownership epoch must not overwrite the state of the current one.
         // A v3 peer (negotiated kCapOwnershipEpochEvents) MUST send the epoch; omitting it is rejected. A legacy peer is

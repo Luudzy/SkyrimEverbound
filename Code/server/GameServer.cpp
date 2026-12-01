@@ -723,7 +723,8 @@ bool GameServer::SendToPlayersInRange(const ServerMessage& acServerMessage, cons
 
     for (Player* pPlayer : m_pWorld->GetPlayerManager())
     {
-        if (cellComponent.IsInRange(pPlayer->GetCellComponent(), isDragon) && pPlayer != apExcludedPlayer)
+        if (pPlayer != apExcludedPlayer && cellComponent.IsInRange(pPlayer->GetCellComponent(), isDragon) &&
+            m_pWorld->IsInActorNarrativeScope(acOrigin, *pPlayer))
             pPlayer->Send(acServerMessage);
     }
 

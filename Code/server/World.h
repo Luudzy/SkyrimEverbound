@@ -42,6 +42,8 @@ struct World : entt::registry
 
     const ESLoader::RecordCollection* GetRecordCollection() const noexcept { return m_recordCollection.get(); }
 
+    [[nodiscard]] bool IsInActorNarrativeScope(entt::entity aEntity, const Player& acPlayer) const noexcept;
+
     [[nodiscard]] static uint32_t ToInteger(entt::entity aEntity) { return to_integral(aEntity); }
 
 private:

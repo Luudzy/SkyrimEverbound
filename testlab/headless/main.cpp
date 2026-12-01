@@ -39,7 +39,19 @@
 #include <Messages/EnterInteriorCellRequest.h>
 #include <Messages/EnterExteriorCellRequest.h>
 #include <Messages/SendChatMessageRequest.h>
-#include <Messages/RequestActionEvents.h>
+#include <Messages/NotifyRemoveCharacter.h>
+#include <Messages/NotifyActionEvents.h>
+#include <Messages/NotifyHealthChangeBroadcast.h>
+#include <Messages/AddTargetRequest.h>
+#include <Messages/NotifyAddTarget.h>
+#include <Messages/PartyInviteRequest.h>
+#include <Messages/NotifyPartyInvite.h>
+#include <Messages/PartyAcceptInviteRequest.h>
+#include <Messages/PartyChangeLeaderRequest.h>
+#include <Messages/PartyLeaveRequest.h>
+#include <Messages/NotifyPartyInfo.h>
+#include <Messages/NotifyPartyLeft.h>
+#include <Messages/NotifyPlayerJoined.h>
 #include <vector>
 #include <TiltedCore/Serialization.hpp>
 #include <Messages/ServerMessageFactory.h>
@@ -230,6 +242,7 @@ public:
     uint32_t m_qerBase{0};
     uint32_t m_qerQuest{0x2610C};
     bool IsQerMode() const { return m_mode.rfind("qer-", 0) == 0; }
+    bool IsQerReplicaOwner() const { return m_mode.starts_with("qer-replica-hold"); }
     std::string QerKind() const { return m_mode.substr(4, m_mode.find(':') - 4); }
     void ParseQerMode()
     {
@@ -251,12 +264,18 @@ public:
     {
         m_sentAssign = true;
         ParseQerMode();
-        const bool deadFirst = QerKind() == "respawn" || QerKind() == "stale";
+        const bool deadFirst = QerKind() == "respawn" || QerKind() == "stale" || QerKind() == "replica-hold-retired";
         std::cout << "[client] QER register alias=" << m_qerAlias << " ref=" << std::hex << m_qerRef << " base=" << m_qerBase
                   << std::dec << " kind=" << QerKind() << '\n' << std::flush;
         if (QerKind() == "scope-hold")
             SendQuestState(RequestQuestUpdate::Started);
         SendMsg(MakeQerRequest(501, deadFirst));
+        if (IsQerReplicaOwner())
+        {
+            auto ordinary = MakeNpcAssignRequest(506, 0x22345u, 0x6789u);
+            ordinary.WorldSpaceId = {};
+            SendMsg(ordinary);
+        }
     }
 
     AssignCharacterRequest MakeQerRequest(uint32_t cookie, bool dead)
@@ -265,7 +284,9 @@ public:
         req.QuestId = GameId{0, m_qerQuest};
         req.QuestAliasId = m_qerAlias;
         req.CurrentActorData.IsDead = dead;
-        if (QerKind() == "state")
+        if (IsQerReplicaOwner() || QerKind() == "interact-owner" || QerKind() == "party-lifecycle-host")
+            req.WorldSpaceId = {};
+        if (QerKind() == "state" || QerKind() == "interact-owner")
         {
             req.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
             req.CurrentActorData.InitialActorValues.ActorValuesList[24] = 100.f;
@@ -511,9 +532,27 @@ public:
 
             if (IsQerMode() && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
-                if (QerKind() == "party-hold")
+                const std::string kind = QerKind();
+                if (IsQerReplicaOwner() || kind == "replica-observe" || kind == "interact-owner" || kind == "interact-intruder" ||
+                    kind == "party-lifecycle-host" || kind == "party-lifecycle-guest")
+                {
+                    EnterInteriorCellRequest enter;
+                    enter.CellId = {0, 0x9644u};
+                    SendMsg(enter);
+                }
+
+                if (kind == "replica-observe" || kind == "party-lifecycle-guest")
+                    m_sentAssign = true;
+                else if (kind == "interact-intruder")
+                {
+                    m_sentAssign = true;
+                    auto playerReq = MakePlayerAssignRequest(550);
+                    playerReq.WorldSpaceId = {};
+                    SendMsg(playerReq);
+                }
+                else if (kind == "party-hold" || kind == "replica-hold-party" || kind == "party-lifecycle-host")
                     SendMsg(PartyCreateRequest{});
-                else if (QerKind() != "party-reg")
+                else if (kind != "party-reg")
                     RegisterQerActor();
             }
 
@@ -651,9 +690,91 @@ public:
             return;
         }
 
-        if (opcode == kNotifyPlayerLeft && IsQerMode() && QerKind() == "scope-hold" && m_assignResponses.size() == 1)
+        if (opcode == kNotifyPlayerLeft && IsQerMode() && (QerKind() == "scope-hold" || QerKind() == "interact-owner") && m_assignResponses.size() == 1)
         {
             SendMsg(MakeQerRequest(502, false));
+            return;
+        }
+
+        if (opcode == kNotifyPlayerJoined && IsQerMode() && QerKind() == "party-lifecycle-host")
+        {
+            const auto pJoined = CastUnique<NotifyPlayerJoined>(std::move(pMessage));
+            m_qerPartyGuestId = pJoined->PlayerId;
+            PartyInviteRequest invite{};
+            invite.PlayerId = pJoined->PlayerId;
+            std::cout << "[client] QER_PARTY_INVITE: Target=" << invite.PlayerId << '\n' << std::flush;
+            SendMsg(invite);
+            return;
+        }
+
+        if (opcode == kNotifyPartyInvite && IsQerMode() && QerKind() == "party-lifecycle-guest")
+        {
+            const auto pInvite = CastUnique<NotifyPartyInvite>(std::move(pMessage));
+            PartyAcceptInviteRequest accept{};
+            accept.InviterId = pInvite->InviterId;
+            std::cout << "[client] QER_PARTY_ACCEPT: Inviter=" << accept.InviterId << '\n' << std::flush;
+            SendMsg(accept);
+            return;
+        }
+
+        if (opcode == kNotifyPartyInfo && IsQerMode() && QerKind() == "party-lifecycle-host")
+        {
+            const auto pInfo = CastUnique<NotifyPartyInfo>(std::move(pMessage));
+            std::cout << "[client] QER_PARTY_INFO: Leader=" << pInfo->LeaderPlayerId << " Members=" << pInfo->PlayerIds.size() << '\n' << std::flush;
+            if (pInfo->PlayerIds.size() == 2 && m_qerPartyGuestId != 0 && !m_qerSentLeaderChange)
+            {
+                m_qerSentLeaderChange = true;
+                PartyChangeLeaderRequest change{};
+                change.PartyMemberPlayerId = m_qerPartyGuestId;
+                SendMsg(change);
+            }
+            else if (pInfo->LeaderPlayerId == m_qerPartyGuestId && !m_qerSentPartyLeave)
+            {
+                m_qerSentPartyLeave = true;
+                SendMsg(PartyLeaveRequest{});
+            }
+            return;
+        }
+
+        if (opcode == kNotifyPartyLeft && IsQerMode() && (QerKind() == "party-lifecycle-host" || QerKind() == "party-lifecycle-guest"))
+        {
+            std::cout << "[client] QER_PARTY_LEFT\n" << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyRemoveCharacter && IsQerMode())
+        {
+            const auto pRemove = CastUnique<NotifyRemoveCharacter>(std::move(pMessage));
+            std::cout << "[client] QER_REMOVE: ServerId=" << pRemove->ServerId << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyActionEvents && IsQerMode())
+        {
+            const auto pActions = CastUnique<NotifyActionEvents>(std::move(pMessage));
+            for (const auto& [id, actions] : pActions->Actions)
+                std::cout << "[client] QER_ACTION: ServerId=" << id << " Count=" << actions.size() << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyInventoryChanges && IsQerMode() && QerKind() == "interact-owner")
+        {
+            const auto pInv = CastUnique<NotifyInventoryChanges>(std::move(pMessage));
+            std::cout << "[client] QER_INTRUSION: Inventory ServerId=" << pInv->ServerId << " Count=" << pInv->Item.Count << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyHealthChangeBroadcast && IsQerMode() && QerKind() == "interact-owner")
+        {
+            const auto pHealth = CastUnique<NotifyHealthChangeBroadcast>(std::move(pMessage));
+            std::cout << "[client] QER_INTRUSION: Health ServerId=" << pHealth->Id << " Delta=" << pHealth->DeltaHealth << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyAddTarget && IsQerMode() && QerKind() == "interact-owner")
+        {
+            const auto pMagic = CastUnique<NotifyAddTarget>(std::move(pMessage));
+            std::cout << "[client] QER_INTRUSION: Magic TargetId=" << pMagic->TargetId << '\n' << std::flush;
             return;
         }
 
@@ -841,6 +962,53 @@ public:
             {
                 std::cout << "[client] Sending DUPLICATE AssignCharacterRequest (dynamic FF:EF0)\n" << std::flush;
                 SendMsg(MakeDynamicAssignRequest(402, 0xEF0u, 0xAA901u));
+            }
+            else if (IsQerReplicaOwner())
+            {
+                if (pResp->Owner)
+                {
+                    SendMovement(pResp->ServerId, 100, 12.f, pResp->OwnershipEpoch);
+                    RequestActionEvents actionReq{};
+                    actionReq.Actions[pResp->ServerId].push_back(ActionEvent{});
+                    actionReq.OwnershipEpochs[pResp->ServerId] = pResp->OwnershipEpoch;
+                    SendMsg(actionReq);
+                }
+                if (QerKind() == "replica-hold-retired" && pResp->Cookie == 501)
+                {
+                    ++m_qerRef;
+                    SendMsg(MakeQerRequest(502, false));
+                }
+            }
+            else if (IsQerMode() && QerKind() == "interact-intruder" && pResp->Cookie == 550 && m_claimId >= 0)
+            {
+                const uint32_t targetId = static_cast<uint32_t>(m_claimId);
+                SendInvDelta(targetId, 1u, -3, 911);
+
+                RequestHealthChangeBroadcast healthReq{};
+                healthReq.Id = targetId;
+                healthReq.DeltaHealth = 50.f;
+                SendMsg(healthReq);
+
+                AddTargetRequest magicReq{};
+                magicReq.CasterId = pResp->ServerId;
+                magicReq.TargetId = targetId;
+                magicReq.SpellId = GameId{0, 0x12FCDu};
+                magicReq.EffectId = GameId{0, 0x13CA9u};
+                magicReq.Magnitude = 25.f;
+                SendMsg(magicReq);
+
+                m_actionTime = std::chrono::steady_clock::now();
+            }
+            else if (IsQerMode() && QerKind() == "interact-owner")
+            {
+                if (pResp->Cookie == 502)
+                {
+                    const auto& values = pResp->AllActorValues.ActorValuesList;
+                    const auto health = values.find(24);
+                    std::cout << "[client] QER_STATE: Gold=" << SumGold(pResp->CurrentInventory)
+                              << " Health=" << (health != values.end() ? health->second : -1.f)
+                              << " Dead=" << pResp->IsDead << '\n' << std::flush;
+                }
             }
             else if (IsQerMode() && QerKind() == "state")
             {
@@ -1099,6 +1267,14 @@ public:
             return;
         }
 
+        if (opcode == kServerReferencesMoveRequest && (m_mode == "qer-replica-observe" || IsQerReplicaOwner()))
+        {
+            const auto pSnapshot = CastUnique<ServerReferencesMoveRequest>(std::move(pMessage));
+            for (const auto& [id, movement] : pSnapshot->Updates)
+                std::cout << "[client] QER_MOVEMENT: ServerId=" << id << " X=" << movement.Position.x << '\n' << std::flush;
+            return;
+        }
+
         if (opcode == kServerReferencesMoveRequest && (m_mode == "movement-handoff-a" || m_mode.starts_with("movement-cell-observer")))
         {
             const auto pSnapshot = CastUnique<ServerReferencesMoveRequest>(std::move(pMessage));
@@ -1126,7 +1302,13 @@ public:
                 SendMovement(pTransfer->ServerId, 200, 900.f, 1u);
                 SendMsg(MakeNpcAssignRequest(705, 0x22345u, 0x6789u));
             }
+            else if (IsQerMode() && QerKind() == "party-lifecycle-guest" && !m_qerSentPartyLeave)
+            {
+                m_qerSentPartyLeave = true;
+                SendMsg(PartyLeaveRequest{});
+            }
             std::cout << "[client] NotifyOwnershipTransfer: ServerId=" << pTransfer->ServerId
+                      << " OwnerPlayerId=" << pTransfer->OwnerPlayerId
                       << " OwnershipEpoch=" << pTransfer->OwnershipEpoch
                       << "\n" << std::flush;
             return;
@@ -1171,6 +1353,9 @@ public:
     long long m_claimId{-1};
     bool m_sentQuest{false};
     bool m_createdParty{false};
+    uint32_t m_qerPartyGuestId{0};
+    bool m_qerSentLeaderChange{false};
+    bool m_qerSentPartyLeave{false};
 
     // quest-sync: send one StageUpdate (stage = --claim-id) for a non-misc quest type, once, after joining the party.
     void SendQuestUpdateOnce()
@@ -1316,8 +1501,8 @@ int main(int argc, char** argv)
         if (mode.rfind("qer-", 0) == 0)
         {
             const std::string kind = mode.substr(4, mode.find(':') - 4);
-            const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale" || kind == "scope-hold" || kind == "state") ? 2 : 1);
-            if (kind != "hold" && kind != "party-hold" && client.m_assignResponses.size() >= expected)
+            const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale" || kind == "scope-hold" || kind == "state" || kind == "interact-owner") ? 2 : 1);
+            if (kind != "hold" && kind != "party-hold" && kind != "party-lifecycle-host" && kind != "party-lifecycle-guest" && !client.IsQerReplicaOwner() && client.m_assignResponses.size() >= expected)
             {
                 if (client.m_actionTime.time_since_epoch().count() == 0)
                     client.m_actionTime = now;
@@ -1390,7 +1575,9 @@ int main(int argc, char** argv)
     if (mode.rfind("qer-", 0) == 0)
     {
         const std::string kind = mode.substr(4, mode.find(':') - 4);
-        const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale" || kind == "scope-hold" || kind == "state") ? 2 : 1);
+        const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale" || kind == "scope-hold" || kind == "state" || kind == "interact-owner") ? 2 : 1);
+        if (kind == "replica-observe" || kind == "party-lifecycle-guest")
+            return client.m_gotAuthResponse ? 0 : 1;
         return (client.m_gotAuthResponse && client.m_assignResponses.size() >= expected) ? 0 : 1;
     }
 

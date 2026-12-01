@@ -4,6 +4,7 @@
 
 #include <Events/PlayerJoinEvent.h>
 #include <Events/PlayerLeaveEvent.h>
+#include <Events/PlayerPartyChangedEvent.h>
 #include <Events/UpdateEvent.h>
 
 #include <Messages/NotifyPlayerList.h>
@@ -114,6 +115,7 @@ void PartyService::OnPartyCreate(const PacketEvent<PartyCreateRequest>& acPacket
 
         spdlog::debug("[PartyService]: Created party for {}", player->GetId());
         SendPartyJoinedEvent(party, player);
+        m_world.GetDispatcher().trigger(PlayerPartyChangedEvent(player, QuestEntityRegistry::kNoParty, partyId));
 
         if (m_parties.size() == 1 && GameServer::Get()->AllowsAutoPartyJoin())
         {
@@ -125,6 +127,7 @@ void PartyService::OnPartyCreate(const PacketEvent<PartyCreateRequest>& acPacket
                     otherPlayer->GetParty().JoinedPartyId = partyId;
 
                     SendPartyJoinedEvent(party, otherPlayer);
+                    m_world.GetDispatcher().trigger(PlayerPartyChangedEvent(otherPlayer, QuestEntityRegistry::kNoParty, partyId));
                 }
             }
 
@@ -226,6 +229,7 @@ void PartyService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
                 SendPartyJoinedEvent(party, acEvent.pPlayer);
 
                 BroadcastPartyInfo(*playerPartyComponent.JoinedPartyId);
+                m_world.GetDispatcher().trigger(PlayerPartyChangedEvent(acEvent.pPlayer, QuestEntityRegistry::kNoParty, *playerPartyComponent.JoinedPartyId));
 
                 break;
             }
@@ -336,6 +340,7 @@ void PartyService::OnPartyAcceptInvite(const PacketEvent<PartyAcceptInviteReques
         spdlog::debug("[PartyService]: Added invitee to party, sending events");
         SendPartyJoinedEvent(party, pSelf);
         BroadcastPartyInfo(partyId);
+        m_world.GetDispatcher().trigger(PlayerPartyChangedEvent(pSelf, QuestEntityRegistry::kNoParty, partyId));
     }
 }
 
@@ -350,11 +355,11 @@ void PartyService::OnPlayerLeave(const PlayerLeaveEvent& acEvent) noexcept
     for (Player* pPlayer : m_world.GetPlayerManager())
         pPlayer->GetParty().Invitations.erase(cLeavingPlayerId);
 
-    RemovePlayerFromParty(acEvent.pPlayer);
+    RemovePlayerFromParty(acEvent.pPlayer, true);
     BroadcastPlayerList(acEvent.pPlayer);
 }
 
-void PartyService::RemovePlayerFromParty(Player* apPlayer) noexcept
+void PartyService::RemovePlayerFromParty(Player* apPlayer, const bool aIsDisconnecting) noexcept
 {
     auto* pPartyComponent = &apPlayer->GetParty();
     spdlog::debug("[PartyService]: Removing player from party.");
@@ -367,6 +372,7 @@ void PartyService::RemovePlayerFromParty(Player* apPlayer) noexcept
         if (partyItor == std::end(m_parties))
         {
             pPartyComponent->JoinedPartyId.reset();
+            m_world.GetDispatcher().trigger(PlayerPartyChangedEvent(apPlayer, id, QuestEntityRegistry::kNoParty, aIsDisconnecting));
             return;
         }
 
@@ -376,6 +382,7 @@ void PartyService::RemovePlayerFromParty(Player* apPlayer) noexcept
         if (memberItor == std::end(members))
         {
             pPartyComponent->JoinedPartyId.reset();
+            m_world.GetDispatcher().trigger(PlayerPartyChangedEvent(apPlayer, id, QuestEntityRegistry::kNoParty, aIsDisconnecting));
             return;
         }
         members.erase(memberItor);
@@ -400,6 +407,8 @@ void PartyService::RemovePlayerFromParty(Player* apPlayer) noexcept
         spdlog::debug("[PartyService]: Sending party left event to player.");
         NotifyPartyLeft leftMessage;
         apPlayer->Send(leftMessage);
+
+        m_world.GetDispatcher().trigger(PlayerPartyChangedEvent(apPlayer, id, QuestEntityRegistry::kNoParty, aIsDisconnecting));
     }
 }
 

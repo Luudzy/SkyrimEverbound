@@ -29,4 +29,5 @@ struct QuestOriginComponent
     uint32_t RegistrantId;       // player that registered this generation's local actor (0 = unknown)
     uint32_t RegistrantLocalRef; // that player's local reference id, only meaningful together with RegistrantId
     uint32_t PartyId = 0xFFFFFFFFu; // fixed at creation; kNoParty means the registrant session runs it solo
+    bool Retired = false;          // a replacement holds the alias; this actor retains its original scope
 };

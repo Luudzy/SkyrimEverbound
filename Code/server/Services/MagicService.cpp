@@ -35,7 +35,8 @@ void MagicService::OnSpellCastRequest(const PacketEvent<SpellCastRequest>& acMes
     const auto entity = static_cast<entt::entity>(message.CasterId);
     const auto ownerView = m_world.view<OwnerComponent, CharacterComponent>();
     const auto it = ownerView.find(entity);
-    if (it == ownerView.end() || ownerView.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer)
+    if (it == ownerView.end() || ownerView.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer ||
+        !m_world.IsInActorNarrativeScope(entity, *acMessage.pPlayer))
         return;
 
     if (!GameServer::Get()->SendToPlayersInRange(notify, entity, acMessage.GetSender()))
@@ -53,7 +54,8 @@ void MagicService::OnInterruptCastRequest(const PacketEvent<InterruptCastRequest
     const auto entity = static_cast<entt::entity>(message.CasterId);
     const auto ownerView = m_world.view<OwnerComponent, CharacterComponent>();
     const auto it = ownerView.find(entity);
-    if (it == ownerView.end() || ownerView.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer)
+    if (it == ownerView.end() || ownerView.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer ||
+        !m_world.IsInActorNarrativeScope(entity, *acMessage.pPlayer))
         return;
 
     if (!GameServer::Get()->SendToPlayersInRange(notify, entity, acMessage.GetSender()))
@@ -78,10 +80,12 @@ void MagicService::OnAddTargetRequest(const PacketEvent<AddTargetRequest>& acMes
     const auto casterEntity = static_cast<entt::entity>(message.CasterId);
     const auto ownerView = m_world.view<OwnerComponent, CharacterComponent>();
     const auto targetIt = ownerView.find(entity);
-    if (targetIt == ownerView.end())
+    if (targetIt == ownerView.end() || !m_world.IsInActorNarrativeScope(entity, *acMessage.pPlayer))
         return;
 
     const auto casterIt = ownerView.find(casterEntity);
+    if (casterIt != ownerView.end() && !m_world.IsInActorNarrativeScope(casterEntity, *acMessage.pPlayer))
+        return;
     const bool isTargetOwner = ownerView.get<OwnerComponent>(*targetIt).GetOwner() == acMessage.pPlayer;
     const bool isCasterOwner = casterIt != ownerView.end() && ownerView.get<OwnerComponent>(*casterIt).GetOwner() == acMessage.pPlayer;
     if (!isTargetOwner && !isCasterOwner)
@@ -104,7 +108,8 @@ void MagicService::OnRemoveSpellRequest(const PacketEvent<RemoveSpellRequest>& a
     const auto entity = static_cast<entt::entity>(message.TargetId);
     const auto ownerView = m_world.view<OwnerComponent, CharacterComponent>();
     const auto it = ownerView.find(entity);
-    if (it == ownerView.end() || ownerView.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer)
+    if (it == ownerView.end() || ownerView.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer ||
+        !m_world.IsInActorNarrativeScope(entity, *acMessage.pPlayer))
         return;
 
     if (!GameServer::Get()->SendToPlayersInRange(notify, entity, acMessage.GetSender()))
