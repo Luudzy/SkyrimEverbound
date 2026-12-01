@@ -77,6 +77,58 @@ TEST_CASE("CrashPolicy WaitFreeCrashClaim picks exactly one winner under concurr
     CHECK(concurrent.load() == kThreads - 1);
 }
 
+TEST_CASE("CrashPolicy CrashCaptureGate recovers after first-chance SEH, bounds storms, and preserves unhandled capture", "[crash.policy]")
+{
+    CrashPolicy::CrashCaptureGate gate;
+    const CrashPolicy::FaultIdentity fault1{0x1000, CrashPolicy::kExceptionAccessViolation, 0x2000};
+
+    // First-chance VEH capture acquires and releases on exit so subsequent crashes are not blinded.
+    CHECK(gate.TryEnter(10, fault1, 1000, false) == CrashPolicy::ClaimOutcome::Acquired);
+    CHECK(gate.TryEnter(10, fault1, 1000, false) == CrashPolicy::ClaimOutcome::ReentrantSameThread);
+    CHECK(gate.TryEnter(20, fault1, 1000, false) == CrashPolicy::ClaimOutcome::ConcurrentOtherThread);
+    CHECK(gate.Leave(10));
+    CHECK(gate.ActiveThread() == 0);
+
+    // Same crash flowing from VEH into UEF is deduplicated instead of writing a second dump.
+    CHECK(gate.TryEnter(10, fault1, 1005, true) == CrashPolicy::ClaimOutcome::AlreadyCaptured);
+    CHECK(gate.ActiveThread() == 0);
+
+    // Rapid burst of handled first-chance exceptions is throttled by cooldown.
+    const CrashPolicy::FaultIdentity fault2{0x1100, CrashPolicy::kExceptionAccessViolation, 0x2100};
+    CHECK(gate.TryEnter(10, fault2, 1500, false) == CrashPolicy::ClaimOutcome::CooldownActive);
+
+    // After cooldown, subsequent first-chance faults consume up to kMaxFirstChanceVehCaptures.
+    CHECK(gate.TryEnter(10, fault2, 4000, false) == CrashPolicy::ClaimOutcome::Acquired);
+    CHECK(gate.Leave(10));
+    const CrashPolicy::FaultIdentity fault3{0x1200, CrashPolicy::kExceptionAccessViolation, 0x2200};
+    CHECK(gate.TryEnter(10, fault3, 7000, false) == CrashPolicy::ClaimOutcome::Acquired);
+    CHECK(gate.Leave(10));
+
+    // Once VEH budget is exhausted, further first-chance faults do not spam dumps...
+    const CrashPolicy::FaultIdentity fault4{0x1300, CrashPolicy::kExceptionAccessViolation, 0x2300};
+    CHECK(gate.TryEnter(10, fault4, 10000, false) == CrashPolicy::ClaimOutcome::BudgetExhausted);
+
+    // ...yet a genuine UNHANDLED crash reaching UEF still acquires capture!
+    CHECK(gate.TryEnter(10, fault4, 10001, true) == CrashPolicy::ClaimOutcome::Acquired);
+    CHECK(gate.Leave(10));
+}
+
+TEST_CASE("CrashPolicy CrashCaptureGate MarkRecovered restores budget when external handler continues execution", "[crash.policy]")
+{
+    CrashPolicy::CrashCaptureGate gate;
+    const CrashPolicy::FaultIdentity fault{0x3000, CrashPolicy::kExceptionAccessViolation, 0x4000};
+
+    CHECK(gate.TryEnter(10, fault, 1000, false) == CrashPolicy::ClaimOutcome::Acquired);
+    CHECK(gate.VehCaptureCount() == 1);
+    gate.MarkRecovered(true);
+    CHECK(gate.Leave(10));
+    CHECK(gate.VehCaptureCount() == 0);
+
+    // Same address faulting later as unhandled is NOT falsely deduplicated after recovery.
+    CHECK(gate.TryEnter(10, fault, 1050, true) == CrashPolicy::ClaimOutcome::Acquired);
+    CHECK(gate.Leave(10));
+}
+
 #if defined(_WIN32)
 namespace
 {
@@ -143,6 +195,55 @@ TEST_CASE("CrashPolicy VEH handles nested reentrant faults and deregisters clean
     CHECK(s_vehTestClaim.OwnerThread() == 0);
 
     // 3. Deregistration succeeds.
+    CHECK(RemoveVectoredExceptionHandler(hVeh) != 0);
+}
+
+namespace
+{
+CrashPolicy::CrashCaptureGate s_gateVehTest;
+std::atomic<int> s_gateVehEntered{0};
+
+LONG WINAPI TestFirstChanceGateVeh(PEXCEPTION_POINTERS apInfo)
+{
+    if (!apInfo || !apInfo->ExceptionRecord)
+        return EXCEPTION_CONTINUE_SEARCH;
+    const DWORD cCode = apInfo->ExceptionRecord->ExceptionCode;
+    if (!CrashPolicy::IsFatalCrashExceptionCode(cCode))
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    const CrashPolicy::FaultIdentity cFault{
+        reinterpret_cast<uintptr_t>(apInfo->ExceptionRecord),
+        static_cast<uint32_t>(cCode),
+        reinterpret_cast<uintptr_t>(apInfo->ExceptionRecord->ExceptionAddress),
+    };
+    const DWORD cTid = GetCurrentThreadId();
+    if (s_gateVehTest.TryEnter(cTid, cFault, GetTickCount64() + static_cast<uint64_t>(s_gateVehEntered.load()) * 5000ull, false) != CrashPolicy::ClaimOutcome::Acquired)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    s_gateVehEntered.fetch_add(1, std::memory_order_relaxed);
+    s_gateVehTest.Leave(cTid);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+} // namespace
+
+TEST_CASE("CrashPolicy tail VEH recovers from handled first-chance SEH and never blinds subsequent crashes", "[crash.policy]")
+{
+    s_gateVehEntered.store(0);
+    PVOID hVeh = AddVectoredExceptionHandler(0, &TestFirstChanceGateVeh);
+    REQUIRE(hVeh != nullptr);
+
+    // Trigger 4 handled first-chance faults: VEH captures up to kMaxFirstChanceVehCaptures (3), then stops spamming.
+    for (int i = 0; i < 4; ++i)
+        RaiseAndCatch(CrashPolicy::kExceptionPrivInstruction);
+
+    CHECK(s_gateVehEntered.load() == static_cast<int>(CrashPolicy::kMaxFirstChanceVehCaptures));
+    CHECK(s_gateVehTest.ActiveThread() == 0);
+
+    // Even after VEH budget is exhausted, an unhandled UEF capture still succeeds cleanly.
+    const CrashPolicy::FaultIdentity finalFault{0x9999, CrashPolicy::kExceptionPrivInstruction, 0xABCD};
+    CHECK(s_gateVehTest.TryEnter(GetCurrentThreadId(), finalFault, GetTickCount64(), true) == CrashPolicy::ClaimOutcome::Acquired);
+    CHECK(s_gateVehTest.Leave(GetCurrentThreadId()));
+
     CHECK(RemoveVectoredExceptionHandler(hVeh) != 0);
 }
 #endif
