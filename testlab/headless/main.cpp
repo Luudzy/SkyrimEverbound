@@ -36,6 +36,7 @@
 #include <Messages/ClientReferencesMoveRequest.h>
 #include <Messages/ServerReferencesMoveRequest.h>
 #include <Messages/EnterInteriorCellRequest.h>
+#include <Messages/EnterExteriorCellRequest.h>
 #include <Messages/SendChatMessageRequest.h>
 #include <Messages/RequestActionEvents.h>
 #include <vector>
@@ -200,12 +201,13 @@ public:
 
     bool IsMovementOrderMode() const { return m_mode == "movement-order" || m_mode == "legacy-movement-order"; }
 
-    void SendMovement(uint32_t aServerId, uint64_t aTick, float aPosition, std::optional<uint32_t> aEpoch, GameId aCell = {0, 0x9644u})
+    void SendMovement(uint32_t aServerId, uint64_t aTick, float aPosition, std::optional<uint32_t> aEpoch, GameId aCell = {0, 0x9644u}, GameId aWorldSpace = {})
     {
         ClientReferencesMoveRequest snapshot;
         snapshot.Tick = aTick;
         auto& movement = snapshot.Updates[aServerId];
         movement.CellId = aCell;
+        movement.WorldSpaceId = aWorldSpace;
         movement.Position = glm::vec3(aPosition, 0.f, 0.f);
         if (aEpoch)
             snapshot.OwnershipEpochs[aServerId] = *aEpoch;
@@ -546,14 +548,14 @@ public:
                 }
             }
 
-            if ((m_mode == "movement-cell-owner" || m_mode == "movement-cell-observer") &&
+            if ((m_mode.starts_with("movement-cell-owner") || m_mode.starts_with("movement-cell-observer")) &&
                 pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
                 m_sentAssign = true;
                 EnterInteriorCellRequest enter;
                 enter.CellId = {0, 0x9644u};
                 SendMsg(enter);
-                if (m_mode == "movement-cell-owner")
+                if (m_mode.starts_with("movement-cell-owner"))
                 {
                     auto request = MakePlayerAssignRequest(731);
                     request.WorldSpaceId = {};
@@ -997,7 +999,7 @@ public:
         {
             auto pSpawn = CastUnique<CharacterSpawnRequest>(std::move(pMessage));
             ++m_spawnCount;
-            if (m_mode == "movement-cell-observer" && pSpawn->IsPlayer)
+            if (m_mode.starts_with("movement-cell-observer") && pSpawn->IsPlayer)
                 std::cout << "[client] MOVEMENT_CELL: Cell=" << std::hex << pSpawn->CellId.BaseId
                           << std::dec << " X=" << pSpawn->Position.x << '\n' << std::flush;
 
@@ -1009,25 +1011,49 @@ public:
             return;
         }
 
-        if (opcode == kNotifyPlayerCellChanged && m_mode == "movement-cell-observer" && ++m_cellChangeCount == 2)
+        if (opcode == kNotifyPlayerCellChanged && m_mode.starts_with("movement-cell-observer") && ++m_cellChangeCount == 2)
         {
-            EnterInteriorCellRequest enter;
-            enter.CellId = {0, 0x9650u};
-            SendMsg(enter);
+            if (m_mode.ends_with("-exterior"))
+            {
+                ShiftGridCellRequest enter;
+                enter.PlayerCell = {0, 0x9650u};
+                enter.WorldSpaceId = {0, 0x3Cu};
+                SendMsg(enter);
+            }
+            else
+            {
+                EnterInteriorCellRequest enter;
+                enter.CellId = {0, 0x9650u};
+                SendMsg(enter);
+            }
             return;
         }
 
-        if (opcode == kNotifyPlayerCellChanged && m_mode == "movement-cell-owner" && !m_sentStaleOwnership && !m_assignResponses.empty())
+        if (opcode == kNotifyPlayerCellChanged && m_mode.starts_with("movement-cell-owner") && !m_sentStaleOwnership && !m_assignResponses.empty())
         {
             m_sentStaleOwnership = true;
             const auto& player = m_assignResponses.front();
             SendMovement(player.serverId, 100, 100.f, player.ownershipEpoch);
-            EnterInteriorCellRequest enter;
-            enter.CellId = {0, 0x9650u};
-            SendMsg(enter);
-            SendMovement(player.serverId, 103, 103.f, player.ownershipEpoch);
-            SendMovement(player.serverId, 102, 102.f, player.ownershipEpoch, enter.CellId);
-            SendMsg(enter); // A reliable marker after both snapshots lets the observer query the new cell.
+            const auto sendTransition = [&](auto& aEntry, GameId aWorldSpace)
+            {
+                aEntry.CellId = {0, 0x9650u};
+                SendMsg(aEntry);
+                SendMovement(player.serverId, 103, 103.f, player.ownershipEpoch);
+                SendMovement(player.serverId, 102, 102.f, player.ownershipEpoch, aEntry.CellId, aWorldSpace);
+                SendMsg(aEntry); // A reliable marker after both snapshots lets the observer query the new cell.
+            };
+            if (m_mode.ends_with("-exterior"))
+            {
+                EnterExteriorCellRequest enter;
+                enter.WorldSpaceId = {0, 0x3Cu};
+                enter.CurrentCoords = {};
+                sendTransition(enter, enter.WorldSpaceId);
+            }
+            else
+            {
+                EnterInteriorCellRequest enter;
+                sendTransition(enter, {});
+            }
             return;
         }
 
@@ -1039,7 +1065,7 @@ public:
             return;
         }
 
-        if (opcode == kServerReferencesMoveRequest && (m_mode == "movement-handoff-a" || m_mode == "movement-cell-observer"))
+        if (opcode == kServerReferencesMoveRequest && (m_mode == "movement-handoff-a" || m_mode.starts_with("movement-cell-observer")))
         {
             const auto pSnapshot = CastUnique<ServerReferencesMoveRequest>(std::move(pMessage));
             for (const auto& [id, movement] : pSnapshot->Updates)

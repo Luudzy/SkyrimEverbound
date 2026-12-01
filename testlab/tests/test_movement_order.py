@@ -81,7 +81,8 @@ def test_movement_epoch_fences_an_a_to_b_to_a_handoff(run_dir, report):
 
 
 @pytest.mark.server
-def test_player_movement_does_not_return_to_a_previous_interior(run_dir, report):
+@pytest.mark.parametrize("destination", ["interior", "exterior"])
+def test_player_movement_does_not_return_to_a_previous_interior(run_dir, report, destination):
     assert HEADLESS.is_file(), "Build the matching TestLab headless client"
     server = DedicatedServer(run_dir / "server-movement-cell")
     server.password = ""
@@ -91,7 +92,7 @@ def test_player_movement_does_not_return_to_a_previous_interior(run_dir, report)
 
     def args(mode, timeout):
         return [str(HEADLESS), "--host", "127.0.0.1", "--port", str(server.port),
-                "--mode", mode, "--timeout-ms", str(timeout), "--password", ""]
+                "--mode", f"{mode}-{destination}", "--timeout-ms", str(timeout), "--password", ""]
 
     try:
         with owner_log.open("w", encoding="utf-8") as stream:
@@ -106,7 +107,7 @@ def test_player_movement_does_not_return_to_a_previous_interior(run_dir, report)
         ticks = re.findall(r"MOVEMENT_RELAY: Tick=(\d+)", observer.stdout)
         new_cell_snapshot = "MOVEMENT_CELL: Cell=9650 X=102" in observer.stdout
         passed = observer.returncode == 0 and ticks == ["100"] and new_cell_snapshot
-        report.add("MOVE-CELL-interior-transition", "PASS" if passed else "FAIL", {"old_cell_relay_ticks": ticks, "new_cell_snapshot": new_cell_snapshot},
+        report.add(f"MOVE-CELL-interior-to-{destination}", "PASS" if passed else "FAIL", {"old_cell_relay_ticks": ticks, "new_cell_snapshot": new_cell_snapshot},
                    "A higher capture tick from the previous interior must not return the player there")
         assert passed, owner_log.read_text(encoding="utf-8") + observer.stdout + observer.stderr
     finally:
