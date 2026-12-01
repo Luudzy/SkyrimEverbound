@@ -1,7 +1,7 @@
 ---
 tipo: adr
 projeto: Skyrim-EverBound
-status: proposto
+status: aprovado-experimental
 data: 2026-12-01
 ---
 # ADR-0015 — Ciclo de vida de cadáveres e entidades dormentes (PROPOSTO, não aprovado)
@@ -22,5 +22,5 @@ Contexto: na rodada 0.2 o dragão morto (servidor 200028) foi transferido entre 
 - Dormência interage com adoção de ator dinâmico (STAB-033) e com a política de épocas (ADR-0012).
 - Teto: proposta inicial 256 entidades dormentes, 30 min; valores a medir, não decididos.
 
-## Decisão
-Pendente de aprovação do dono. Nada implementado.
+## Decisão (2026-12-01, aprovada pelo dono)
+Aprovada a dormência de cadáveres **experimental e limitada**, **desativada por padrão**, para pesquisa, implementação e validação controlada. **Não é certificação de produção.** Condições de ativação: testes de identidade, estado de morte, conservação de inventário e limites de recurso passando (offline), seguidos de evidência em jogo. Proibido ressuscitar atores ou recriar itens saqueados; respeitar aliases de quest e limpeza legítima de cadáveres.
