@@ -101,6 +101,15 @@ TEST_CASE("dormancy: looted items are never restored", "[corpse.dormancy]")
     CHECK(store.Park(dragon, 10) == ParkResult::StaleRevision);
     CHECK(CountOf(*store.Find(dragon.Who), 0x3ADA4) == 1);
 
+    // An equal revision cannot replace the contents or refresh the expiration.
+    dragon.InventoryRevision = 6;
+    const uint64_t cBytes = store.Bytes();
+    CHECK(store.Park(dragon, 15) == ParkResult::StaleRevision);
+    REQUIRE(store.Find(dragon.Who));
+    CHECK(CountOf(*store.Find(dragon.Who), 0x3ADA4) == 1);
+    CHECK(store.Find(dragon.Who)->ParkedAtMs == 0);
+    CHECK(store.Bytes() == cBytes);
+
     // An older loot update, or an update that adds items, is refused.
     CHECK(store.ApplyLoot(dragon.Who, 6, {Item(0x3ADA4, -1)}) == LootResult::StaleRevision);
     CHECK(store.ApplyLoot(dragon.Who, 7, {Item(0x3ADA4, +4)}) == LootResult::RejectedAdd);

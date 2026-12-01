@@ -139,8 +139,8 @@ class Store
         bool replaced = false;
         if (const auto it = m_records.find(aRecord.Who); it != m_records.end())
         {
-            // Never go back in time: an older description of the same corpse must not overwrite what was already looted.
-            if (aRecord.InventoryRevision < it->second.InventoryRevision)
+            // Only a newer revision may replace the record. Repeated park calls cannot restore loot or renew TTL.
+            if (aRecord.InventoryRevision <= it->second.InventoryRevision)
                 return ParkResult::StaleRevision;
             m_bytes -= ApproximateBytes(it->second);
             m_records.erase(it);
