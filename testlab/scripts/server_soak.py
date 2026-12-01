@@ -56,9 +56,9 @@ def _client_cmd(port: int, password: str, mode: str, timeout_ms: int) -> list[st
 
 
 def _run_client_cycle(
-    port: int, password: str, timeout_ms: int
+    port: int, password: str, timeout_ms: int, mode: str = "valid"
 ) -> tuple[bool, int | None, str]:
-    cmd = _client_cmd(port, password, "valid", timeout_ms)
+    cmd = _client_cmd(port, password, mode, timeout_ms)
     proc_timeout = max(10.0, timeout_ms / 1000.0 + 5.0)
     try:
         res = subprocess.run(
@@ -80,8 +80,10 @@ def run_soak(
     interval: float = 1.0,
     max_rss_growth_mib: float = 64.0,
     max_threads: int = 64,
+    max_handles_growth: int = 256,
     client_timeout_ms: int = 5000,
     pause_ms: int = 50,
+    churn_modes: tuple[str, ...] = ("valid",),
     run_dir: Path | None = None,
 ) -> dict:
     if not HEADLESS.exists():
@@ -104,29 +106,35 @@ def run_soak(
     srv = DedicatedServer(out_dir / "server", build_dir=Path(os.environ["EVB_SERVER_BUILD"]) if os.environ.get("EVB_SERVER_BUILD") else None)
     stop_event = threading.Event()
     lock = threading.Lock()
+    modes = tuple(m.strip() for m in churn_modes if m.strip()) or ("valid",)
     stats = {
         "cycles_total": 0,
         "cycles_ok": 0,
         "cycles_failed": 0,
+        "cycles_by_mode": {m: 0 for m in modes},
         "sample_errors": [],
     }
 
-    def churn_worker() -> None:
+    def churn_worker(worker_idx: int) -> None:
+        step = 0
         while not stop_event.is_set() and time.monotonic() < deadline:
             if srv.proc is None or srv.proc.poll() is not None:
                 stop_event.set()
                 break
+            mode = modes[(worker_idx + step) % len(modes)]
+            step += 1
             ok, rc, tail = _run_client_cycle(
-                srv.port, srv.password, client_timeout_ms
+                srv.port, srv.password, client_timeout_ms, mode=mode
             )
             with lock:
                 stats["cycles_total"] += 1
+                stats["cycles_by_mode"][mode] = stats["cycles_by_mode"].get(mode, 0) + 1
                 if ok:
                     stats["cycles_ok"] += 1
                 else:
                     stats["cycles_failed"] += 1
                     if len(stats["sample_errors"]) < 10:
-                        stats["sample_errors"].append({"returncode": rc, "tail": tail})
+                        stats["sample_errors"].append({"mode": mode, "returncode": rc, "tail": tail})
             if pause_ms > 0:
                 stop_event.wait(pause_ms / 1000.0)
 
@@ -153,7 +161,7 @@ def run_soak(
 
             threads = [
                 threading.Thread(
-                    target=churn_worker, name=f"soak-churn-{i}", daemon=True
+                    target=churn_worker, args=(i,), name=f"soak-churn-{i}", daemon=True
                 )
                 for i in range(n_churn)
             ]
@@ -216,12 +224,36 @@ def run_soak(
         if rss_start_mib is not None and rss_end_mib is not None
         else None
     )
+    private_start_mib = (
+        round(samples[0]["private"] / MIB, 3)
+        if samples and samples[0].get("private") is not None
+        else None
+    )
+    private_end_mib = (
+        round(samples[-1]["private"] / MIB, 3)
+        if samples and samples[-1].get("private") is not None
+        else None
+    )
     private_max_mib = (
         round(mon_summary["private_max"] / MIB, 3)
         if mon_summary.get("private_max") is not None
         else None
     )
+    private_growth_mib = (
+        round(private_max_mib - private_start_mib, 3)
+        if private_start_mib is not None and private_max_mib is not None
+        else None
+    )
     threads_max = max((s["threads"] for s in samples), default=None)
+    handle_vals = [s["handles"] for s in samples if s.get("handles") is not None]
+    handles_start = handle_vals[0] if handle_vals else None
+    handles_end = handle_vals[-1] if handle_vals else None
+    handles_max = max(handle_vals) if handle_vals else None
+    handles_growth = (
+        handles_max - handles_start
+        if handles_start is not None and handles_max is not None
+        else None
+    )
 
     shutdown_notices_ok = sum(
         1 for h in hold_results if h["shutdown_grace_ms"] == 500 and h["returncode"] == 0
@@ -244,6 +276,10 @@ def run_soak(
         if threads_max is not None and threads_max > max_threads:
             failures.append(
                 f"threads_max {threads_max} exceeded limit {max_threads}"
+            )
+        if handles_growth is not None and handles_growth > max_handles_growth:
+            failures.append(
+                f"handles_growth {handles_growth} exceeded limit {max_handles_growth}"
             )
     if n_churn > 0:
         if stats["cycles_ok"] == 0:
@@ -268,8 +304,10 @@ def run_soak(
             "interval_s": interval,
             "max_rss_growth_mib": max_rss_growth_mib,
             "max_threads": max_threads,
+            "max_handles_growth": max_handles_growth,
             "client_timeout_ms": client_timeout_ms,
             "pause_ms": pause_ms,
+            "churn_modes": list(modes),
         },
         "server": {
             "run_dir": str(out_dir),
@@ -288,6 +326,7 @@ def run_soak(
             "total": stats["cycles_total"],
             "ok": stats["cycles_ok"],
             "failed": stats["cycles_failed"],
+            "by_mode": stats["cycles_by_mode"],
             "sample_errors": stats["sample_errors"],
         },
         "resources": {
@@ -299,8 +338,15 @@ def run_soak(
             "rss_end_mib": rss_end_mib,
             "rss_growth_mib": rss_growth_mib,
             "rss_net_growth_mib": rss_net_growth_mib,
+            "private_start_mib": private_start_mib,
             "private_max_mib": private_max_mib,
+            "private_end_mib": private_end_mib,
+            "private_growth_mib": private_growth_mib,
             "threads_max": threads_max,
+            "handles_start": handles_start,
+            "handles_max": handles_max,
+            "handles_end": handles_end,
+            "handles_growth": handles_growth,
             "actual_duration_s": actual_duration_s,
         },
         "failures": failures,
@@ -354,6 +400,18 @@ def main() -> int:
         help="Fail if server thread count exceeds this threshold (default: 64).",
     )
     ap.add_argument(
+        "--max-handles-growth",
+        type=int,
+        default=256,
+        help="Fail if Windows handle count growth exceeds this threshold (default: 256).",
+    )
+    ap.add_argument(
+        "--churn-modes",
+        type=str,
+        default="valid",
+        help="Comma-separated headless modes cycled by churn workers (default: valid).",
+    )
+    ap.add_argument(
         "--client-timeout-ms",
         type=int,
         default=5000,
@@ -381,8 +439,10 @@ def main() -> int:
             interval=args.interval,
             max_rss_growth_mib=args.max_rss_growth_mib,
             max_threads=args.max_threads,
+            max_handles_growth=args.max_handles_growth,
             client_timeout_ms=args.client_timeout_ms,
             pause_ms=args.pause_ms,
+            churn_modes=tuple(args.churn_modes.split(",")),
             run_dir=args.out,
         )
     except FileNotFoundError as exc:
