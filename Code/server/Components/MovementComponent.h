@@ -9,6 +9,8 @@
 struct MovementComponent
 {
     uint64_t Tick;
+    // Zero until a capture tick has been accepted for this actor's current ownership epoch.
+    uint32_t CaptureEpoch{};
     glm::vec3 Position;
     glm::vec3 Rotation;
     AnimationVariables Variables;

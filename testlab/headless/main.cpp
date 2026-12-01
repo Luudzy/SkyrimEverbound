@@ -489,6 +489,12 @@ public:
                 SendMsg(MakeNpcAssignRequest(101, refId, 0x6789u));
             }
 
+            if (m_mode == "movement-order" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                SendMsg(MakeNpcAssignRequest(701, 0x22345u, 0x6789u));
+            }
+
             if (m_mode == "dup-assign-player" &&
                 pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
@@ -613,7 +619,34 @@ public:
                       << " Owner=" << (pResp->Owner ? 1 : 0)
                       << "\n" << std::flush;
 
-            if (m_mode == "stale-ownership" && !m_sentStaleOwnership)
+            if (m_mode == "movement-order" && pResp->Cookie == 701 && pResp->Owner)
+            {
+                for (const uint64_t tick : {100u, 102u, 101u})
+                {
+                    ClientReferencesMoveRequest snapshot;
+                    snapshot.Tick = tick;
+                    auto& movement = snapshot.Updates[pResp->ServerId];
+                    movement.CellId = {0, 0x123u};
+                    movement.Position = glm::vec3(static_cast<float>(tick), 0.f, 0.f);
+                    SendMsg(snapshot); // Reliable delivery makes the injected arrival order deterministic.
+                }
+                SendMsg(MakeNpcAssignRequest(702, 0x22345u, 0x6789u));
+            }
+            else if (m_mode == "movement-order" && (pResp->Cookie == 702 || pResp->Cookie == 703))
+            {
+                std::cout << "[client] MOVEMENT_ORDER: CanonicalX=" << pResp->Position.x << '\n' << std::flush;
+                if (pResp->Cookie == 702)
+                {
+                    ClientReferencesMoveRequest duplicate;
+                    duplicate.Tick = 102;
+                    auto& movement = duplicate.Updates[pResp->ServerId];
+                    movement.CellId = {0, 0x123u};
+                    movement.Position = glm::vec3(900.f, 0.f, 0.f);
+                    SendMsg(duplicate);
+                    SendMsg(MakeNpcAssignRequest(703, 0x22345u, 0x6789u));
+                }
+            }
+            else if (m_mode == "stale-ownership" && !m_sentStaleOwnership)
             {
                 m_sentStaleOwnership = true;
                 m_actionTime = std::chrono::steady_clock::now();
@@ -1004,6 +1037,12 @@ int main(int argc, char** argv)
                     break;
                 }
             }
+        }
+
+        if (mode == "movement-order" && client.m_assignResponses.size() >= 3)
+        {
+            client.Close();
+            break;
         }
 
         if (mode.rfind("health-", 0) == 0 && client.m_sentAssign &&

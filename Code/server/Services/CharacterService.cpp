@@ -526,8 +526,8 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
 
     auto& message = acMessage.Packet;
 
-    // Relayed as soon as it arrives, with the owner's capture tick, so receivers can schedule it on the owner's timeline.
-    // Snapshots can arrive out of order, receivers sort them out.
+    // The canonical position and cell must only advance on the current owner's capture timeline.
+    // Packets can still be reordered between the relay and its recipients.
     Map<Player*, ServerReferencesMoveRequest> messages;
 
     for (auto& [id, movement] : message.Updates)
@@ -542,9 +542,14 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
         }
 
         auto& movementComponent = view.get<MovementComponent>(*itor);
+        const uint32_t cEpoch = view.get<OwnerComponent>(*itor).OwnershipEpoch;
+        if (movementComponent.CaptureEpoch == cEpoch && message.Tick <= movementComponent.Tick)
+            continue;
+
         auto& cellIdComponent = view.get<CellIdComponent>(*itor);
         const auto& characterComponent = view.get<CharacterComponent>(*itor);
 
+        movementComponent.CaptureEpoch = cEpoch;
         movementComponent.Tick = message.Tick;
         movementComponent.Position = movement.Position;
         movementComponent.Rotation = glm::vec3(movement.Rotation.x, 0.f, movement.Rotation.y);
