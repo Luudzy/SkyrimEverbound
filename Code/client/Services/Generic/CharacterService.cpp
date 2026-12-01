@@ -918,7 +918,14 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
             {
                 auto& remote = m_world.get<RemoteComponent>(cEntity);
                 if (remote.OwnershipEpoch != acMessage.OwnershipEpoch)
+                {
                     remote.EquipmentRecoveryEpoch = 0;
+                    if (const auto* pOldInterpolation = m_world.try_get<InterpolationComponent>(cEntity))
+                    {
+                        const glm::vec3 cPosition = pOldInterpolation->Position;
+                        InterpolationSystem::Setup(m_world, cEntity).Position = cPosition;
+                    }
+                }
                 remote.OwnershipEpoch = acMessage.OwnershipEpoch;
             }
             else if (cachedRefId != 0)
@@ -974,7 +981,14 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
     else if (auto* pRemoteComponent = m_world.try_get<RemoteComponent>(cEntity))
     {
         if (pRemoteComponent->OwnershipEpoch != acMessage.OwnershipEpoch)
+        {
             pRemoteComponent->EquipmentRecoveryEpoch = 0;
+            if (const auto* pOldInterpolation = m_world.try_get<InterpolationComponent>(cEntity))
+            {
+                const glm::vec3 cPosition = pOldInterpolation->Position;
+                InterpolationSystem::Setup(m_world, cEntity).Position = cPosition;
+            }
+        }
         pRemoteComponent->OwnershipEpoch = acMessage.OwnershipEpoch;
     }
 
@@ -1396,12 +1410,23 @@ void CharacterService::OnNotifyActorTeleport(const NotifyActorTeleport& acMessag
         return;
     }
 
+    auto formView = m_world.view<FormIdComponent>();
+    const auto entityIt = std::find_if(std::begin(formView), std::end(formView), [cActorId, formView](entt::entity entity) { return formView.get<FormIdComponent>(entity).Id == cActorId; });
+    if (entityIt != std::end(formView) && m_world.all_of<LocalComponent>(*entityIt))
+    {
+        spdlog::debug(__FUNCTION__ ": ignored teleport for locally owned actor {:X}", pActor->formID);
+        return;
+    }
+
     // MoveActor reports its own failure; only claim success when the actor was actually moved.
     if (!MoveActor(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position))
     {
         spdlog::warn(__FUNCTION__ ": teleport not performed for actor {:X}, the destination cell could not be resolved", pActor->formID);
         return;
     }
+
+    if (entityIt != std::end(formView) && m_world.any_of<RemoteComponent, InterpolationComponent>(*entityIt))
+        InterpolationSystem::Setup(m_world, *entityIt).Position = acMessage.Position;
 
     spdlog::info("Successfully teleported actor, form id: {:X}, world space: {:X}, cell: {:X}, position: ({}, {}, {})", pActor->formID, acMessage.WorldSpaceId.BaseId, acMessage.CellId.BaseId, acMessage.Position.x, acMessage.Position.y, acMessage.Position.z);
 }

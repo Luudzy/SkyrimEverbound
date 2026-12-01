@@ -52,6 +52,8 @@
 #include <Messages/NotifyPartyInfo.h>
 #include <Messages/NotifyPartyLeft.h>
 #include <Messages/NotifyPlayerJoined.h>
+#include <Messages/TeleportCommandRequest.h>
+#include <Messages/TeleportCommandResponse.h>
 #include <vector>
 #include <TiltedCore/Serialization.hpp>
 #include <Messages/ServerMessageFactory.h>
@@ -401,7 +403,8 @@ public:
         }
         else
         {
-            auto req = MakeAuthRequest(ClientVersion(), "HeadlessProbe");
+            const char* username = (m_mode == "movement-cell-owner-tp") ? "TpTarget" : "HeadlessProbe";
+            auto req = MakeAuthRequest(ClientVersion(), username);
             std::cout << "[client] Sending AuthenticationRequest #1 (Version=" << req.Version.c_str() << ")\n" << std::flush;
             SendMsg(req);
         }
@@ -592,14 +595,35 @@ public:
                 pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
                 m_sentAssign = true;
-                EnterInteriorCellRequest enter;
-                enter.CellId = {0, 0x9644u};
-                SendMsg(enter);
-                if (m_mode.starts_with("movement-cell-owner"))
+                const bool startsExterior = m_mode.ends_with("-ext-teleport") || m_mode.ends_with("-worldspace");
+                if (startsExterior)
                 {
-                    auto request = MakePlayerAssignRequest(731);
-                    request.WorldSpaceId = {};
+                    ShiftGridCellRequest shift{};
+                    shift.PlayerCell = {0, 0x9644u};
+                    shift.WorldSpaceId = {0, 0x3Cu};
+                    shift.CenterCoords = {0, 0};
+                    SendMsg(shift);
+                    auto request = MakePlayerAssignRequest(m_mode.starts_with("movement-cell-owner") ? 731 : 732);
+                    request.CellId = {0, 0x9644u};
+                    request.WorldSpaceId = {0, 0x3Cu};
                     SendMsg(request);
+                    EnterExteriorCellRequest enter{};
+                    enter.CellId = {0, 0x9644u};
+                    enter.WorldSpaceId = {0, 0x3Cu};
+                    enter.CurrentCoords = {0, 0};
+                    SendMsg(enter);
+                }
+                else
+                {
+                    EnterInteriorCellRequest enter;
+                    enter.CellId = {0, 0x9644u};
+                    SendMsg(enter);
+                    if (m_mode.starts_with("movement-cell-owner"))
+                    {
+                        auto request = MakePlayerAssignRequest(731);
+                        request.WorldSpaceId = {};
+                        SendMsg(request);
+                    }
                 }
             }
 
@@ -1213,20 +1237,58 @@ public:
             return;
         }
 
-        if (opcode == kNotifyPlayerCellChanged && m_mode.starts_with("movement-cell-observer") && ++m_cellChangeCount == 2)
+        if (opcode == kTeleportCommandResponse && m_mode == "movement-cell-observer-tp")
         {
-            if (m_mode.ends_with("-exterior"))
+            const auto pTp = CastUnique<TeleportCommandResponse>(std::move(pMessage));
+            std::cout << "[client] TP_RESULT: Cell=" << std::hex << pTp->CellId.BaseId
+                      << std::dec << " X=" << pTp->Position.x << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyPlayerCellChanged && m_mode.starts_with("movement-cell-observer"))
+        {
+            ++m_cellChangeCount;
+            if (m_mode == "movement-cell-observer-tp")
             {
-                ShiftGridCellRequest enter;
-                enter.PlayerCell = {0, 0x9650u};
-                enter.WorldSpaceId = {0, 0x3Cu};
-                SendMsg(enter);
+                if (m_cellChangeCount == 1 || m_cellChangeCount == 2)
+                {
+                    TeleportCommandRequest req{};
+                    req.TargetPlayer = "TpTarget";
+                    SendMsg(req);
+                }
+                return;
             }
-            else
+            if (m_cellChangeCount == 2)
             {
-                EnterInteriorCellRequest enter;
-                enter.CellId = {0, 0x9650u};
-                SendMsg(enter);
+                if (m_mode.ends_with("-exterior"))
+                {
+                    ShiftGridCellRequest enter;
+                    enter.PlayerCell = {0, 0x9650u};
+                    enter.WorldSpaceId = {0, 0x3Cu};
+                    SendMsg(enter);
+                }
+                else if (m_mode.ends_with("-ext-teleport"))
+                {
+                    ShiftGridCellRequest enter;
+                    enter.PlayerCell = {0, 0x9650u};
+                    enter.WorldSpaceId = {0, 0x3Cu};
+                    enter.CenterCoords = {20, 0};
+                    SendMsg(enter);
+                }
+                else if (m_mode.ends_with("-worldspace"))
+                {
+                    ShiftGridCellRequest enter;
+                    enter.PlayerCell = {0, 0x9650u};
+                    enter.WorldSpaceId = {0, 0x1A26Fu};
+                    enter.CenterCoords = {0, 0};
+                    SendMsg(enter);
+                }
+                else
+                {
+                    EnterInteriorCellRequest enter;
+                    enter.CellId = {0, 0x9650u};
+                    SendMsg(enter);
+                }
             }
             return;
         }
@@ -1235,6 +1297,43 @@ public:
         {
             m_sentStaleOwnership = true;
             const auto& player = m_assignResponses.front();
+            if (m_mode.ends_with("-tp"))
+            {
+                SendMovement(player.serverId, 100, 100.f, player.ownershipEpoch);
+                EnterInteriorCellRequest enter{};
+                enter.CellId = {0, 0x9650u};
+                SendMsg(enter); // Observer queries /tp here before any 0x9650 movement arrives.
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                SendMovement(player.serverId, 102, 250.f, player.ownershipEpoch, {0, 0x9650u}, {});
+                SendMsg(enter); // Second reliable marker triggers second /tp query after 0x9650 movement.
+                return;
+            }
+            if (m_mode.ends_with("-ext-teleport"))
+            {
+                SendMovement(player.serverId, 100, 100.f, player.ownershipEpoch, {0, 0x9644u}, {0, 0x3Cu});
+                EnterExteriorCellRequest enter{};
+                enter.CellId = {0, 0x9650u};
+                enter.WorldSpaceId = {0, 0x3Cu};
+                enter.CurrentCoords = {20, 0};
+                SendMsg(enter);
+                SendMovement(player.serverId, 103, 103.f, player.ownershipEpoch, {0, 0x9644u}, {0, 0x3Cu});
+                SendMovement(player.serverId, 102, 82022.f, player.ownershipEpoch, {0, 0x9650u}, {0, 0x3Cu});
+                SendMsg(enter);
+                return;
+            }
+            if (m_mode.ends_with("-worldspace"))
+            {
+                SendMovement(player.serverId, 100, 100.f, player.ownershipEpoch, {0, 0x9644u}, {0, 0x3Cu});
+                EnterExteriorCellRequest enter{};
+                enter.CellId = {0, 0x9650u};
+                enter.WorldSpaceId = {0, 0x1A26Fu};
+                enter.CurrentCoords = {0, 0};
+                SendMsg(enter);
+                SendMovement(player.serverId, 103, 103.f, player.ownershipEpoch, {0, 0x9644u}, {0, 0x3Cu});
+                SendMovement(player.serverId, 102, 102.f, player.ownershipEpoch, {0, 0x9650u}, {0, 0x1A26Fu});
+                SendMsg(enter);
+                return;
+            }
             SendMovement(player.serverId, 100, 100.f, player.ownershipEpoch);
             const auto sendTransition = [&](auto& aEntry, GameId aWorldSpace)
             {

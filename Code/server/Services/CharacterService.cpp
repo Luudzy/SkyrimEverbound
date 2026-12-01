@@ -357,6 +357,8 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
             auto& movement = dynamicView.get<MovementComponent>(cEntity);
             movement.Position = message.Position;
             movement.Rotation = {message.Rotation.x, 0.f, message.Rotation.y};
+            movement.PositionCell = message.CellId;
+            movement.PositionWorldSpace = message.WorldSpaceId;
 
             auto& character = dynamicView.get<CharacterComponent>(cEntity);
             character.SetDead(message.CurrentActorData.IsDead);
@@ -441,6 +443,8 @@ void CharacterService::OnOwnershipTransferRequest(const PacketEvent<RequestOwner
 
         auto& movementComponent = view.get<MovementComponent>(*it);
         movementComponent.Position = message.Position;
+        movementComponent.PositionCell = message.CellId;
+        movementComponent.PositionWorldSpace = message.WorldSpaceId;
     }
 
     // A normal release starts a fresh search. A declined grant continues the current
@@ -602,12 +606,32 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
         auto& cellIdComponent = view.get<CellIdComponent>(*itor);
         const auto& characterComponent = view.get<CharacterComponent>(*itor);
 
-        // The player's reliable cell entry owns interior and worldspace transitions.
-        // Exterior movement can cross cells within the same worldspace between cell entry messages.
-        if (characterComponent.IsPlayer() && cellIdComponent &&
-            (movement.WorldSpaceId != cellIdComponent.WorldSpaceId ||
-             (cellIdComponent.IsInInteriorCell() && movement.CellId != cellIdComponent.Cell)))
-            continue;
+        // The player's reliable cell entry owns interior, worldspace, and distant exterior transitions.
+        // Exterior movement can cross nearby cells within the active grid between cell entry messages.
+        if (characterComponent.IsPlayer() && cellIdComponent)
+        {
+            if (movement.WorldSpaceId != cellIdComponent.WorldSpaceId)
+                continue;
+
+            if (cellIdComponent.IsInInteriorCell())
+            {
+                if (movement.CellId != cellIdComponent.Cell)
+                    continue;
+            }
+            else
+            {
+                const auto& playerCell = acMessage.pPlayer->GetCellComponent();
+                const auto cReferenceCoords = (playerCell && playerCell.WorldSpaceId == cellIdComponent.WorldSpaceId)
+                                                  ? playerCell.CenterCoords
+                                                  : cellIdComponent.CenterCoords;
+                if (cReferenceCoords != GridCellCoords{})
+                {
+                    const auto cMoveCoords = GridCellCoords::CalculateGridCellCoords(movement.Position.x, movement.Position.y);
+                    if (!GridCellCoords::IsCellInGridCell(cMoveCoords, cReferenceCoords, false))
+                        continue;
+                }
+            }
+        }
 
         movementComponent.CaptureEpoch = cEpoch;
         movementComponent.Tick = message.Tick;
@@ -615,6 +639,8 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
         movementComponent.Rotation = glm::vec3(movement.Rotation.x, 0.f, movement.Rotation.y);
         movementComponent.Variables = movement.Variables;
         movementComponent.Direction = movement.Direction;
+        movementComponent.PositionCell = movement.CellId;
+        movementComponent.PositionWorldSpace = movement.WorldSpaceId;
 
         cellIdComponent.Cell = movement.CellId;
         cellIdComponent.WorldSpaceId = movement.WorldSpaceId;
@@ -979,6 +1005,8 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     movementComponent.Tick = pServer->GetTick();
     movementComponent.Position = message.Position;
     movementComponent.Rotation = {message.Rotation.x, 0.f, message.Rotation.y};
+    movementComponent.PositionCell = message.CellId;
+    movementComponent.PositionWorldSpace = message.WorldSpaceId;
 
     m_world.emplace<AnimationComponent>(cEntity);
 

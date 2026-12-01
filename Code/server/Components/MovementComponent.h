@@ -15,4 +15,7 @@ struct MovementComponent
     glm::vec3 Rotation;
     AnimationVariables Variables;
     float Direction;
+    // Cell and worldspace sampled together with Position, so consumers (e.g. /tp) never pair a new cell with old coordinates.
+    GameId PositionCell{};
+    GameId PositionWorldSpace{};
 };

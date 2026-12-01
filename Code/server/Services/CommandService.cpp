@@ -80,9 +80,17 @@ void CommandService::OnTeleportCommandRequest(const PacketEvent<TeleportCommandR
             if (pMovementComponent)
             {
                 const auto& cellComponent = pTargetPlayer->GetCellComponent();
-                response.CellId = cellComponent.Cell;
+                if (pMovementComponent->PositionCell)
+                {
+                    response.CellId = pMovementComponent->PositionCell;
+                    response.WorldSpaceId = pMovementComponent->PositionWorldSpace;
+                }
+                else
+                {
+                    response.CellId = cellComponent.Cell;
+                    response.WorldSpaceId = cellComponent.WorldSpaceId;
+                }
                 response.Position = pMovementComponent->Position;
-                response.WorldSpaceId = cellComponent.WorldSpaceId;
             }
         }
     }
