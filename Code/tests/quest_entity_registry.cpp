@@ -105,10 +105,10 @@ constexpr RegistrationFacts Facts(bool aCanonDead, bool aReportedDead, bool aSam
 }
 } // namespace
 
-TEST_CASE("QER registration: a live canonical actor takes the owner's description", "[qer.decision]")
+TEST_CASE("QER registration: the owner may rebind a live canonical actor", "[qer.decision]")
 {
-    CHECK(ClassifyRegistration(Facts(false, false, true, true, true, false)) == RegistrationOutcome::AuthoritativeUpdate);
-    CHECK(ClassifyRegistration(Facts(false, true, true, true, true, false)) == RegistrationOutcome::AuthoritativeUpdate); // the owner reports a death
+    CHECK(ClassifyRegistration(Facts(false, false, true, true, true, false)) == RegistrationOutcome::AuthoritativeBinding);
+    CHECK(ClassifyRegistration(Facts(false, true, true, true, true, false)) == RegistrationOutcome::AuthoritativeBinding); // death reports still use the existing binding
 }
 
 TEST_CASE("QER registration: replica holders never change canonical state", "[qer.decision]")

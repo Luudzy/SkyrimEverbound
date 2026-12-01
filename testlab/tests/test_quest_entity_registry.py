@@ -168,3 +168,15 @@ def test_independent_quest_restart_does_not_change_another_solo_run(qer_server, 
     report.add("QER-independent-solo-runs", "PASS" if passed else "FAIL",
                {"a": a_responses, "b": b_responses}, "Solo runs have separate actors and start/stop state")
     assert passed, (out_a, b.stdout)
+
+
+@pytest.mark.server
+def test_qer_registration_preserves_confirmed_actor_state(qer_server, report):
+    result = _run(qer_server.port, "qer-state:25:ef0:a27cc")
+    responses = _responses(result.stdout)
+    state = re.findall(r"QER_STATE: Gold=(\d+) Health=([\d.]+) Dead=(\d+)", result.stdout)
+    same_actor = len(responses) == 2 and responses[0][1:] == responses[1][1:]
+    passed = result.returncode == 0 and same_actor and state == [("3", "77", "0")]
+    report.add("QER-registration-preserves-state", "PASS" if passed else "FAIL",
+               {"responses": responses, "state": state}, "Re-registering a live binding preserves canonical state")
+    assert passed, result.stdout + result.stderr

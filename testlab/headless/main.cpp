@@ -15,6 +15,7 @@
 #include <Messages/AuthenticationResponse.h>
 #include <Messages/AssignCharacterRequest.h>
 #include <Messages/AssignCharacterResponse.h>
+#include <Messages/RequestActorValueChanges.h>
 #include <Messages/AssignObjectsRequest.h>
 #include <Messages/AssignObjectsResponse.h>
 #include <Messages/CharacterSpawnRequest.h>
@@ -261,6 +262,11 @@ public:
         req.QuestId = GameId{0, m_qerQuest};
         req.QuestAliasId = m_qerAlias;
         req.CurrentActorData.IsDead = dead;
+        if (QerKind() == "state")
+        {
+            req.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
+            req.CurrentActorData.InitialActorValues.ActorValuesList[24] = 100.f;
+        }
         return req;
     }
     void SendQuestState(uint8_t status)
@@ -775,6 +781,27 @@ public:
                 std::cout << "[client] Sending DUPLICATE AssignCharacterRequest (dynamic FF:EF0)\n" << std::flush;
                 SendMsg(MakeDynamicAssignRequest(402, 0xEF0u, 0xAA901u));
             }
+            else if (IsQerMode() && QerKind() == "state")
+            {
+                if (pResp->Cookie == 501 && pResp->Owner)
+                {
+                    SendInvDelta(pResp->ServerId, pResp->OwnershipEpoch, -2);
+                    RequestActorValueChanges values;
+                    values.Id = pResp->ServerId;
+                    values.OwnershipEpoch = pResp->OwnershipEpoch;
+                    values.Values[24] = 77.f;
+                    SendMsg(values);
+                    SendMsg(MakeQerRequest(502, true));
+                }
+                else if (pResp->Cookie == 502)
+                {
+                    const auto& values = pResp->AllActorValues.ActorValuesList;
+                    const auto health = values.find(24);
+                    std::cout << "[client] QER_STATE: Gold=" << SumGold(pResp->CurrentInventory)
+                              << " Health=" << (health != values.end() ? health->second : -1.f)
+                              << " Dead=" << pResp->IsDead << '\n' << std::flush;
+                }
+            }
             else if (IsQerMode() && QerKind() == "restart" && m_assignResponses.size() == 1)
             {
                 SendQuestState(RequestQuestUpdate::Started); // opens run 1 (the first registration used the pending instance)
@@ -1161,7 +1188,7 @@ int main(int argc, char** argv)
         if (mode.rfind("qer-", 0) == 0)
         {
             const std::string kind = mode.substr(4, mode.find(':') - 4);
-            const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale" || kind == "scope-hold") ? 2 : 1);
+            const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale" || kind == "scope-hold" || kind == "state") ? 2 : 1);
             if (kind != "hold" && kind != "party-hold" && client.m_assignResponses.size() >= expected)
             {
                 if (client.m_actionTime.time_since_epoch().count() == 0)
@@ -1234,7 +1261,7 @@ int main(int argc, char** argv)
     if (mode.rfind("qer-", 0) == 0)
     {
         const std::string kind = mode.substr(4, mode.find(':') - 4);
-        const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale" || kind == "scope-hold") ? 2 : 1);
+        const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale" || kind == "scope-hold" || kind == "state") ? 2 : 1);
         return (client.m_gotAuthResponse && client.m_assignResponses.size() >= expected) ? 0 : 1;
     }
 

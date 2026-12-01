@@ -79,7 +79,7 @@ struct QuestRun
 enum class RegistrationOutcome
 {
     ReplicaBinding,      // bind the registrant to the canonical entity as a replica holder; its description changes nothing
-    AuthoritativeUpdate, // the owner / narrative authority describes a live canonical actor: adopt its state
+    AuthoritativeBinding, // the owner / narrative authority binds a live canonical actor with its existing state
     KeepDeadCorpse,      // canonical actor is dead and the registrant agrees: keep death and inventory as they are
     StaleLiveReport,     // same reference reported alive after a confirmed death: keep the canonical corpse
     NewGeneration        // a different reference replaced a dead alias actor: open the next creation generation
@@ -101,7 +101,7 @@ inline constexpr RegistrationOutcome ClassifyRegistration(const RegistrationFact
         return RegistrationOutcome::ReplicaBinding;
 
     if (!aFacts.CanonicalDead)
-        return RegistrationOutcome::AuthoritativeUpdate;
+        return RegistrationOutcome::AuthoritativeBinding;
 
     if (aFacts.ReportedDead)
         return RegistrationOutcome::KeepDeadCorpse;

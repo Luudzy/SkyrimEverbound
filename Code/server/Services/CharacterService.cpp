@@ -257,7 +257,7 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
         {
             const uint32_t instance = m_world.GetQuestService().GetMq104Instance(*acMessage.pPlayer);
             const uint32_t registrantParty = acMessage.pPlayer->GetParty().JoinedPartyId.value_or(QuestEntityRegistry::kNoParty);
-            const auto questView = m_world.view<QuestOriginComponent, CharacterComponent, OwnerComponent, CellIdComponent, MovementComponent, InventoryComponent, ActorValuesComponent>();
+            const auto questView = m_world.view<QuestOriginComponent, CharacterComponent, OwnerComponent>();
             const auto canonical = std::find_if(
                 std::begin(questView), std::end(questView),
                 [&](const auto entity)
@@ -309,23 +309,9 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                     pAlias->Name, pAlias->AliasId, instance, origin.Generation, World::ToInteger(cEntity), acMessage.pPlayer->GetId(),
                     sameOwner ? "the owner" : (narrativeAuthority ? "the narrative authority" : "a replica holder"));
 
-                if (outcome == QuestEntityRegistry::RegistrationOutcome::AuthoritativeUpdate)
-                {
-                    // The registrant holds the live reference that drives the story: its description is authoritative.
-                    auto& cell = questView.get<CellIdComponent>(cEntity);
-                    cell = message.WorldSpaceId == GameId{}
-                        ? CellIdComponent(message.CellId)
-                        : CellIdComponent(message.CellId, message.WorldSpaceId, GridCellCoords::CalculateGridCellCoords(message.Position));
-                    auto& movement = questView.get<MovementComponent>(cEntity);
-                    movement.Position = message.Position;
-                    movement.Rotation = {message.Rotation.x, 0.f, message.Rotation.y};
-                    character.SetDead(message.CurrentActorData.IsDead);
-                    character.SetWeaponDrawn(message.CurrentActorData.IsWeaponDrawn);
-                    questView.get<InventoryComponent>(cEntity).Replace(message.CurrentActorData.InitialInventory);
-                    questView.get<ActorValuesComponent>(cEntity).CurrentActorValues = message.CurrentActorData.InitialActorValues;
-                    if (!sameOwner)
-                        TransferOwnership(acMessage.pPlayer, cEntity, OwnershipTransferReason::Reclaim);
-                }
+                // Re-registration establishes a binding. Only the dedicated state messages may update an existing actor.
+                if (outcome == QuestEntityRegistry::RegistrationOutcome::AuthoritativeBinding && !sameOwner)
+                    TransferOwnership(acMessage.pPlayer, cEntity, OwnershipTransferReason::Reclaim);
 
                 AssignCharacterResponse response{};
                 response.Cookie = message.Cookie;
