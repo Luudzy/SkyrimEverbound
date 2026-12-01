@@ -1,6 +1,10 @@
 #pragma once
 
-#include <Structs/ActionEvent.h>
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+struct ActionEvent;
 
 struct ActorExtension
 {
@@ -25,7 +29,6 @@ struct ActorExtension
     void SetRemote(bool aSet) noexcept;
     void SetPlayer(bool aSet) noexcept;
 
-    ActionEvent LatestAnimation{};
     size_t GraphDescriptorHash = 0;
     uint64_t GraphDescriptorProjectKey = 0;
 
@@ -36,3 +39,16 @@ struct ActorExtension
 private:
     uint32_t onlineFlags{0};
 };
+
+// ActorExtension is placement-constructed in HookFormAllocate and never runs a destructor hook while
+// speculative destructor hook 37175 remains disabled; keeping it trivially destructible guarantees
+// zero leaked heap allocations across actor churn.
+static_assert(std::is_trivially_destructible_v<ActorExtension>, "ActorExtension must remain trivially destructible");
+
+namespace ActorLatestAction
+{
+void Store(uint32_t aFormId, const ActionEvent& acAction) noexcept;
+bool TryGet(uint32_t aFormId, ActionEvent& aOutAction) noexcept;
+void Erase(uint32_t aFormId) noexcept;
+void Clear() noexcept;
+} // namespace ActorLatestAction

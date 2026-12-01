@@ -28,10 +28,24 @@ static TiltedPhoques::MimallocAllocator s_allocator;
 
 void* TP_MAKE_THISCALL(HookFormAllocate, GameHeap, size_t aSize, size_t aAlignment, bool aAligned)
 {
+    enum class ExtensionKind : uint8_t
+    {
+        None = 0,
+        Actor,
+        Player,
+    };
+
+    ExtensionKind extensionKind = ExtensionKind::None;
     switch (aSize)
     {
-    case sizeof(Actor): aSize = sizeof(ExActor); break;
-    case sizeof(PlayerCharacter): aSize = sizeof(ExPlayerCharacter); break;
+    case sizeof(Actor):
+        aSize = sizeof(ExActor);
+        extensionKind = ExtensionKind::Actor;
+        break;
+    case sizeof(PlayerCharacter):
+        aSize = sizeof(ExPlayerCharacter);
+        extensionKind = ExtensionKind::Player;
+        break;
     default: break;
     }
 
@@ -42,18 +56,18 @@ void* TP_MAKE_THISCALL(HookFormAllocate, GameHeap, size_t aSize, size_t aAlignme
 
     ActorExtension* pExtension = nullptr;
 
-    switch (aSize)
+    switch (extensionKind)
     {
-    case sizeof(ExActor): pExtension = static_cast<ActorExtension*>(static_cast<ExActor*>(pPointer)); break;
-    case sizeof(ExPlayerCharacter): pExtension = static_cast<ActorExtension*>(static_cast<ExPlayerCharacter*>(pPointer)); break;
+    case ExtensionKind::Actor: pExtension = static_cast<ActorExtension*>(static_cast<ExActor*>(pPointer)); break;
+    case ExtensionKind::Player: pExtension = static_cast<ActorExtension*>(static_cast<ExPlayerCharacter*>(pPointer)); break;
     default: break;
     }
 
     if (pExtension)
     {
         new (pExtension) ActorExtension;
-        // EVB-ENG-01: provenance record. Only the allocation size selects the type here; counted against actor_lifecycle
-        // removals in QA to show that extensions are constructed once and (while hook 37175 is off) never destroyed.
+        // EVB-ENG-01: provenance record. Only allocations originally sized as Actor/PlayerCharacter receive an
+        // ActorExtension, and ActorExtension is trivially destructible so skipping destructor hook 37175 leaks 0 bytes.
         spdlog::debug("actor_extension event=constructed object={} size={} thread={}", pPointer, aSize, GetCurrentThreadId());
     }
 

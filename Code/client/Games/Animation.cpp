@@ -50,10 +50,10 @@ uint8_t TP_MAKE_THISCALL(HookPerformAction, ActorMediator, TESActionData* apActi
         action.TargetEventName = apAction->targetEventName.AsAscii();
         action.IdleId = apAction->idleForm ? apAction->idleForm->formID : 0;
 
-        // Save for later
+        // Save for later (thread-safe bounded cache; keeps ActorExtension trivially destructible)
         if (res)
         {
-            pExtension->LatestAnimation = action;
+            ActorLatestAction::Store(pActor->formID, action);
         }
 
         World::Get().GetRunner().Trigger(action);

@@ -350,6 +350,7 @@ void CharacterService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
         pActor->GetExtension()->Reconciliation = ActorExtension::ReconciliationStage::None;
 
     m_pendingLeveledConforms.erase(acEvent.FormId);
+    ActorLatestAction::Erase(acEvent.FormId);
 
     auto view = m_world.view<FormIdComponent>();
     const auto entityIt = std::find_if(view.begin(), view.end(), [view, formId = acEvent.FormId](auto aEntity) { return view.get<FormIdComponent>(aEntity).Id == formId; });
@@ -417,6 +418,8 @@ void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const
 
 void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEvent) noexcept
 {
+    ActorLatestAction::Clear();
+
     const auto remoteView = m_world.view<RemoteComponent>();
     const Vector<entt::entity> remoteEntities(remoteView.begin(), remoteView.end());
     for (const auto entity : remoteEntities)
@@ -1691,9 +1694,7 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     }
 
     // Serialize actions
-    auto* const pExtension = pActor->GetExtension();
-
-    message.LatestAction = pExtension->LatestAnimation;
+    ActorLatestAction::TryGet(pActor->formID, message.LatestAction);
     pActor->SaveAnimationVariables(message.LatestAction.Variables);
 
     spdlog::info("Request id: {:X}, cookie: {:X}, entity: {:X}", formIdComponent.Id, sCookieSeed, to_integral(aEntity));
