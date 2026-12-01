@@ -626,10 +626,11 @@ void CharacterService::OnActionEventsRequest(const PacketEvent<RequestActionEven
                 acceptedActions.push_back(action);
         }
 
-        view.get<AnimationComponent>(*itor).ActionsReplayCache.AppendAll(actions);
+        if (acceptedActions.empty())
+            continue;
 
-        if (!acceptedActions.empty())
-            GameServer::Get()->SendToPlayersInRange(notify, entity, acMessage.pPlayer);
+        view.get<AnimationComponent>(*itor).ActionsReplayCache.AppendAll(acceptedActions);
+        GameServer::Get()->SendToPlayersInRange(notify, entity, acMessage.pPlayer);
     }
 }
 

@@ -546,6 +546,12 @@ public:
                 }
             }
 
+            if (m_mode == "action-replay" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                SendMsg(MakeNpcAssignRequest(721, 0x22345u, 0x6789u));
+            }
+
             if (m_mode == "dup-assign-player" &&
                 pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
@@ -717,7 +723,28 @@ public:
                       << " Owner=" << (pResp->Owner ? 1 : 0)
                       << "\n" << std::flush;
 
-            if (IsMovementOrderMode() && pResp->Cookie == 701 && pResp->Owner)
+            if (m_mode == "action-replay" && pResp->Cookie == 721 && pResp->Owner)
+            {
+                RequestActionEvents request;
+                request.OwnershipEpochs[pResp->ServerId] = pResp->OwnershipEpoch;
+                for (const uint32_t id : {11u, 22u, 33u})
+                {
+                    auto& action = request.Actions[pResp->ServerId].emplace_back();
+                    action.Tick = id;
+                    action.ActionId = id;
+                    action.EventName = String{"qa_replay_step"};
+                }
+                SendMsg(request);
+                SendMsg(MakeNpcAssignRequest(722, 0x22345u, 0x6789u));
+            }
+            else if (m_mode == "action-replay" && pResp->Cookie == 722)
+            {
+                std::cout << "[client] ACTION_REPLAY:";
+                for (const auto& action : pResp->ActionsToReplay.Actions)
+                    std::cout << ' ' << action.ActionId;
+                std::cout << '\n' << std::flush;
+            }
+            else if (IsMovementOrderMode() && pResp->Cookie == 701 && pResp->Owner)
             {
                 const std::optional<uint32_t> cEpoch = m_mode == "movement-order" ? std::optional{pResp->OwnershipEpoch} : std::nullopt;
                 for (const uint64_t tick : {100u, 102u, 101u})
@@ -1201,7 +1228,8 @@ int main(int argc, char** argv)
             }
         }
 
-        if ((client.IsMovementOrderMode() && client.m_assignResponses.size() >= 3) ||
+        if ((mode == "action-replay" && client.m_assignResponses.size() >= 2) ||
+            (client.IsMovementOrderMode() && client.m_assignResponses.size() >= 3) ||
             (mode == "movement-handoff-a" && client.m_assignResponses.size() >= 4))
         {
             client.Close();

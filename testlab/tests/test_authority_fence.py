@@ -321,3 +321,33 @@ def test_legacy_peer_epoch_policy_is_explicit(debug_server, report):
     assert alive
     assert capability, "the legacy handshake must negotiate no capabilities"
     assert omitted_applied == 1 and stale_rejected == 1 and missing_rejected == 0, (omitted_applied, stale_rejected, missing_rejected)
+
+
+@pytest.mark.server
+def test_action_replay_omits_script_cancelled_actions(run_dir, report):
+    assert HEADLESS.is_file(), BUILD_HINT
+    server_path = run_dir / "server-action-replay"
+    resource = server_path / "resources" / "action-replay"
+    resource.mkdir(parents=True)
+    (resource / "test.manifest").write_text(
+        "[Resource]\nname=action-replay\ndescription=QA event policy\n"
+        "apiset=1.0.0\nversion=1.0.0\nentrypoint=filter.lua\n", encoding="utf-8")
+    (resource / "filter.lua").write_text(
+        "local actions = 0\n"
+        "addEventHandler('onCharacterMove', function()\n"
+        "    actions = actions + 1\n"
+        "    if actions == 2 then cancelEvent('cancel second action') end\n"
+        "end)\n", encoding="utf-8")
+    server = DedicatedServer(server_path)
+    server.password = ""
+    server.start()
+    try:
+        result = subprocess.run(_client_args(server.port, "action-replay", 6000),
+                                capture_output=True, text=True, timeout=20)
+        replayed = re.findall(r"ACTION_REPLAY:([^\r\n]*)", result.stdout)
+        passed = result.returncode == 0 and replayed == [" 11 33"]
+        report.add("ANIM-Replay-cancelled-action", "PASS" if passed else "FAIL",
+                   {"replayed": replayed}, "The server resource cancels action 22 of 11, 22, 33")
+        assert passed, result.stdout + result.stderr
+    finally:
+        server.stop()
