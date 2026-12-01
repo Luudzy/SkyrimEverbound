@@ -92,3 +92,71 @@ TEST_CASE("AssignCharacterRequest carries quest provenance and tolerates its abs
         CHECK(decoded->QuestAliasId == 0);
     }
 }
+namespace
+{
+using QuestEntityRegistry::ClassifyRegistration;
+using QuestEntityRegistry::RegistrationFacts;
+using QuestEntityRegistry::RegistrationOutcome;
+
+// canonicalDead, reportedDead, sameRegistrant, sameLocalReference, isOwner, isNarrativeAuthority
+constexpr RegistrationFacts Facts(bool aCanonDead, bool aReportedDead, bool aSameRegistrant, bool aSameRef, bool aOwner, bool aAuthority)
+{
+    return {aCanonDead, aReportedDead, aSameRegistrant, aSameRef, aOwner, aAuthority};
+}
+} // namespace
+
+TEST_CASE("QER registration: a live canonical actor takes the owner's description", "[qer.decision]")
+{
+    CHECK(ClassifyRegistration(Facts(false, false, true, true, true, false)) == RegistrationOutcome::AuthoritativeUpdate);
+    CHECK(ClassifyRegistration(Facts(false, true, true, true, true, false)) == RegistrationOutcome::AuthoritativeUpdate); // the owner reports a death
+}
+
+TEST_CASE("QER registration: replica holders never change canonical state", "[qer.decision]")
+{
+    CHECK(ClassifyRegistration(Facts(false, false, false, false, false, false)) == RegistrationOutcome::ReplicaBinding);
+    CHECK(ClassifyRegistration(Facts(true, false, false, false, false, false)) == RegistrationOutcome::ReplicaBinding);
+    CHECK(ClassifyRegistration(Facts(true, true, false, false, false, false)) == RegistrationOutcome::ReplicaBinding);
+}
+
+TEST_CASE("QER registration: the same reference reported alive after a confirmed death is stale", "[qer.decision]")
+{
+    CHECK(ClassifyRegistration(Facts(true, false, true, true, true, false)) == RegistrationOutcome::StaleLiveReport);
+    CHECK(ClassifyRegistration(Facts(true, false, true, true, false, true)) == RegistrationOutcome::StaleLiveReport);
+}
+
+TEST_CASE("QER registration: a dead corpse keeps its death and inventory when the registrant agrees", "[qer.decision]")
+{
+    CHECK(ClassifyRegistration(Facts(true, true, true, true, true, false)) == RegistrationOutcome::KeepDeadCorpse);
+    // Different reference but also dead: a late description of an already looted corpse must not restore its inventory.
+    CHECK(ClassifyRegistration(Facts(true, true, true, false, true, false)) == RegistrationOutcome::KeepDeadCorpse);
+}
+
+TEST_CASE("QER registration: a different live reference from the registrant opens a new generation", "[qer.decision]")
+{
+    CHECK(ClassifyRegistration(Facts(true, false, true, false, true, false)) == RegistrationOutcome::NewGeneration);
+}
+
+TEST_CASE("QER registration: another owner's local fill after an ownership transfer is not a respawn", "[qer.decision]")
+{
+    // The new owner (not the registrant, not the narrative authority) has its own, still living local actor.
+    CHECK(ClassifyRegistration(Facts(true, false, false, false, true, false)) == RegistrationOutcome::ReplicaBinding);
+}
+
+TEST_CASE("QER registration: the narrative authority may replace a dead alias actor", "[qer.decision]")
+{
+    CHECK(ClassifyRegistration(Facts(true, false, false, false, false, true)) == RegistrationOutcome::NewGeneration);
+    // ... but never with the very reference that is already recorded dead
+    CHECK(ClassifyRegistration(Facts(true, false, true, true, false, true)) == RegistrationOutcome::StaleLiveReport);
+}
+
+TEST_CASE("QER registration: independent parties never share canonical actors", "[qer.decision]")
+{
+    using QuestEntityRegistry::kNoParty;
+    using QuestEntityRegistry::SamePartyScope;
+    CHECK(SamePartyScope(3, 3));
+    CHECK_FALSE(SamePartyScope(3, 4));
+    // A quest registered before the group formed still maps to one entity.
+    CHECK(SamePartyScope(kNoParty, 4));
+    CHECK(SamePartyScope(3, kNoParty));
+    CHECK(SamePartyScope(kNoParty, kNoParty));
+}

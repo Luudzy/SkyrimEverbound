@@ -54,4 +54,59 @@ inline const PilotAlias* FindPilotAlias(const GameId& aQuestId, const uint32_t a
         return nullptr;
     return FindPilotAlias(aQuestId.BaseId, aAliasId);
 }
+
+// ---- Registration decisions -------------------------------------------------------------------------------------
+// What the server does when a client registers a quest-alias actor and a canonical entity already exists. Pure and
+// deterministic so it can be tested without a server. Principles: a state disagreement alone is not proof of a
+// respawn, and a registration never resurrects a confirmed death or restores looted inventory.
+
+inline constexpr uint32_t kNoParty = 0xFFFFFFFFu;
+
+// Two parties running the same quest never share canonical actors. A registrant or entity not yet in a party matches any
+// party, so a quest registered just before the group forms still maps to one entity.
+inline constexpr bool SamePartyScope(const uint32_t aCanonicalParty, const uint32_t aRegistrantParty) noexcept
+{
+    return aCanonicalParty == kNoParty || aRegistrantParty == kNoParty || aCanonicalParty == aRegistrantParty;
+}
+
+enum class RegistrationOutcome
+{
+    ReplicaBinding,      // bind the registrant to the canonical entity as a replica holder; its description changes nothing
+    AuthoritativeUpdate, // the owner / narrative authority describes a live canonical actor: adopt its state
+    KeepDeadCorpse,      // canonical actor is dead and the registrant agrees: keep death and inventory as they are
+    StaleLiveReport,     // same reference reported alive after a confirmed death: keep the canonical corpse
+    NewGeneration        // a different reference replaced a dead alias actor: open the next creation generation
+};
+
+struct RegistrationFacts
+{
+    bool CanonicalDead;
+    bool ReportedDead;
+    bool SameRegistrant;      // the registrant created the canonical generation
+    bool SameLocalReference;  // the registrant's local reference is the one recorded for this generation
+    bool IsOwner;
+    bool IsNarrativeAuthority;
+};
+
+inline constexpr RegistrationOutcome ClassifyRegistration(const RegistrationFacts& aFacts) noexcept
+{
+    if (!aFacts.IsOwner && !aFacts.IsNarrativeAuthority)
+        return RegistrationOutcome::ReplicaBinding;
+
+    if (!aFacts.CanonicalDead)
+        return RegistrationOutcome::AuthoritativeUpdate;
+
+    if (aFacts.ReportedDead)
+        return RegistrationOutcome::KeepDeadCorpse;
+
+    if (aFacts.SameLocalReference)
+        return RegistrationOutcome::StaleLiveReport;
+
+    // A different reference reported alive. Only the registrant of the dead generation (it ran the alias fill and saw the
+    // death) or the narrative authority may replace it; any other owner's own local fill is not proof of a respawn.
+    if (aFacts.SameRegistrant || aFacts.IsNarrativeAuthority)
+        return RegistrationOutcome::NewGeneration;
+
+    return RegistrationOutcome::ReplicaBinding;
+}
 } // namespace QuestEntityRegistry

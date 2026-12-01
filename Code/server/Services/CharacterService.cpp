@@ -256,13 +256,15 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
         else
         {
             const uint32_t instance = m_world.GetQuestService().GetQuestInstance(message.QuestId);
+            const uint32_t registrantParty = acMessage.pPlayer->GetParty().JoinedPartyId.value_or(QuestEntityRegistry::kNoParty);
             const auto questView = m_world.view<QuestOriginComponent, CharacterComponent, OwnerComponent, CellIdComponent, MovementComponent, InventoryComponent, ActorValuesComponent>();
             const auto canonical = std::find_if(
                 std::begin(questView), std::end(questView),
                 [&](const auto entity)
                 {
                     const auto& origin = questView.get<QuestOriginComponent>(entity);
-                    return origin.QuestId == message.QuestId && origin.AliasId == message.QuestAliasId && origin.Instance == instance;
+                    return origin.QuestId == message.QuestId && origin.AliasId == message.QuestAliasId && origin.Instance == instance &&
+                           QuestEntityRegistry::SamePartyScope(origin.PartyId, registrantParty);
                 });
 
             if (canonical != std::end(questView))
@@ -279,14 +281,22 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                 const bool narrativeAuthority = QuestService::IsProtagonistModeEnabled() && partyId && pCurrentOwner
                     && pCurrentOwner->GetParty().JoinedPartyId == partyId && partyService.IsPlayerLeader(acMessage.pPlayer);
 
-                // A dead canonical actor that the registrant now reports alive is a respawn only when the quest created a
-                // different reference for the alias. The same local reference reported alive again is a state disagreement
-                // (late or lost death update): keep the entity and let the registrant's description correct it.
-                const bool sameLocalReference = origin.RegistrantId == acMessage.pPlayer->GetId() && origin.RegistrantLocalRef == refId.BaseId;
-                if ((sameOwner || narrativeAuthority) && character.IsDead() && !message.CurrentActorData.IsDead && sameLocalReference)
-                    spdlog::debug("Quest alias {} ({}): entity {:X} is recorded dead but the same reference {:X} reports alive; not a respawn", pAlias->Name, pAlias->AliasId, World::ToInteger(cEntity), refId.BaseId);
+                // What a registration may change is decided by QuestEntityRegistry::ClassifyRegistration (see its comments):
+                // a state disagreement alone is not a respawn, and no registration resurrects a confirmed death or restores
+                // inventory that was already looted.
+                const bool sameRegistrant = origin.RegistrantId == acMessage.pPlayer->GetId();
+                const auto outcome = QuestEntityRegistry::ClassifyRegistration(
+                    {character.IsDead(), message.CurrentActorData.IsDead, sameRegistrant, sameRegistrant && origin.RegistrantLocalRef == refId.BaseId,
+                     sameOwner, narrativeAuthority});
+                if (origin.PartyId == QuestEntityRegistry::kNoParty)
+                    origin.PartyId = registrantParty;
 
-                if ((sameOwner || narrativeAuthority) && character.IsDead() && !message.CurrentActorData.IsDead && !sameLocalReference)
+                if (outcome == QuestEntityRegistry::RegistrationOutcome::StaleLiveReport)
+                    spdlog::debug("Quest alias {} ({}): entity {:X} is dead but the same reference {:X} reports alive; keeping the corpse, not a respawn", pAlias->Name, pAlias->AliasId, World::ToInteger(cEntity), refId.BaseId);
+                else if (outcome == QuestEntityRegistry::RegistrationOutcome::KeepDeadCorpse)
+                    spdlog::debug("Quest alias {} ({}): entity {:X} is dead and the registrant agrees; keeping its death state and inventory", pAlias->Name, pAlias->AliasId, World::ToInteger(cEntity));
+
+                if (outcome == QuestEntityRegistry::RegistrationOutcome::NewGeneration)
                 {
                     // The alias respawned a dead actor: a new creation generation of the same alias, not a replica.
                     const uint32_t nextGeneration = origin.Generation + 1;
@@ -301,7 +311,7 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                     pAlias->Name, pAlias->AliasId, instance, origin.Generation, World::ToInteger(cEntity), acMessage.pPlayer->GetId(),
                     sameOwner ? "the owner" : (narrativeAuthority ? "the narrative authority" : "a replica holder"));
 
-                if (sameOwner || narrativeAuthority)
+                if (outcome == QuestEntityRegistry::RegistrationOutcome::AuthoritativeUpdate)
                 {
                     // The registrant holds the live reference that drives the story: its description is authoritative.
                     auto& cell = questView.get<CellIdComponent>(cEntity);
@@ -857,7 +867,8 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
 
         if (message.QuestId != GameId{} && QuestEntityRegistry::FindPilotAlias(message.QuestId, message.QuestAliasId))
         {
-            m_world.emplace<QuestOriginComponent>(cEntity, message.QuestId, message.QuestAliasId, m_world.GetQuestService().GetQuestInstance(message.QuestId), aQuestGeneration, acMessage.pPlayer->GetId(), gameId.BaseId);
+            m_world.emplace<QuestOriginComponent>(cEntity, message.QuestId, message.QuestAliasId, m_world.GetQuestService().GetQuestInstance(message.QuestId), aQuestGeneration, acMessage.pPlayer->GetId(), gameId.BaseId).PartyId =
+                acMessage.pPlayer->GetParty().JoinedPartyId.value_or(QuestEntityRegistry::kNoParty);
             spdlog::debug("Entity {:X} is canonical for quest {:x}:{:x} alias {} (generation {})", World::ToInteger(cEntity), message.QuestId.ModId, message.QuestId.BaseId, message.QuestAliasId, aQuestGeneration);
         }
     }
