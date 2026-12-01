@@ -185,3 +185,113 @@ TEST_CASE("dormancy: disabling the feature drops everything", "[corpse.dormancy]
     CHECK(store.Bytes() == 0);
     CHECK(store.Park(Corpse(1, 0, 1), 0) == ParkResult::Disabled);
 }
+
+TEST_CASE("dormancy: narrative provenance isolates solo and party corpses of the same quest alias", "[corpse.dormancy]")
+{
+    Store store;
+    store.Configure(true);
+
+    auto soloA = Corpse(0xEF0, 0, 2, {Item(0xF, 5)});
+    soloA.Who.QuestId = GameId{0, 0x2610C};
+    soloA.Who.QuestAliasId = 25;
+    soloA.Who.QuestInstance = 1;
+    soloA.Who.PartyId = kNoParty;
+    soloA.Who.RegistrantId = 10;
+
+    auto soloB = soloA;
+    soloB.Who.RegistrantId = 20;
+
+    auto party1 = soloA;
+    party1.Who.PartyId = 1;
+
+    REQUIRE(store.Park(soloA, 10) == ParkResult::Parked);
+    REQUIRE(store.Park(soloB, 11) == ParkResult::Parked);
+    REQUIRE(store.Park(party1, 12) == ParkResult::Parked);
+    CHECK(store.Count() == 3);
+
+    // Stopping soloA's quest purges ONLY soloA, leaving soloB and party1 intact.
+    CHECK(store.PurgeQuest(GameId{0, 0x2610C}, kNoParty, 10) == 1);
+    CHECK(store.Find(soloA.Who) == nullptr);
+    CHECK(store.Find(soloB.Who) != nullptr);
+    CHECK(store.Find(party1.Who) != nullptr);
+}
+
+TEST_CASE("dormancy: ineligible removal reasons are never parked", "[corpse.dormancy]")
+{
+    Store store;
+    store.Configure(true);
+
+    for (auto reason : {ParkReason::ExplicitlyDestroyed, ParkReason::QuestStopped, ParkReason::Respawned})
+    {
+        auto c = Corpse(10, 0, 1);
+        c.Reason = reason;
+        CHECK(store.Park(c, 0) == ParkResult::IneligibleReason);
+    }
+    CHECK(store.Count() == 0);
+}
+
+TEST_CASE("dormancy: activation reservation supports rollback and blocks concurrent modification", "[corpse.dormancy]")
+{
+    Store store;
+    store.Configure(true);
+
+    auto c = Corpse(77, 0, 4, {Item(0xF, 2)});
+    REQUIRE(store.Park(c, 100) == ParkResult::Parked);
+    const uint64_t bytesBefore = store.Bytes();
+
+    auto res = store.Reserve(c.Who, 150);
+    REQUIRE(res.has_value());
+    CHECK(res->Data.ConfirmedDead);
+    CHECK(store.IsReserved(c.Who));
+    // Double reservation, loot mutation, and replacement are blocked while reserved.
+    CHECK_FALSE(store.Reserve(c.Who, 160).has_value());
+    CHECK(store.ApplyLoot(c.Who, 5, {Item(0xF, -1)}) == LootResult::Reserved);
+    c.InventoryRevision = 6;
+    CHECK(store.Park(c, 170) == ParkResult::Reserved);
+
+    // Rollback preserves the parked corpse and its exact byte accounting.
+    CHECK(store.RollbackReservation(c.Who, res->Token));
+    CHECK_FALSE(store.IsReserved(c.Who));
+    CHECK(store.Bytes() == bytesBefore);
+
+    // Re-reserve and commit removes it cleanly.
+    auto res2 = store.Reserve(c.Who, 180);
+    REQUIRE(res2.has_value());
+    CHECK(store.CommitReservation(c.Who, res2->Token));
+    CHECK(store.Count() == 0);
+    CHECK(store.Bytes() == 0);
+}
+
+TEST_CASE("dormancy: quest-reference corpses are protected from capacity eviction ahead of ordinary corpses", "[corpse.dormancy]")
+{
+    Limits limits;
+    limits.MaxRecords = 2;
+    Store store;
+    store.Configure(true, limits);
+
+    auto questCorpse = Corpse(1, 0, 1, {Item(0xF, 1)});
+    questCorpse.HasQuestReference = true;
+    auto ordinaryOld = Corpse(2, 0, 1, {Item(0xF, 1)});
+    auto ordinaryNew = Corpse(3, 0, 1, {Item(0xF, 1)});
+
+    REQUIRE(store.Park(questCorpse, 10) == ParkResult::Parked);
+    REQUIRE(store.Park(ordinaryOld, 20) == ParkResult::Parked);
+    // Parking a 3rd record exceeds MaxRecords=2: ordinaryOld (t=20) must be evicted instead of questCorpse (t=10).
+    REQUIRE(store.Park(ordinaryNew, 30) == ParkResult::Parked);
+
+    CHECK(store.Find(questCorpse.Who) != nullptr);
+    CHECK(store.Find(ordinaryOld.Who) == nullptr);
+    CHECK(store.Find(ordinaryNew.Who) != nullptr);
+}
+
+TEST_CASE("dormancy: monotonic clock guard never underflows when now < ParkedAtMs", "[corpse.dormancy]")
+{
+    Limits limits;
+    limits.LifetimeMs = 1000;
+    Store store;
+    store.Configure(true, limits);
+
+    REQUIRE(store.Park(Corpse(1, 0, 1), 500) == ParkResult::Parked);
+    CHECK(store.Expire(100) == 0);
+    CHECK(store.Count() == 1);
+}

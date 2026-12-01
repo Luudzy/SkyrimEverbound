@@ -47,6 +47,10 @@
 namespace
 {
 Console::Setting bEnableXpSync{"Gameplay:bEnableXpSync", "Syncs combat XP within the party", true};
+Console::Setting bEnableExperimentalCorpseDormancy{
+    "Gameplay:bEnableExperimentalCorpseDormancy",
+    "(Experimental, ADR-0015) Preserve confirmed persistent corpses and remaining loot when no owner remains",
+    false};
 }
 
 CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher) noexcept
@@ -986,15 +990,46 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
         spdlog::debug("Stored leveled NPC pick {:x}:{:x} for FormId {:x}:{:x}", message.LeveledNpcPickId.ModId, message.LeveledNpcPickId.BaseId, gameId.ModId, gameId.BaseId);
     characterComponent.FaceTints = message.FaceTints;
     characterComponent.FactionsContent = message.FactionsContent;
-    characterComponent.SetDead(message.CurrentActorData.IsDead);
+
+    bool restoredFromDormancy = false;
+    Dormancy::Identity dormantId{};
+    std::optional<Dormancy::Reservation> dormantReservation;
+    if (bEnableExperimentalCorpseDormancy && !isCustom)
+    {
+        if (!m_corpseDormancy.Enabled())
+            m_corpseDormancy.Configure(true);
+        const uint64_t cNowMs = pServer->GetTick();
+        m_corpseDormancy.Expire(cNowMs);
+        dormantId = Dormancy::Identity{gameId, 0, 0};
+        dormantReservation = m_corpseDormancy.Reserve(dormantId, cNowMs);
+        restoredFromDormancy = dormantReservation.has_value();
+    }
+    else if (!bEnableExperimentalCorpseDormancy && m_corpseDormancy.Enabled())
+    {
+        m_corpseDormancy.Configure(false);
+    }
+
+    characterComponent.SetDead(restoredFromDormancy ? true : message.CurrentActorData.IsDead);
     characterComponent.SetPlayer(isPlayer);
-    characterComponent.SetWeaponDrawn(message.CurrentActorData.IsWeaponDrawn);
+    characterComponent.SetWeaponDrawn(restoredFromDormancy ? false : message.CurrentActorData.IsWeaponDrawn);
     characterComponent.SetDragon(message.IsDragon);
     characterComponent.SetMount(message.IsMount);
     characterComponent.SetPlayerSummon(message.IsPlayerSummon);
 
     auto& inventoryComponent = m_world.emplace<InventoryComponent>(cEntity);
-    inventoryComponent.Replace(message.CurrentActorData.InitialInventory);
+    if (restoredFromDormancy)
+    {
+        inventoryComponent.RestoreFromDormancy(dormantReservation->Data.Loot, dormantReservation->Data.InventoryRevision);
+        m_corpseDormancy.CommitReservation(dormantId, dormantReservation->Token);
+        spdlog::info(
+            "Reactivated dormant persistent corpse {:x}:{:x} as entity {:X} (rev {}, entries {})",
+            gameId.ModId, gameId.BaseId, World::ToInteger(cEntity),
+            inventoryComponent.GetRevision(), inventoryComponent.GetContent().Entries.size());
+    }
+    else
+    {
+        inventoryComponent.Replace(message.CurrentActorData.InitialInventory);
+    }
 
     auto& actorValuesComponent = m_world.emplace<ActorValuesComponent>(cEntity);
     actorValuesComponent.CurrentActorValues = message.CurrentActorData.InitialActorValues;
@@ -1240,6 +1275,45 @@ void CharacterService::TransferToNextOwner(const entt::entity aEntity, const Own
     if (characterComponent.IsDead())
     {
         const auto* pInventoryComponent = m_world.try_get<InventoryComponent>(aEntity);
+        const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(aEntity);
+        if (bEnableExperimentalCorpseDormancy && pFormIdComponent && !characterComponent.IsPlayer() && !characterComponent.IsPlayerSummon())
+        {
+            if (!m_corpseDormancy.Enabled())
+                m_corpseDormancy.Configure(true);
+            const uint64_t cNowMs = GameServer::Get()->GetTick();
+            m_corpseDormancy.Expire(cNowMs);
+
+            Dormancy::Record record{};
+            record.Who = Dormancy::Identity{pFormIdComponent->Id, 0, 0};
+            record.LastServerId = World::ToInteger(aEntity);
+            record.ConfirmedDead = true;
+            record.Reason = aReason == OwnershipTransferReason::Relinquish ? Dormancy::ParkReason::CellUnloaded : Dormancy::ParkReason::OwnerDeparted;
+            record.WorldSpace = cellIdComponent.WorldSpaceId;
+            record.Cell = cellIdComponent.Cell;
+            if (const auto* pMovement = m_world.try_get<MovementComponent>(aEntity))
+            {
+                record.X = pMovement->Position.x;
+                record.Y = pMovement->Position.y;
+                record.Z = pMovement->Position.z;
+            }
+            if (pInventoryComponent)
+            {
+                record.InventoryRevision = pInventoryComponent->GetRevision();
+                record.Loot = pInventoryComponent->GetContent();
+                record.HasQuestReference = record.Loot.ContainsQuestItems();
+            }
+
+            const auto parkResult = m_corpseDormancy.Park(std::move(record), cNowMs);
+            spdlog::info(
+                "Corpse dormancy park for {:x}:{:x} (entity {:X}, rev {}): result={} (stored={})",
+                pFormIdComponent->Id.ModId, pFormIdComponent->Id.BaseId, World::ToInteger(aEntity),
+                pInventoryComponent ? pInventoryComponent->GetRevision() : 0, static_cast<int>(parkResult), m_corpseDormancy.Count());
+        }
+        else if (!bEnableExperimentalCorpseDormancy && m_corpseDormancy.Enabled())
+        {
+            m_corpseDormancy.Configure(false);
+        }
+
         spdlog::warn(
             "Destroying dead actor {:X} after {} because no eligible owner remains, inventory entries: {}, owner epoch: {}",
             World::ToInteger(aEntity), pReasonName, pInventoryComponent ? pInventoryComponent->GetContent().Entries.size() : 0,

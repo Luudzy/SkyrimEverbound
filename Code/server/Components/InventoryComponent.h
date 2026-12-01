@@ -17,6 +17,12 @@ struct InventoryComponent
         ++m_revision;
     }
 
+    void RestoreFromDormancy(const Inventory& acContent, const uint64_t aRevision) noexcept
+    {
+        m_content = acContent;
+        m_revision = std::max(m_revision + 1, aRevision);
+    }
+
     int32_t ApplyDelta(const Inventory::Entry& acEntry) noexcept
     {
         const int32_t cApplied = m_content.AddOrRemoveEntry(acEntry);

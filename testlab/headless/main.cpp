@@ -56,6 +56,7 @@
 #include <Messages/TeleportCommandResponse.h>
 #include <Messages/PlayerRespawnRequest.h>
 #include <Messages/NotifyPlayerRespawn.h>
+#include <Messages/RequestDeathStateChange.h>
 #include <vector>
 #include <TiltedCore/Serialization.hpp>
 #include <Messages/ServerMessageFactory.h>
@@ -659,6 +660,20 @@ public:
                 }
             }
 
+            if ((m_mode == "dormancy-kill-loot" || m_mode == "dormancy-reenter") &&
+                pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                EnterInteriorCellRequest enter{};
+                enter.CellId = {0, 0x9644u};
+                SendMsg(enter);
+                auto req = MakeNpcAssignRequest(781, 0x55011u, 0x6789u);
+                req.WorldSpaceId = {};
+                req.CurrentActorData.IsDead = false;
+                req.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
+                SendMsg(req);
+            }
+
             if (m_mode == "inv-respawn-idempotent" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
                 m_sentAssign = true;
@@ -1215,6 +1230,23 @@ public:
                 std::cout << "[client] Sending DUPLICATE AssignCharacterRequest (Player 0:14) #2\n" << std::flush;
                 SendMsg(MakePlayerAssignRequest(202));
             }
+            else if (m_mode == "dormancy-kill-loot" && pResp->Cookie == 781)
+            {
+                RequestDeathStateChange death{};
+                death.Id = pResp->ServerId;
+                death.OwnershipEpoch = pResp->OwnershipEpoch;
+                death.IsDead = true;
+                SendMsg(death);
+                SendInvDelta(pResp->ServerId, pResp->OwnershipEpoch, -3, 881);
+                m_actionTime = std::chrono::steady_clock::now();
+            }
+            else if (m_mode == "dormancy-reenter" && pResp->Cookie == 781)
+            {
+                std::cout << "[client] DORMANCY_REENTER: Dead=" << (pResp->IsDead ? 1 : 0)
+                          << " Gold=" << SumGold(pResp->CurrentInventory) << '\n' << std::flush;
+                m_invOracleDone = true;
+                m_invOraclePassed = true;
+            }
             else if (m_mode == "inv-respawn-idempotent" && pResp->Cookie == 761)
             {
                 SendMsg(PlayerRespawnRequest{});
@@ -1736,7 +1768,7 @@ int main(int argc, char** argv)
             }
         }
 
-        if ((mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter") && client.m_invOracleDone)
+        if ((mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter" || mode == "dormancy-reenter") && client.m_invOracleDone)
         {
             client.Close();
             break;
@@ -1783,7 +1815,7 @@ int main(int argc, char** argv)
     if (mode == "dup-assign-player")
         return (client.m_gotAuthResponse && client.m_sentDupPlayerAssign && client.m_assignResponses.size() == 1) ? 0 : 1;
 
-    if (mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter")
+    if (mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter" || mode == "dormancy-reenter")
         return (client.m_gotAuthResponse && client.m_invOracleDone && client.m_invOraclePassed) ? 0 : 1;
 
     if (mode == "inv-disconnect-mid")

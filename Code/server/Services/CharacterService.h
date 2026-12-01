@@ -2,6 +2,7 @@
 
 #include <Events/PacketEvent.h>
 #include <Structs/ActorData.h>
+#include <CorpseDormancy.h>
 
 struct UpdateEvent;
 struct CharacterInteriorCellChangeEvent;
@@ -83,6 +84,7 @@ protected:
 
 private:
     World& m_world;
+    mutable Dormancy::Store m_corpseDormancy;
 
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_exteriorCellChangeEventConnection;
