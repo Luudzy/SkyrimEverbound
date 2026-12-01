@@ -25,6 +25,10 @@ std::vector<Payload> Snap(const size_t aMax = 100000)
 
 TEST_CASE("flight recorder: disabled recorder records nothing", "[lifecycle.recorder]")
 {
+    Recorder::Get().Configure(true, 64);
+    Recorder::Get().Record(Event::ActorRemoved, Phase::Point, 1, 2, 3, 4);
+    REQUIRE(Snap().size() == 1);
+
     Recorder::Get().Configure(false);
     CHECK_FALSE(Recorder::Get().Enabled());
     Recorder::Get().Record(Event::ActorRemoved, Phase::Point, 1, 2, 3, 4);
@@ -91,19 +95,22 @@ TEST_CASE("flight recorder: native scopes pair enter and exit", "[lifecycle.reco
 
 TEST_CASE("flight recorder: concurrent writers never yield a torn record", "[lifecycle.recorder]")
 {
-    Recorder::Get().Configure(true, 1024);
+    Recorder::Get().Configure(true, 64);
     constexpr uint32_t kThreads = 4;
     constexpr uint32_t kPerThread = 20000;
 
-    std::vector<std::thread> threads;
+    std::vector<std::jthread> threads;
     for (uint32_t t = 0; t < kThreads; ++t)
     {
         threads.emplace_back(
             [t]
             {
                 for (uint32_t i = 0; i < kPerThread; ++i)
-                    // Every field encodes the same value, so any mixture of two writers is detectable.
-                    Recorder::Get().Record(Event::ActorRemoved, Phase::Point, t * kPerThread + i, t * kPerThread + i, t * kPerThread + i, t * kPerThread + i, t * kPerThread + i);
+                {
+                    // Every identity field encodes the same value, so any mixture of two writers is detectable.
+                    const uint32_t id = t * kPerThread + i;
+                    Recorder::Get().Record(Event::ActorRemoved, Phase::Point, id, id, id, id, id, id);
+                }
             });
     }
 
@@ -115,6 +122,7 @@ TEST_CASE("flight recorder: concurrent writers never yield a torn record", "[lif
         {
             REQUIRE(record.ServerId == record.FormId);
             REQUIRE(record.ServerId == record.OwnershipEpoch);
+            REQUIRE(record.ServerId == record.BindingGeneration);
             REQUIRE(record.ServerId == record.Arg0);
             REQUIRE(record.ServerId == record.Arg1);
             ++reads;

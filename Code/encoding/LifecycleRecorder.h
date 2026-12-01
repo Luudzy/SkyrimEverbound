@@ -2,14 +2,11 @@
 
 // Actor Lifecycle Flight Recorder.
 //
-// A bounded, lock-free ring of fixed-size records describing actor lifecycle transitions and native operations, meant to
-// survive into a crash report. Design constraints:
-//  - Record() never allocates, never locks and never calls into the game; it is one relaxed load when disabled and one
-//    atomic increment plus a plain store of 48 bytes when enabled.
-//  - Storage is allocated once by Configure() at startup, never on the crash path.
-//  - A reader (including the crash handler) validates each slot with its sequence number and skips torn or overwritten
-//    slots instead of waiting for writers.
-//  - DumpToFile() only uses CreateFileW/WriteFile and stack buffers, so it can run from an exception handler.
+// A bounded ring of fixed-size records describing actor lifecycle transitions and native operations.
+//  - Record() never allocates, waits or calls into the game. With recording disabled it only reads the enable flag.
+//  - Storage is allocated by Configure() at startup, outside the crash path.
+//  - Readers and writers try to claim a slot once. A crash can leave a slot claimed, so readers skip it.
+//  - DumpToFile() uses stack storage and Win32 file APIs. File I/O can still block.
 // Binding generation: reserved field, 0 until the client defines a per-binding generation (see the ledger).
 
 #include <atomic>
@@ -17,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
 
@@ -103,7 +101,7 @@ struct FileHeader
     uint32_t Version;
     uint32_t RecordSize;
     uint64_t TicksPerSecond;
-    uint64_t NextIndex; // total records ever written
+    uint64_t NextIndex; // sequence high water mark, including skipped records
     uint32_t Capacity;
     uint32_t Count;     // records that follow
 };
@@ -186,14 +184,18 @@ class Recorder
     void Record(const Event aEvent, const Phase aPhase, const uint32_t aServerId, const uint32_t aFormId, const uint32_t aOwnershipEpoch,
                 const uint32_t aArg0, const uint32_t aArg1 = 0, const uint32_t aBindingGeneration = 0) noexcept
     {
-        if (!m_enabled.load(std::memory_order_relaxed))
+        if (!m_enabled.load(std::memory_order_acquire))
             return;
 
         const uint64_t index = m_next.fetch_add(1, std::memory_order_relaxed);
         Slot& slot = m_slots[index & m_mask];
+        const uint64_t sequence = index + 1;
+        uint64_t expected = slot.Sequence.load(std::memory_order_relaxed);
+        // A stalled writer can reach its slot after a newer writer has already gone around the ring.
+        if (sequence == kSlotBusy || expected >= sequence ||
+            !slot.Sequence.compare_exchange_strong(expected, kSlotBusy, std::memory_order_acquire, std::memory_order_relaxed))
+            return;
 
-        // Mark the slot as being written so a concurrent reader skips it instead of copying a torn record.
-        slot.Seq.store(0, std::memory_order_release);
         slot.Data.Ticks = NowTicks();
         slot.Data.ThreadId = CurrentThreadId();
         slot.Data.SessionId = m_session.load(std::memory_order_relaxed);
@@ -205,13 +207,13 @@ class Recorder
         slot.Data.Phase = static_cast<uint16_t>(aPhase);
         slot.Data.Arg0 = aArg0;
         slot.Data.Arg1 = aArg1;
-        slot.Seq.store(index + 1, std::memory_order_release);
+        slot.Sequence.store(sequence, std::memory_order_release);
     }
 
     // Copies up to aMax consistent records, oldest first. Torn or overwritten slots are skipped. No allocation.
     size_t Snapshot(Payload* apOut, const size_t aMax) const noexcept
     {
-        if (!apOut || aMax == 0 || !m_slots)
+        if (!apOut || aMax == 0 || !m_enabled.load(std::memory_order_acquire))
             return 0;
 
         const uint64_t end = m_next.load(std::memory_order_acquire);
@@ -219,22 +221,17 @@ class Recorder
         size_t written = 0;
         for (uint64_t index = end - span; index < end && written < aMax; ++index)
         {
-            const Slot& slot = m_slots[index & m_mask];
-            if (slot.Seq.load(std::memory_order_acquire) != index + 1)
-                continue;
-            const Payload copy = slot.Data;
-            if (slot.Seq.load(std::memory_order_acquire) != index + 1)
-                continue;
-            apOut[written++] = copy;
+            if (TryCopy(index, apOut[written]))
+                ++written;
         }
         return written;
     }
 
 #if defined(_WIN32)
-    // Crash-safe: only Win32 file calls and stack storage. Returns true when the file was written completely.
+    // Best-effort dump using Win32 file calls and stack storage.
     bool DumpToFile(const wchar_t* apPath) const noexcept
     {
-        if (!m_slots || !apPath)
+        if (!apPath || !m_enabled.load(std::memory_order_acquire))
             return false;
 
         const HANDLE file = ::CreateFileW(apPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -264,11 +261,7 @@ class Recorder
         ok = ::WriteFile(file, &header, sizeof(header), &written, nullptr) && written == sizeof(header);
         for (uint64_t index = end - span; ok && index < end; ++index)
         {
-            const Slot& slot = m_slots[index & m_mask];
-            if (slot.Seq.load(std::memory_order_acquire) != index + 1)
-                continue;
-            batch[inBatch] = slot.Data;
-            if (slot.Seq.load(std::memory_order_acquire) != index + 1)
+            if (!TryCopy(index, batch[inBatch]))
                 continue;
             ++inBatch;
             ++count;
@@ -292,7 +285,7 @@ class Recorder
         return ok;
     }
 
-    // Writes lifecycle_<pid>.evb next to the executable. Safe for an exception handler: no heap, no locks.
+    // Writes lifecycle_<pid>.evb next to the executable without allocating or waiting on a slot.
     bool DumpNextToExecutable() const noexcept
     {
         wchar_t path[MAX_PATH + 32];
@@ -335,11 +328,28 @@ class Recorder
 #endif
 
   private:
+    static_assert(std::atomic<uint64_t>::is_always_lock_free);
+    static constexpr uint64_t kSlotBusy = std::numeric_limits<uint64_t>::max();
+
     struct Slot
     {
-        std::atomic<uint64_t> Seq{0};
+        mutable std::atomic<uint64_t> Sequence{0};
         Payload Data{};
     };
+
+    bool TryCopy(uint64_t aIndex, Payload& aOut) const noexcept
+    {
+        const Slot& slot = m_slots[aIndex & m_mask];
+        const uint64_t sequence = aIndex + 1;
+        uint64_t expected = sequence;
+        if (sequence == kSlotBusy ||
+            !slot.Sequence.compare_exchange_strong(expected, kSlotBusy, std::memory_order_acquire, std::memory_order_relaxed))
+            return false;
+
+        aOut = slot.Data;
+        slot.Sequence.store(sequence, std::memory_order_release);
+        return true;
+    }
 
     Recorder() = default;
 
