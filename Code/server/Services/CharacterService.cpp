@@ -1063,8 +1063,9 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
         pOldOwner->Send(notify);
 
     spdlog::debug(
-        "Transferred ownership of actor {:X} from player {:X} to player {:X} for {} (epoch {} to {})",
-        notify.ServerId, oldOwnerId, notify.OwnerPlayerId, pReasonName, oldEpoch, newEpoch);
+        "Transferred ownership of actor {:X} from player {:X} to player {:X} for {} (epoch {} to {}){}",
+        notify.ServerId, oldOwnerId, notify.OwnerPlayerId, pReasonName, oldEpoch, newEpoch,
+        notify.CurrentActorData.IsDead ? ", actor is dead" : "");
 
     return true;
 }
@@ -1100,7 +1101,17 @@ void CharacterService::TransferToNextOwner(const entt::entity aEntity, const Own
             return;
     }
 
-    spdlog::debug("Removing actor {:X} after {} because no eligible owner remains", World::ToInteger(aEntity), pReasonName);
+    // A dead actor is a corpse that may still hold loot; make its destruction visible in the logs (round 0.2, dragon 200028).
+    if (characterComponent.IsDead())
+    {
+        const auto* pInventoryComponent = m_world.try_get<InventoryComponent>(aEntity);
+        spdlog::warn(
+            "Destroying dead actor {:X} after {} because no eligible owner remains, inventory entries: {}, owner epoch: {}",
+            World::ToInteger(aEntity), pReasonName, pInventoryComponent ? pInventoryComponent->GetContent().Entries.size() : 0,
+            ownerComponent.OwnershipEpoch);
+    }
+    else
+        spdlog::debug("Removing actor {:X} after {} because no eligible owner remains", World::ToInteger(aEntity), pReasonName);
     m_world.GetDispatcher().trigger(CharacterRemoveEvent(World::ToInteger(aEntity)));
 }
 
