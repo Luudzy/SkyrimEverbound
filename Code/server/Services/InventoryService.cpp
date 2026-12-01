@@ -131,6 +131,9 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         return;
     }
 
+    if (message.Item.Count == 0)
+        return;
+
     // Idempotency: a resent or duplicated request (same OperationId from the same player) must not apply twice.
     // Checked after the authorization above so a rejected request never consumes its id.
     if (!acMessage.pPlayer->RegisterOperation(message.OperationId))

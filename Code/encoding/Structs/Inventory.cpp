@@ -166,7 +166,7 @@ int32_t Inventory::GetEntryCountById(GameId& aItemId) const noexcept
     return entry->Count;
 }
 
-// TODO: unit testing
+// Fold a signed change into the held quantities of a snapshot.
 void Inventory::AddOrRemoveEntry(const Entry& acEntry) noexcept
 {
     if (acEntry.Count == 0)
@@ -182,7 +182,7 @@ void Inventory::AddOrRemoveEntry(const Entry& acEntry) noexcept
         else
             duplicate->Count = static_cast<int32_t>(std::min<int64_t>(combinedCount, std::numeric_limits<int32_t>::max()));
     }
-    else
+    else if (acEntry.Count > 0)
     {
         Entries.push_back(acEntry);
     }

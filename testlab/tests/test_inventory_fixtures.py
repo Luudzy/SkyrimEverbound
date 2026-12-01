@@ -188,3 +188,13 @@ def test_duplicate_delta_with_operation_id_is_applied_once(inv_server, report):
     assert r.returncode == 0, r.stdout
     assert final_val == 90, f"duplicate with OperationId must apply once, got {final_val}"
     assert "Ignored duplicate inventory operation 777" in log
+
+
+@pytest.mark.server
+def test_inventory_deltas_keep_canonical_quantities_non_negative(inv_server, report):
+    result = _run_client(inv_server.port, "inv-delta-bounds", timeout_ms=8000)
+    observed = re.findall(r"INV_DELTA_BOUNDS: Gold=(-?\d+) Stacks=(\d+)", result.stdout)
+    passed = result.returncode == 0 and observed == [("0", "0"), ("0", "0"), ("5", "1"), ("0", "0")]
+    report.add("EVB-INV-delta-bounds", "PASS" if passed else "FAIL", {"snapshots": observed},
+               "Unmatched removal, zero and duplicate operation IDs, then INT32_MIN removal")
+    assert passed, result.stdout + result.stderr

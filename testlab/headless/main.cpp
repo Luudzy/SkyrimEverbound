@@ -537,6 +537,14 @@ public:
                 SendMsg(MakePlayerAssignRequest(201));
             }
 
+            if (m_mode == "inv-delta-bounds" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentInvSetup)
+            {
+                m_sentInvSetup = true;
+                AssignObjectsRequest setup{};
+                setup.Objects.push_back(MakeTestObject(0x55006u, 0));
+                SendMsg(setup);
+            }
+
             if (m_mode == "inv-conservation" &&
                 pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentInvSetup)
             {
@@ -595,7 +603,34 @@ public:
                           << " Gold=" << gold << "\n" << std::flush;
             }
 
-            if (m_mode == "inv-conservation" && m_assignObjResponses == 1 && pResp->Objects.size() == 2)
+            if (m_mode == "inv-delta-bounds" && pResp->Objects.size() == 1)
+            {
+                const auto& object = pResp->Objects.front();
+                std::cout << "[client] INV_DELTA_BOUNDS: Gold=" << SumGold(object.CurrentInventory)
+                          << " Stacks=" << object.CurrentInventory.Entries.size() << '\n' << std::flush;
+                switch (m_assignObjResponses)
+                {
+                case 1:
+                    SendInvDelta(object.ServerId, 0, -3);
+                    break;
+                case 2:
+                    SendInvDelta(object.ServerId, 0, 0, 707);
+                    SendInvDelta(object.ServerId, 0, 5, 707);
+                    SendInvDelta(object.ServerId, 0, 5, 707);
+                    break;
+                case 3:
+                    SendInvDelta(object.ServerId, 0, std::numeric_limits<int32_t>::min());
+                    break;
+                default:
+                    m_invOracleDone = true;
+                    m_invOraclePassed = true;
+                    return;
+                }
+                AssignObjectsRequest oracle{};
+                oracle.Objects.push_back(MakeTestObject(0x55006u, 0));
+                SendMsg(oracle);
+            }
+            else if (m_mode == "inv-conservation" && m_assignObjResponses == 1 && pResp->Objects.size() == 2)
             {
                 const uint32_t s1 = pResp->Objects[0].ServerId;
                 const uint32_t s2 = pResp->Objects[1].ServerId;
@@ -1150,7 +1185,7 @@ int main(int argc, char** argv)
             }
         }
 
-        if ((mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order") && client.m_invOracleDone)
+        if ((mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds") && client.m_invOracleDone)
         {
             client.Close();
             break;
@@ -1195,7 +1230,7 @@ int main(int argc, char** argv)
     if (mode == "dup-assign-player")
         return (client.m_gotAuthResponse && client.m_sentDupPlayerAssign && client.m_assignResponses.size() == 1) ? 0 : 1;
 
-    if (mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order")
+    if (mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds")
         return (client.m_gotAuthResponse && client.m_invOracleDone && client.m_invOraclePassed) ? 0 : 1;
 
     if (mode == "inv-disconnect-mid")
