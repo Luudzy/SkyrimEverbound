@@ -89,7 +89,8 @@ struct Inventory
     int32_t GetEntryCountById(GameId& aItemId) const noexcept;
 
     void RemoveByFilter(std::function<bool(const Entry&)> aFilter) noexcept;
-    void AddOrRemoveEntry(const Entry& acEntry) noexcept;
+    // Returns the actual signed quantity applied to the snapshot.
+    int32_t AddOrRemoveEntry(const Entry& acEntry) noexcept;
     void UpdateEquipment(const Inventory& acNewInventory) noexcept;
     bool ContainsQuestItems() const noexcept;
 

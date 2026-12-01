@@ -22,6 +22,7 @@
 #include <Messages/NotifyInventoryChanges.h>
 #include <Messages/NotifyOwnershipTransfer.h>
 #include <Messages/RequestInventoryChanges.h>
+#include <Messages/NotifyInventoryChanges.h>
 #include <Messages/RequestHealthChangeBroadcast.h>
 #include <Messages/ShiftGridCellRequest.h>
 #include <Messages/RequestOwnershipTransfer.h>
@@ -577,6 +578,22 @@ public:
                 SendMsg(MakePlayerAssignRequest(201));
             }
 
+            if ((m_mode == "inv-applied-owner" || m_mode == "inv-applied-observer") &&
+                pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                EnterInteriorCellRequest enter;
+                enter.CellId = {0, 0x9644u};
+                SendMsg(enter);
+                if (m_mode == "inv-applied-owner")
+                {
+                    auto request = MakeNpcAssignRequest(741, 0x55007u, 0x6789u);
+                    request.WorldSpaceId = {};
+                    request.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
+                    SendMsg(request);
+                }
+            }
+
             if (m_mode == "inv-delta-bounds" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentInvSetup)
             {
                 m_sentInvSetup = true;
@@ -1008,6 +1025,23 @@ public:
                       << " OwnershipEpoch=" << pSpawn->OwnershipEpoch
                       << " IsPlayer=" << (pSpawn->IsPlayer ? 1 : 0)
                       << "\n" << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyPlayerCellChanged && m_mode == "inv-applied-owner" && !m_sentStaleOwnership && !m_assignResponses.empty())
+        {
+            m_sentStaleOwnership = true;
+            const auto& actor = m_assignResponses.front();
+            SendInvDelta(actor.serverId, actor.ownershipEpoch, -100, 741);
+            SendInvDelta(actor.serverId, actor.ownershipEpoch, -1, 742);
+            SendInvDelta(actor.serverId, actor.ownershipEpoch, 2, 743);
+            return;
+        }
+
+        if (opcode == kNotifyInventoryChanges && m_mode == "inv-applied-observer")
+        {
+            const auto pNotify = CastUnique<NotifyInventoryChanges>(std::move(pMessage));
+            std::cout << "[client] INV_APPLIED: Count=" << pNotify->Item.Count << '\n' << std::flush;
             return;
         }
 

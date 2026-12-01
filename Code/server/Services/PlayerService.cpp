@@ -19,6 +19,10 @@
 #include <Messages/NotifyPlayerCellChanged.h>
 
 #include <Setting.h>
+
+#include <algorithm>
+#include <cmath>
+
 namespace
 {
 Console::Setting fGoldLossFactor{"Gameplay:fGoldLossFactor", "How much of their gold players lose on death, from 0 to 1 (e.g. 0.05 loses 5%, 0 loses nothing)", 0.0f};
@@ -155,7 +159,8 @@ void PlayerService::HandleInteriorCellEnter(const PacketEvent<EnterInteriorCellR
 
 void PlayerService::OnPlayerRespawnRequest(const PacketEvent<PlayerRespawnRequest>& acMessage) const noexcept
 {
-    float goldLossFactor = fGoldLossFactor.as_float();
+    const float cConfiguredFactor = fGoldLossFactor.as_float();
+    const double cGoldLossFactor = std::isfinite(cConfiguredFactor) ? std::clamp(cConfiguredFactor, 0.0f, 1.0f) : 0.0;
 
     auto character = acMessage.pPlayer->GetCharacter();
     if (!character)
@@ -167,19 +172,18 @@ void PlayerService::OnPlayerRespawnRequest(const PacketEvent<PlayerRespawnReques
 
     if (it != view.end())
     {
-        if (goldLossFactor != 0.0)
+        if (cGoldLossFactor > 0.0)
         {
             auto& inventoryComponent = view.get<InventoryComponent>(*it);
 
             GameId goldId(0, 0xF);
             int32_t goldCount = inventoryComponent.GetContent().GetEntryCountById(goldId);
-            int32_t goldToRemove = static_cast<int32_t>(goldCount * goldLossFactor);
+            const int32_t cRequestedLoss = static_cast<int32_t>(std::max(0, goldCount) * cGoldLossFactor);
 
             Inventory::Entry entry{};
             entry.BaseId = goldId;
-            entry.Count = -goldToRemove;
-
-            inventoryComponent.ApplyDelta(entry);
+            entry.Count = -cRequestedLoss;
+            entry.Count = inventoryComponent.ApplyDelta(entry);
 
             NotifyInventoryChanges notifyInventoryChanges{};
             notifyInventoryChanges.ServerId = World::ToInteger(*character);
@@ -189,12 +193,12 @@ void PlayerService::OnPlayerRespawnRequest(const PacketEvent<PlayerRespawnReques
             notifyInventoryChanges.Drop = false;
 
             // Exclude respawned player from inventory changes notification...
-            if (!GameServer::Get()->SendToPlayersInRange(notifyInventoryChanges, *character, acMessage.GetSender()))
+            if (entry.Count != 0 && !GameServer::Get()->SendToPlayersInRange(notifyInventoryChanges, *character, acMessage.GetSender()))
                 spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
 
             // ...and instead, send NotifyPlayerRespawn so that the client can print a message.
             NotifyPlayerRespawn notifyPlayerRespawn{};
-            notifyPlayerRespawn.GoldLost = goldToRemove;
+            notifyPlayerRespawn.GoldLost = -entry.Count;
 
             acMessage.pPlayer->Send(notifyPlayerRespawn);
         }

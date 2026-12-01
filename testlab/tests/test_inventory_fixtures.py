@@ -198,3 +198,30 @@ def test_inventory_deltas_keep_canonical_quantities_non_negative(inv_server, rep
     report.add("EVB-INV-delta-bounds", "PASS" if passed else "FAIL", {"snapshots": observed},
                "Unmatched removal, zero and duplicate operation IDs, then INT32_MIN removal")
     assert passed, result.stdout + result.stderr
+
+
+@pytest.mark.server
+def test_inventory_relay_reports_only_applied_quantities(inv_server, run_dir, report):
+    owner_log = run_dir / "inv-applied-owner.log"
+    with owner_log.open("w", encoding="utf-8") as stream:
+        owner = subprocess.Popen(
+            [str(HEADLESS), "--host", "127.0.0.1", "--port", str(inv_server.port), "--mode", "inv-applied-owner",
+             "--timeout-ms", "10000", "--password", ""], stdout=stream, stderr=subprocess.STDOUT,
+        )
+    try:
+        deadline = time.monotonic() + 5
+        while "Cookie=741 " not in owner_log.read_text(encoding="utf-8"):
+            if owner.poll() is not None or time.monotonic() >= deadline:
+                pytest.fail(owner_log.read_text(encoding="utf-8"))
+            time.sleep(0.025)
+
+        observer = _run_client(inv_server.port, "inv-applied-observer", timeout_ms=2500)
+        counts = re.findall(r"INV_APPLIED: Count=(-?\d+)", observer.stdout)
+        passed = observer.returncode == 0 and counts == ["-5", "2"]
+        report.add("EVB-INV-applied-relay", "PASS" if passed else "FAIL", {"relayed": counts},
+                   "Relay the actual removal from five items and omit the subsequent no-op")
+        assert passed, owner_log.read_text(encoding="utf-8") + observer.stdout + observer.stderr
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+        owner.wait(timeout=5)

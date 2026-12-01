@@ -15,6 +15,10 @@
 #include <Messages/DrawWeaponRequest.h>
 
 #include <Setting.h>
+
+#include <algorithm>
+#include <limits>
+
 namespace
 {
 Console::Setting bEnableItemDrops{"Gameplay:bEnableItemDrops", "(Experimental) Syncs dropped items by players", false};
@@ -143,15 +147,18 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     }
 
     auto& inventoryComponent = view.get<InventoryComponent>(*it);
-    inventoryComponent.ApplyDelta(message.Item);
+    auto applied = message.Item;
+    // Native removal and drop take a positive int32 count, so keep its magnitude representable.
+    applied.Count = std::max(applied.Count, -std::numeric_limits<int32_t>::max());
+    applied.Count = inventoryComponent.ApplyDelta(applied);
 
-    if (!message.UpdateClients && !isRemoteNpcInteraction)
+    if (applied.Count == 0 || (!message.UpdateClients && !isRemoteNpcInteraction))
         return;
 
     NotifyInventoryChanges notify;
     notify.ServerId = message.ServerId;
     notify.OwnershipEpoch = message.OwnershipEpoch;
-    notify.Item = message.Item;
+    notify.Item = std::move(applied);
 
     notify.Drop = bEnableItemDrops && !isRemoteNpcInteraction ? message.Drop : false;
 

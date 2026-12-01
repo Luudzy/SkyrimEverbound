@@ -192,3 +192,22 @@ TEST_CASE("Inventory deltas keep distinct enchantment effects in separate stacks
     CHECK(inventory.Entries[1].Count == 1);
     CHECK(inventory.Entries[1].EnchantData.Effects.front().Magnitude == 20.f);
 }
+
+
+TEST_CASE("Inventory reports the applied delta across split or saturated stacks", "[inventory.delta]")
+{
+    Inventory inventory;
+    auto item = MakeEntry(0x9000, 2);
+    inventory.Entries = {item, MakeEntry(0x9001, 4), item};
+    item.Count = std::numeric_limits<int32_t>::min();
+    CHECK(inventory.AddOrRemoveEntry(item) == -4);
+    CHECK(inventory.AddOrRemoveEntry(item) == 0);
+    REQUIRE(inventory.Entries.size() == 1);
+    CHECK(inventory.Entries.front().BaseId == GameId(0, 0x9001));
+
+    item = inventory.Entries.front();
+    item.Count = std::numeric_limits<int32_t>::max();
+    CHECK(inventory.AddOrRemoveEntry(item) == item.Count - 4);
+    CHECK(inventory.AddOrRemoveEntry(item) == 0);
+    CHECK(inventory.Entries.front().Count == item.Count);
+}

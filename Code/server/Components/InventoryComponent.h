@@ -17,13 +17,12 @@ struct InventoryComponent
         ++m_revision;
     }
 
-    void ApplyDelta(const Inventory::Entry& acEntry) noexcept
+    int32_t ApplyDelta(const Inventory::Entry& acEntry) noexcept
     {
-        if (acEntry.Count == 0)
-            return;
-
-        m_content.AddOrRemoveEntry(acEntry);
-        ++m_revision;
+        const int32_t cApplied = m_content.AddOrRemoveEntry(acEntry);
+        if (cApplied != 0)
+            ++m_revision;
+        return cApplied;
     }
 
     void ApplyEquipment(const Inventory& acEquipment) noexcept

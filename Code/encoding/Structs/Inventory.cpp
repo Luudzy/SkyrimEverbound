@@ -156,25 +156,45 @@ int32_t Inventory::GetEntryCountById(GameId& aItemId) const noexcept
 }
 
 // Fold a signed change into the held quantities of a snapshot.
-void Inventory::AddOrRemoveEntry(const Entry& acEntry) noexcept
+int32_t Inventory::AddOrRemoveEntry(const Entry& acEntry) noexcept
 {
-    if (acEntry.Count == 0)
-        return;
+    const int32_t cRequested = acEntry.Count;
+    if (cRequested == 0)
+        return 0;
 
-    auto duplicate = std::find_if(Entries.begin(), Entries.end(), [&acEntry](const Entry& entry) { return entry.CanBeMerged(acEntry); });
-
-    if (duplicate != Entries.end())
+    if (cRequested < 0)
     {
-        const int64_t combinedCount = static_cast<int64_t>(duplicate->Count) + acEntry.Count;
-        if (combinedCount <= 0)
-            Entries.erase(duplicate);
-        else
-            duplicate->Count = static_cast<int32_t>(std::min<int64_t>(combinedCount, std::numeric_limits<int32_t>::max()));
+        int64_t remaining = -static_cast<int64_t>(cRequested);
+        for (auto it = Entries.begin(); it != Entries.end() && remaining != 0;)
+        {
+            if (it->Count <= 0 || !it->CanBeMerged(acEntry))
+            {
+                ++it;
+                continue;
+            }
+
+            const int32_t cRemoved = static_cast<int32_t>(std::min<int64_t>(it->Count, remaining));
+            remaining -= cRemoved;
+            it->Count -= cRemoved;
+            if (it->Count == 0)
+                it = Entries.erase(it);
+            else
+                ++it;
+        }
+        return static_cast<int32_t>(cRequested + remaining);
     }
-    else if (acEntry.Count > 0)
+
+    const auto it = std::find_if(Entries.begin(), Entries.end(), [&acEntry](const Entry& entry) { return entry.CanBeMerged(acEntry); });
+    if (it == Entries.end())
     {
         Entries.push_back(acEntry);
+        return cRequested;
     }
+
+    const int32_t cPrevious = std::max(it->Count, 0);
+    const int32_t cApplied = std::min(cRequested, std::numeric_limits<int32_t>::max() - cPrevious);
+    it->Count = cPrevious + cApplied;
+    return cApplied;
 }
 
 void Inventory::UpdateEquipment(const Inventory& acNewInventory) noexcept
