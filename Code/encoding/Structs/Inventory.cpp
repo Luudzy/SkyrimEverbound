@@ -100,18 +100,7 @@ bool Inventory::MatchesSnapshot(const Inventory& acSnapshot) const noexcept
     if (CurrentMagicEquipment != acSnapshot.CurrentMagicEquipment || Entries.size() != acSnapshot.Entries.size())
         return false;
 
-    const auto sameEffect = [](const EffectItem& aLeft, const EffectItem& aRight)
-    {
-        return aLeft.Magnitude == aRight.Magnitude && aLeft.Area == aRight.Area && aLeft.Duration == aRight.Duration &&
-               aLeft.RawCost == aRight.RawCost && aLeft.EffectId == aRight.EffectId;
-    };
-    const auto sameEntry = [&sameEffect](const Entry& aLeft, const Entry& aRight)
-    {
-        return aLeft == aRight && aLeft.EnchantData.IsWeapon == aRight.EnchantData.IsWeapon &&
-               std::equal(aLeft.EnchantData.Effects.begin(), aLeft.EnchantData.Effects.end(),
-                          aRight.EnchantData.Effects.begin(), aRight.EnchantData.Effects.end(), sameEffect);
-    };
-    return std::is_permutation(Entries.begin(), Entries.end(), acSnapshot.Entries.begin(), sameEntry);
+    return std::is_permutation(Entries.begin(), Entries.end(), acSnapshot.Entries.begin());
 }
 
 bool Inventory::Entry::operator==(const Inventory::Entry& acRhs) const noexcept

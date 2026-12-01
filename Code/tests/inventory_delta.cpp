@@ -168,3 +168,27 @@ TEST_CASE("Inventory recovery compares stack multiplicity and equipped magic", "
     observed.CurrentMagicEquipment.LeftHandSpell = {};
     CHECK_FALSE(observed.MatchesSnapshot(snapshot));
 }
+
+
+TEST_CASE("Inventory deltas keep distinct enchantment effects in separate stacks", "[inventory.delta]")
+{
+    auto first = MakeEntry(0x9000, 2);
+    first.ExtraEnchantId = GameId{0, 0x9001};
+    first.EnchantData.IsWeapon = true;
+    first.EnchantData.Effects.push_back({12.f, 0, 10, 2.f, GameId{0, 0x9002}});
+    auto other = first;
+    other.Count = 3;
+    other.EnchantData.Effects.front().Magnitude = 20.f;
+
+    Inventory inventory;
+    inventory.AddOrRemoveEntry(first);
+    inventory.AddOrRemoveEntry(other);
+    REQUIRE(inventory.Entries.size() == 2);
+
+    other.Count = -2;
+    inventory.AddOrRemoveEntry(other);
+    REQUIRE(inventory.Entries.size() == 2);
+    CHECK(inventory.Entries[0] == first);
+    CHECK(inventory.Entries[1].Count == 1);
+    CHECK(inventory.Entries[1].EnchantData.Effects.front().Magnitude == 20.f);
+}
