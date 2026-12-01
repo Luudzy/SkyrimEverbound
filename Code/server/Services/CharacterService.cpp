@@ -51,6 +51,51 @@ Console::Setting bEnableExperimentalCorpseDormancy{
     "Gameplay:bEnableExperimentalCorpseDormancy",
     "(Experimental, ADR-0015) Preserve confirmed persistent corpses and remaining loot when no owner remains",
     false};
+Console::Setting uCorpseDormancyLifetimeSec{
+    "Gameplay:uCorpseDormancyLifetimeSec",
+    "(Experimental, ADR-0015) Lifetime in seconds for dormant corpse records (1..86400)",
+    1800u};
+
+Dormancy::Identity MakeDormancyIdentity(const GameId aReferenceId, const QuestOriginComponent* apOrigin) noexcept
+{
+    Dormancy::Identity id{};
+    id.Reference = aReferenceId;
+    if (apOrigin)
+    {
+        id.Generation = apOrigin->Generation;
+        id.QuestAliasId = apOrigin->AliasId;
+        id.QuestId = apOrigin->QuestId;
+        id.QuestInstance = apOrigin->Instance;
+        id.PartyId = apOrigin->PartyId;
+        id.RegistrantId = apOrigin->RegistrantId;
+    }
+    return id;
+}
+
+struct DormancyReservationGuard
+{
+    Dormancy::Store* Store = nullptr;
+    Dormancy::Identity Id{};
+    uint64_t Token = 0;
+
+    void Commit() noexcept
+    {
+        if (Store && Token != 0)
+        {
+            Store->CommitReservation(Id, Token);
+            Token = 0;
+        }
+    }
+
+    ~DormancyReservationGuard() noexcept
+    {
+        if (Store && Token != 0)
+        {
+            Store->RollbackReservation(Id, Token);
+            Token = 0;
+        }
+    }
+};
 }
 
 CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher) noexcept
@@ -144,9 +189,59 @@ void CharacterService::Serialize(World& aRegistry, entt::entity aEntity, Charact
     apSpawnRequest->ActionsToReplay = animationComponent.ActionsReplayCache.FormRefinedReplayChain();
 }
 
+void CharacterService::SyncCorpseDormancyConfig() const noexcept
+{
+    const bool cEnabled = bEnableExperimentalCorpseDormancy;
+    const uint64_t cClampedSec = std::clamp<uint64_t>(uCorpseDormancyLifetimeSec.value_as<uint64_t>(), 1ull, 86400ull);
+    const uint64_t cLifetimeMs = cClampedSec * 1000ull;
+
+    if (!cEnabled)
+    {
+        if (m_corpseDormancy.Enabled())
+        {
+            m_corpseDormancy.Configure(false);
+            m_configuredDormancyLifetimeMs = 0;
+        }
+        return;
+    }
+
+    if (!m_corpseDormancy.Enabled() || m_configuredDormancyLifetimeMs != cLifetimeMs)
+    {
+        Dormancy::Limits limits{};
+        limits.LifetimeMs = cLifetimeMs;
+        m_corpseDormancy.Configure(true, limits);
+        m_configuredDormancyLifetimeMs = cLifetimeMs;
+    }
+}
+
+size_t CharacterService::PurgeDormantQuestCorpses(
+    const GameId aQuestId, const uint32_t aPartyId, const uint32_t aRegistrantId) const noexcept
+{
+    if (!m_corpseDormancy.Enabled())
+        return 0;
+
+    const size_t cPurged = m_corpseDormancy.PurgeQuest(aQuestId, aPartyId, aRegistrantId);
+    if (cPurged > 0)
+    {
+        spdlog::info(
+            "Purged {} dormant quest corpse(s) for quest {:x}:{:x} (remaining={})",
+            cPurged, aQuestId.ModId, aQuestId.BaseId, m_corpseDormancy.Count());
+    }
+    return cPurged;
+}
+
 void CharacterService::OnUpdate(const UpdateEvent&) const noexcept
 {
     ProcessFactionsChanges();
+
+    const uint64_t cNowMs = GameServer::Get()->GetTick();
+    if (cNowMs >= m_nextDormancySweepMs)
+    {
+        m_nextDormancySweepMs = cNowMs + 1000ull;
+        SyncCorpseDormancyConfig();
+        if (m_corpseDormancy.Enabled() && m_corpseDormancy.Count() > 0)
+            m_corpseDormancy.Expire(cNowMs);
+    }
 }
 
 void CharacterService::OnCharacterExteriorCellChange(const CharacterExteriorCellChangeEvent& acEvent) const noexcept
@@ -994,19 +1089,21 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     bool restoredFromDormancy = false;
     Dormancy::Identity dormantId{};
     std::optional<Dormancy::Reservation> dormantReservation;
-    if (bEnableExperimentalCorpseDormancy && !isCustom)
+    DormancyReservationGuard dormantGuard{};
+    SyncCorpseDormancyConfig();
+    if (m_corpseDormancy.Enabled() && !isCustom)
     {
-        if (!m_corpseDormancy.Enabled())
-            m_corpseDormancy.Configure(true);
         const uint64_t cNowMs = pServer->GetTick();
         m_corpseDormancy.Expire(cNowMs);
-        dormantId = Dormancy::Identity{gameId, 0, 0};
+        dormantId = MakeDormancyIdentity(gameId, m_world.try_get<QuestOriginComponent>(cEntity));
         dormantReservation = m_corpseDormancy.Reserve(dormantId, cNowMs);
-        restoredFromDormancy = dormantReservation.has_value();
-    }
-    else if (!bEnableExperimentalCorpseDormancy && m_corpseDormancy.Enabled())
-    {
-        m_corpseDormancy.Configure(false);
+        if (dormantReservation.has_value())
+        {
+            restoredFromDormancy = true;
+            dormantGuard.Store = &m_corpseDormancy;
+            dormantGuard.Id = dormantId;
+            dormantGuard.Token = dormantReservation->Token;
+        }
     }
 
     characterComponent.SetDead(restoredFromDormancy ? true : message.CurrentActorData.IsDead);
@@ -1020,7 +1117,7 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     if (restoredFromDormancy)
     {
         inventoryComponent.RestoreFromDormancy(dormantReservation->Data.Loot, dormantReservation->Data.InventoryRevision);
-        m_corpseDormancy.CommitReservation(dormantId, dormantReservation->Token);
+        dormantGuard.Commit();
         spdlog::info(
             "Reactivated dormant persistent corpse {:x}:{:x} as entity {:X} (rev {}, entries {})",
             gameId.ModId, gameId.BaseId, World::ToInteger(cEntity),
@@ -1276,15 +1373,16 @@ void CharacterService::TransferToNextOwner(const entt::entity aEntity, const Own
     {
         const auto* pInventoryComponent = m_world.try_get<InventoryComponent>(aEntity);
         const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(aEntity);
-        if (bEnableExperimentalCorpseDormancy && pFormIdComponent && !characterComponent.IsPlayer() && !characterComponent.IsPlayerSummon())
+        const auto* pQuestOrigin = m_world.try_get<QuestOriginComponent>(aEntity);
+        SyncCorpseDormancyConfig();
+        if (m_corpseDormancy.Enabled() && pFormIdComponent && !characterComponent.IsPlayer() &&
+            !characterComponent.IsPlayerSummon() && !(pQuestOrigin && pQuestOrigin->Retired))
         {
-            if (!m_corpseDormancy.Enabled())
-                m_corpseDormancy.Configure(true);
             const uint64_t cNowMs = GameServer::Get()->GetTick();
             m_corpseDormancy.Expire(cNowMs);
 
             Dormancy::Record record{};
-            record.Who = Dormancy::Identity{pFormIdComponent->Id, 0, 0};
+            record.Who = MakeDormancyIdentity(pFormIdComponent->Id, pQuestOrigin);
             record.LastServerId = World::ToInteger(aEntity);
             record.ConfirmedDead = true;
             record.Reason = aReason == OwnershipTransferReason::Relinquish ? Dormancy::ParkReason::CellUnloaded : Dormancy::ParkReason::OwnerDeparted;
@@ -1300,7 +1398,7 @@ void CharacterService::TransferToNextOwner(const entt::entity aEntity, const Own
             {
                 record.InventoryRevision = pInventoryComponent->GetRevision();
                 record.Loot = pInventoryComponent->GetContent();
-                record.HasQuestReference = record.Loot.ContainsQuestItems();
+                record.HasQuestReference = record.Loot.ContainsQuestItems() || (pQuestOrigin != nullptr);
             }
 
             const auto parkResult = m_corpseDormancy.Park(std::move(record), cNowMs);
@@ -1308,10 +1406,6 @@ void CharacterService::TransferToNextOwner(const entt::entity aEntity, const Own
                 "Corpse dormancy park for {:x}:{:x} (entity {:X}, rev {}): result={} (stored={})",
                 pFormIdComponent->Id.ModId, pFormIdComponent->Id.BaseId, World::ToInteger(aEntity),
                 pInventoryComponent ? pInventoryComponent->GetRevision() : 0, static_cast<int>(parkResult), m_corpseDormancy.Count());
-        }
-        else if (!bEnableExperimentalCorpseDormancy && m_corpseDormancy.Enabled())
-        {
-            m_corpseDormancy.Configure(false);
         }
 
         spdlog::warn(

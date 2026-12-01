@@ -662,7 +662,7 @@ public:
                 }
             }
 
-            if ((m_mode == "dormancy-kill-loot" || m_mode == "dormancy-reenter") &&
+            if ((m_mode == "dormancy-kill-loot" || m_mode == "dormancy-reenter" || m_mode == "dormancy-reenter-loot") &&
                 pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
                 m_sentAssign = true;
@@ -1255,12 +1255,20 @@ public:
                 SendInvDelta(pResp->ServerId, pResp->OwnershipEpoch, -3, 881);
                 m_actionTime = std::chrono::steady_clock::now();
             }
-            else if (m_mode == "dormancy-reenter" && pResp->Cookie == 781)
+            else if ((m_mode == "dormancy-reenter" || m_mode == "dormancy-reenter-loot") && pResp->Cookie == 781)
             {
                 std::cout << "[client] DORMANCY_REENTER: Dead=" << (pResp->IsDead ? 1 : 0)
                           << " Gold=" << SumGold(pResp->CurrentInventory) << '\n' << std::flush;
-                m_invOracleDone = true;
-                m_invOraclePassed = true;
+                if (m_mode == "dormancy-reenter-loot")
+                {
+                    SendInvDelta(pResp->ServerId, pResp->OwnershipEpoch, -1, 882);
+                    m_actionTime = std::chrono::steady_clock::now();
+                }
+                else
+                {
+                    m_invOracleDone = true;
+                    m_invOraclePassed = true;
+                }
             }
             else if (m_mode == "inv-respawn-idempotent" && pResp->Cookie == 761)
             {

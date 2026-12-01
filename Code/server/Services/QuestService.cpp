@@ -128,6 +128,12 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         else
             spdlog::warn("Unable to delete quest object {:X}", message.Id.LogFormat());
 
+        if (message.Status == RequestQuestUpdate::Stopped)
+        {
+            const uint32_t cPartyId = pPlayer->GetParty().JoinedPartyId.value_or(Dormancy::kNoParty);
+            m_world.GetCharacterService().PurgeDormantQuestCorpses(message.Id, cPartyId, pPlayer->GetId());
+        }
+
         notify.Status = NotifyQuestUpdate::Stopped;
     }
 

@@ -40,6 +40,7 @@ struct CharacterService
     TP_NOCOPYMOVE(CharacterService);
 
     static void Serialize(World& aRegistry, entt::entity aEntity, CharacterSpawnRequest* apSpawnRequest) noexcept;
+    size_t PurgeDormantQuestCorpses(GameId aQuestId, uint32_t aPartyId, uint32_t aRegistrantId) const noexcept;
 
 protected:
     enum class OwnershipTransferReason : uint8_t
@@ -82,9 +83,13 @@ protected:
 
     void ProcessFactionsChanges() const noexcept;
 
+    void SyncCorpseDormancyConfig() const noexcept;
+
 private:
     World& m_world;
     mutable Dormancy::Store m_corpseDormancy;
+    mutable uint64_t m_nextDormancySweepMs{0};
+    mutable uint64_t m_configuredDormancyLifetimeMs{0};
 
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_exteriorCellChangeEventConnection;
