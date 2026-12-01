@@ -1,6 +1,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Services/ActorValueService.h>
+#include <LifecycleRecorder.h>
 #include <World.h>
 #include <Forms/ActorValueInfo.h>
 #include <Games/References.h>
@@ -263,6 +264,7 @@ void ActorValueService::RunDeathStateUpdates() noexcept
             // The position is logged so a corpse that ends up elsewhere on another client can be measured (STAB-026).
             spdlog::info("Sending death state {} for local actor {:X}, server id: {:X}, position: ({:.0f}, {:.0f}, {:.0f})", isDead, pActor->formID, localComponent.Id,
                          pActor->position.x, pActor->position.y, pActor->position.z);
+            Lifecycle::Recorder::Get().Record(Lifecycle::Event::DeathState, Lifecycle::Phase::Point, localComponent.Id, pActor->formID, localComponent.OwnershipEpoch, isDead ? 1u : 0u, 0);
 
             RequestDeathStateChange requestChange;
             requestChange.Id = localComponent.Id;
@@ -416,6 +418,10 @@ void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessa
     {
         spdlog::info("Applying death state {} to remote actor {:X}, server id: {:X}, position: ({:.0f}, {:.0f}, {:.0f})", acMessage.IsDead, pActor->formID, acMessage.Id,
                      pActor->position.x, pActor->position.y, pActor->position.z);
-        acMessage.IsDead ? pActor->Kill() : pActor->Respawn();
+        Lifecycle::Recorder::Get().Record(Lifecycle::Event::DeathState, Lifecycle::Phase::Point, acMessage.Id, pActor->formID, 0, acMessage.IsDead ? 1u : 0u, 1);
+        {
+            Lifecycle::NativeScope scope(acMessage.IsDead ? Lifecycle::Operation::Kill : Lifecycle::Operation::Resurrect, acMessage.Id, pActor->formID);
+            acMessage.IsDead ? pActor->Kill() : pActor->Respawn();
+        }
     }
 }

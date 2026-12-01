@@ -19,6 +19,7 @@
 #include <Services/DiscordService.h>
 
 #include <NvidiaUtil.h>
+#include <LifecycleRecorder.h>
 
 using TiltedPhoques::Debug;
 
@@ -84,6 +85,21 @@ TiltedOnlineApp::TiltedOnlineApp()
         if (cLevel != spdlog::level::off || std::string_view(levelName) == "off")
             logger->set_level(cLevel);
     }
+
+    // Actor Lifecycle Flight Recorder (bounded in-memory ring, dumped by the crash handler). TP_LIFECYCLE_RECORDER=0 disables
+    // it; TP_LIFECYCLE_CAPACITY sets the number of records (rounded up to a power of two, default 8192).
+    char recorderFlag[8]{};
+    char recorderCapacity[16]{};
+    const bool recorderEnabled = !(GetEnvironmentVariableA("TP_LIFECYCLE_RECORDER", recorderFlag, sizeof(recorderFlag)) > 0 && recorderFlag[0] == '0');
+    uint32_t capacity = 8192;
+    if (GetEnvironmentVariableA("TP_LIFECYCLE_CAPACITY", recorderCapacity, sizeof(recorderCapacity)) > 0)
+    {
+        const unsigned long requested = std::strtoul(recorderCapacity, nullptr, 10);
+        if (requested > 0)
+            capacity = static_cast<uint32_t>(requested);
+    }
+    Lifecycle::Recorder::Get().Configure(recorderEnabled, capacity);
+    spdlog::info("Lifecycle flight recorder {} ({} records)", Lifecycle::Recorder::Get().Enabled() ? "enabled" : "disabled", Lifecycle::Recorder::Get().Capacity());
 }
 
 TiltedOnlineApp::~TiltedOnlineApp() = default;

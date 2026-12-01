@@ -1,6 +1,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Systems/AnimationSystem.h>
+#include <LifecycleRecorder.h>
 
 #include <Games/Animation/TESActionData.h>
 #include <Games/Animation/ActorMediator.h>
@@ -70,7 +71,11 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
         actionData.idleForm = Cast<TESIdleForm>(TESForm::GetById(first.IdleId));
         actionData.someFlag = ((first.Type & 0x4) != 0) ? 1 : 0;
 
-        const auto result = ActorMediator::Get()->ForceAction(&actionData);
+        const auto result = [&]
+        {
+            Lifecycle::NativeScope scope(Lifecycle::Operation::ForceAction, Lifecycle::kUnknown, apActor->formID);
+            return ActorMediator::Get()->ForceAction(&actionData);
+        }();
 
         if (aAnimationComponent.ReplayCount > 0)
             aAnimationComponent.ReplayCount--;

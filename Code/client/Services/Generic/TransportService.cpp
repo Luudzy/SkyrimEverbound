@@ -1,5 +1,6 @@
 
 #include <Services/TransportService.h>
+#include <LifecycleRecorder.h>
 #include <Protocol.h>
 
 #include <Events/ConnectedEvent.h>
@@ -114,6 +115,7 @@ void TransportService::OnConsume(const void* apData, uint32_t aSize)
 void TransportService::OnConnected()
 {
     m_negotiatedCapabilities = 0;
+    Lifecycle::Recorder::Get().BeginSession();
 
     AuthenticationRequest request{};
     request.Version = BUILD_COMMIT;
@@ -185,6 +187,7 @@ void TransportService::OnDisconnected(EDisconnectReason aReason)
     m_connected = false;
 
     m_negotiatedCapabilities = 0;
+    Lifecycle::Recorder::Get().Record(Lifecycle::Event::SessionEnd, Lifecycle::Phase::Point, Lifecycle::kUnknown, Lifecycle::kUnknown, 0, static_cast<uint32_t>(aReason));
     spdlog::warn("Disconnected from server {}", aReason);
 
     m_dispatcher.trigger(DisconnectedEvent());

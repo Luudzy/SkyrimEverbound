@@ -1,5 +1,6 @@
 #include <BranchInfo.h>
 #include "CrashHandler.h"
+#include <LifecycleRecorder.h>
 #include <DbgHelp.h>
 #include <Windows.h>
 #include <chrono>
@@ -35,6 +36,9 @@ LONG WINAPI VectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
     if (pExceptionInfo->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
         alreadyCrashed++ == 0)
     {
+        // First thing: persist the actor lifecycle ring. Only Win32 file calls and stack storage, no heap, no locks, no game calls.
+        Lifecycle::Recorder::Get().DumpNextToExecutable();
+
         spdlog::critical (__FUNCTION__ ": crash occurred!"); 
         
         spdlog::error(__FUNCTION__ ": exception code is {:x}, at address {}, flags {:x} ",

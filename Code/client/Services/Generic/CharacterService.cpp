@@ -1,4 +1,5 @@
 #include "Forms/TESObjectCELL.h"
+#include <LifecycleRecorder.h>
 #include "Forms/TESWorldSpace.h"
 #include "Services/PapyrusService.h"
 #include <Services/PartyService.h>
@@ -139,6 +140,32 @@ constexpr uint32_t kLifecycleUnknown = 0xFFFFFFFFu;
 void LogActorLifecycle(const char* apEvent, const uint32_t aFormId, const uint32_t aServerId, const uint32_t aEpoch, const uint32_t aOwnerId) noexcept
 {
     spdlog::debug("actor_lifecycle event={} form={:X} server={:X} epoch={} owner={:X}", apEvent, aFormId, aServerId, aEpoch, aOwnerId);
+
+    // The flight recorder keeps the same transitions in a bounded ring that survives into a crash dump.
+    if (Lifecycle::Recorder::Get().Enabled())
+    {
+        struct Mapping
+        {
+            const char* Name;
+            Lifecycle::Event Event;
+        };
+        static constexpr Mapping kMappings[] = {{"removed", Lifecycle::Event::ActorRemoved},
+                                                {"spawn_request", Lifecycle::Event::ActorSpawnRequested},
+                                                {"ownership_gained", Lifecycle::Event::OwnershipGained},
+                                                {"owner_changed", Lifecycle::Event::OwnershipChanged},
+                                                {"kill_to_match", Lifecycle::Event::KillToMatch},
+                                                {"respawn_to_match", Lifecycle::Event::RespawnToMatch}};
+        Lifecycle::Event event = Lifecycle::Event::Unknown;
+        for (const auto& mapping : kMappings)
+        {
+            if (std::strcmp(mapping.Name, apEvent) == 0)
+            {
+                event = mapping.Event;
+                break;
+            }
+        }
+        Lifecycle::Recorder::Get().Record(event, Lifecycle::Phase::Point, aServerId, aFormId, aEpoch, aOwnerId);
+    }
 }
 } // namespace
 
@@ -508,6 +535,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
     if (acMessage.Owner)
     {
         spdlog::info("Received local actor, form id: {:X}", pActor->formID);
+        Lifecycle::Recorder::Get().Record(Lifecycle::Event::LocalActorAssigned, Lifecycle::Phase::Point, acMessage.ServerId, pActor->formID, acMessage.OwnershipEpoch, 0);
 
         // We are the authority, and the server's data is only an echo of our own request snapshot, which can already be stale.
         // Applying it would e.g. Respawn() (Resurrect + Reset) an actor that was killed while the request was in flight,
@@ -891,6 +919,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
             ReconcileActorData(cEntity, nullptr, acMessage.OwnershipEpoch, acMessage.CurrentActorData, false, false);
             spdlog::warn("Declined ownership of actor {:X} at epoch {} because the actor is not ready", acMessage.ServerId, acMessage.OwnershipEpoch);
+            Lifecycle::Recorder::Get().Record(Lifecycle::Event::OwnershipDeclined, Lifecycle::Phase::Point, acMessage.ServerId, kLifecycleUnknown, acMessage.OwnershipEpoch, 0);
             DeclineOwnership(acMessage.ServerId, acMessage.OwnershipEpoch);
             return;
         }
@@ -1409,7 +1438,10 @@ bool CharacterService::MoveActor(const Actor* apActor, const GameId& acWorldSpac
         return false;
     }
 
-    apActor->MoveTo(pCell, acPosition);
+    {
+        Lifecycle::NativeScope scope(Lifecycle::Operation::MoveActor, Lifecycle::kUnknown, apActor->formID);
+        apActor->MoveTo(pCell, acPosition);
+    }
     return true;
 }
 
@@ -1439,6 +1471,7 @@ void CharacterService::ProcessNewEntity(entt::entity aEntity) const noexcept
         }
         else
             spdlog::info("New entity remotely managed, form id: {:X}, server id: {:X}", pActor->formID, pRemoteComponent->Id);
+            Lifecycle::Recorder::Get().Record(Lifecycle::Event::RemoteBound, Lifecycle::Phase::Point, pRemoteComponent->Id, pActor->formID, kLifecycleUnknown, 0);
 
         return;
     }
@@ -1688,6 +1721,7 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
             "({}, {}, {})",
             request.ServerId, request.OwnershipEpoch, request.WorldSpaceId.BaseId, request.CellId.BaseId, request.Position.x, request.Position.y, request.Position.z);
 
+        Lifecycle::Recorder::Get().Record(Lifecycle::Event::OwnershipRelinquished, Lifecycle::Phase::Point, request.ServerId, kLifecycleUnknown, request.OwnershipEpoch, 0);
         m_transport.Send(request);
 
         m_world.remove<LocalAnimationComponent, LocalComponent>(aEntity);
@@ -2087,6 +2121,7 @@ void CharacterService::RunRemoteUpdates() noexcept
         readyEntities.push_back(entity);
 
         spdlog::info("Applied 3D for actor, form id: {:X}, dead: {}", pActor->formID, pActor->IsDead());
+        Lifecycle::Recorder::Get().Record(Lifecycle::Event::Ready3D, Lifecycle::Phase::Point, kLifecycleUnknown, pActor->formID, kLifecycleUnknown, pActor->IsDead() ? 1u : 0u);
     }
 
     for (auto entity : readyEntities)
