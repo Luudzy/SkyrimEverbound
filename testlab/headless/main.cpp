@@ -200,12 +200,12 @@ public:
 
     bool IsMovementOrderMode() const { return m_mode == "movement-order" || m_mode == "legacy-movement-order"; }
 
-    void SendMovement(uint32_t aServerId, uint64_t aTick, float aPosition, std::optional<uint32_t> aEpoch)
+    void SendMovement(uint32_t aServerId, uint64_t aTick, float aPosition, std::optional<uint32_t> aEpoch, GameId aCell = {0, 0x9644u})
     {
         ClientReferencesMoveRequest snapshot;
         snapshot.Tick = aTick;
         auto& movement = snapshot.Updates[aServerId];
-        movement.CellId = {0, 0x9644u};
+        movement.CellId = aCell;
         movement.Position = glm::vec3(aPosition, 0.f, 0.f);
         if (aEpoch)
             snapshot.OwnershipEpochs[aServerId] = *aEpoch;
@@ -541,6 +541,21 @@ public:
                 if (m_mode != "movement-handoff-b")
                 {
                     auto request = MakeNpcAssignRequest(701, 0x22345u, 0x6789u);
+                    request.WorldSpaceId = {};
+                    SendMsg(request);
+                }
+            }
+
+            if ((m_mode == "movement-cell-owner" || m_mode == "movement-cell-observer") &&
+                pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                EnterInteriorCellRequest enter;
+                enter.CellId = {0, 0x9644u};
+                SendMsg(enter);
+                if (m_mode == "movement-cell-owner")
+                {
+                    auto request = MakePlayerAssignRequest(731);
                     request.WorldSpaceId = {};
                     SendMsg(request);
                 }
@@ -982,12 +997,37 @@ public:
         {
             auto pSpawn = CastUnique<CharacterSpawnRequest>(std::move(pMessage));
             ++m_spawnCount;
+            if (m_mode == "movement-cell-observer" && pSpawn->IsPlayer)
+                std::cout << "[client] MOVEMENT_CELL: Cell=" << std::hex << pSpawn->CellId.BaseId
+                          << std::dec << " X=" << pSpawn->Position.x << '\n' << std::flush;
 
             std::cout << "[client] CharacterSpawnRequest: ServerId=" << pSpawn->ServerId
                       << " FormId=" << std::hex << pSpawn->FormId.ModId << ":" << pSpawn->FormId.BaseId << std::dec
                       << " OwnershipEpoch=" << pSpawn->OwnershipEpoch
                       << " IsPlayer=" << (pSpawn->IsPlayer ? 1 : 0)
                       << "\n" << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyPlayerCellChanged && m_mode == "movement-cell-observer" && ++m_cellChangeCount == 2)
+        {
+            EnterInteriorCellRequest enter;
+            enter.CellId = {0, 0x9650u};
+            SendMsg(enter);
+            return;
+        }
+
+        if (opcode == kNotifyPlayerCellChanged && m_mode == "movement-cell-owner" && !m_sentStaleOwnership && !m_assignResponses.empty())
+        {
+            m_sentStaleOwnership = true;
+            const auto& player = m_assignResponses.front();
+            SendMovement(player.serverId, 100, 100.f, player.ownershipEpoch);
+            EnterInteriorCellRequest enter;
+            enter.CellId = {0, 0x9650u};
+            SendMsg(enter);
+            SendMovement(player.serverId, 103, 103.f, player.ownershipEpoch);
+            SendMovement(player.serverId, 102, 102.f, player.ownershipEpoch, enter.CellId);
+            SendMsg(enter); // A reliable marker after both snapshots lets the observer query the new cell.
             return;
         }
 
@@ -999,7 +1039,7 @@ public:
             return;
         }
 
-        if (opcode == kServerReferencesMoveRequest && m_mode == "movement-handoff-a")
+        if (opcode == kServerReferencesMoveRequest && (m_mode == "movement-handoff-a" || m_mode == "movement-cell-observer"))
         {
             const auto pSnapshot = CastUnique<ServerReferencesMoveRequest>(std::move(pMessage));
             for (const auto& [id, movement] : pSnapshot->Updates)
@@ -1062,6 +1102,7 @@ public:
     bool m_invDisconnectMidDone{false};
     size_t m_forgeOffset{0};
     size_t m_spawnCount{0};
+    size_t m_cellChangeCount{0};
     size_t m_ownershipTransferCount{0};
     size_t m_assignObjResponses{0};
     bool m_sentSetTime{false};

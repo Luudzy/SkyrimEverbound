@@ -538,6 +538,13 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
         auto& cellIdComponent = view.get<CellIdComponent>(*itor);
         const auto& characterComponent = view.get<CharacterComponent>(*itor);
 
+        // The player's reliable cell entry owns interior and worldspace transitions.
+        // Exterior movement can cross cells within the same worldspace between cell entry messages.
+        if (characterComponent.IsPlayer() && cellIdComponent &&
+            (movement.WorldSpaceId != cellIdComponent.WorldSpaceId ||
+             (cellIdComponent.IsInInteriorCell() && movement.CellId != cellIdComponent.Cell)))
+            continue;
+
         movementComponent.CaptureEpoch = cEpoch;
         movementComponent.Tick = message.Tick;
         movementComponent.Position = movement.Position;

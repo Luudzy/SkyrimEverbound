@@ -95,6 +95,8 @@ void PlayerService::HandleExteriorCellEnter(const PacketEvent<EnterExteriorCellR
         auto entity = *pPlayer->GetCharacter();
 
         auto cell = CellIdComponent{message.CellId, message.WorldSpaceId, message.CurrentCoords};
+        if (auto* pCharacterCell = m_world.try_get<CellIdComponent>(entity))
+            *pCharacterCell = cell;
 
         if (pPlayer->GetCellComponent())
         {
@@ -124,8 +126,9 @@ void PlayerService::HandleInteriorCellEnter(const PacketEvent<EnterInteriorCellR
     {
         auto entity = *pPlayer->GetCharacter();
 
-        if (auto pCellIdComponent = m_world.try_get<CellIdComponent>(entity); pCellIdComponent)
+        if (auto* pCharacterCell = m_world.try_get<CellIdComponent>(entity))
         {
+            *pCharacterCell = cell;
             m_world.GetDispatcher().trigger(CharacterInteriorCellChangeEvent{pPlayer, entity, message.CellId});
         }
     }
