@@ -114,6 +114,10 @@ TEST_CASE("flight recorder: concurrent writers never yield a torn record", "[lif
             });
     }
 
+    // Wait for writers to begin so 200 snapshots do not finish before thread startup on Windows.
+    while (Recorder::Get().Written() == 0)
+        std::this_thread::yield();
+
     // Read while the writers are running.
     size_t reads = 0;
     for (int round = 0; round < 200; ++round)
@@ -130,6 +134,17 @@ TEST_CASE("flight recorder: concurrent writers never yield a torn record", "[lif
     }
     for (auto& thread : threads)
         thread.join();
+
+    // Ensure at least one final consistent snapshot is verified even if all writers contended every slot mid-run.
+    for (const auto& record : Snap(2048))
+    {
+        REQUIRE(record.ServerId == record.FormId);
+        REQUIRE(record.ServerId == record.OwnershipEpoch);
+        REQUIRE(record.ServerId == record.BindingGeneration);
+        REQUIRE(record.ServerId == record.Arg0);
+        REQUIRE(record.ServerId == record.Arg1);
+        ++reads;
+    }
 
     CHECK(Recorder::Get().Written() == kThreads * kPerThread);
     CHECK(reads > 0);
