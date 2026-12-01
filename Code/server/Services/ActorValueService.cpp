@@ -83,12 +83,29 @@ void ActorValueService::OnHealthChangeBroadcast(const PacketEvent<RequestHealthC
     if (!std::isfinite(message.DeltaHealth))
         return;
 
+    // A bounded delta: server health is only a mirror, but an absurd value would be relayed to every client in range.
+    constexpr float kMaxHealthDelta = 100000.0f;
+    if (std::fabs(message.DeltaHealth) > kMaxHealthDelta)
+    {
+        spdlog::debug("Ignored health change of {} for server id {:x}: the delta is out of bounds", message.DeltaHealth, message.Id);
+        return;
+    }
+
     // TODO(cosideci): should server side health not be updated?
-    auto actorValuesView = m_world.view<ActorValuesComponent, OwnerComponent>();
+    // The attacker is usually not the owner of the target, so ownership cannot be required, but the sender must at least
+    // be able to see the target: without this any connected player could change the health of any actor on the server.
+    auto actorValuesView = m_world.view<ActorValuesComponent, OwnerComponent, CellIdComponent, CharacterComponent>();
     const entt::entity cEntity = static_cast<entt::entity>(message.Id);
     auto it = actorValuesView.find(cEntity);
     if (it == actorValuesView.end())
         return;
+
+    if (!acMessage.pPlayer->GetCellComponent().IsInRange(actorValuesView.get<CellIdComponent>(*it), actorValuesView.get<CharacterComponent>(*it).IsDragon()))
+    {
+        spdlog::debug("Ignored health change of {} for server id {:x}: the sender is out of range of the target", message.DeltaHealth, message.Id);
+        return;
+    }
+    spdlog::debug("Applying health change of {} to server id {:x} for player {:X}", message.DeltaHealth, message.Id, acMessage.pPlayer->GetId());
 
     auto& actorValuesComponent = actorValuesView.get<ActorValuesComponent>(*it);
     auto currentHealth = actorValuesComponent.CurrentActorValues.ActorValuesList[24];

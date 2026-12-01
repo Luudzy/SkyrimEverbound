@@ -21,6 +21,8 @@
 #include <Messages/NotifyInventoryChanges.h>
 #include <Messages/NotifyOwnershipTransfer.h>
 #include <Messages/RequestInventoryChanges.h>
+#include <Messages/RequestHealthChangeBroadcast.h>
+#include <Messages/ShiftGridCellRequest.h>
 #include <Messages/RequestOwnershipTransfer.h>
 #include <Messages/DrawWeaponRequest.h>
 #include <Messages/RequestActionEvents.h>
@@ -167,6 +169,12 @@ public:
         }
         req.WorldSpaceId = GameId{0, 0x3C}; // Tamriel
         req.CellId = GameId{0, 0x9644};
+        if (m_mode.rfind("health-far:", 0) == 0)
+        {
+            // A sender that cannot see the target: another worldspace.
+            req.WorldSpaceId = GameId{0, 0x3D};
+            req.CellId = GameId{0, 0x1234};
+        }
         req.Level = 1;
         req.PlayerTime.TimeScale = 20.0f;
         req.PlayerTime.Time = 12.0f;
@@ -432,6 +440,27 @@ public:
                 auto req2 = MakeAuthRequest(ClientVersion(), "HeadlessProbeDup");
                 std::cout << "[client] Sending DUPLICATE AuthenticationRequest #2 on same connection (A-13)\n" << std::flush;
                 SendMsg(req2);
+            }
+
+            // "health-near:<serverIdDec>:<delta>" / "health-far:<serverIdDec>:<delta>": send one RequestHealthChangeBroadcast.
+            if (m_mode.rfind("health-", 0) == 0 && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                const auto first = m_mode.find(':');
+                const auto second = m_mode.find(':', first + 1);
+                // Players only occupy an exterior cell after EnterExteriorCellRequest; auth alone leaves them in no cell.
+                ShiftGridCellRequest enter{};
+                const bool far = m_mode.rfind("health-far:", 0) == 0;
+                enter.WorldSpaceId = GameId{0, far ? 0x3Du : 0x3Cu};
+                enter.PlayerCell = GameId{0, far ? 0x1234u : 0x9644u};
+                enter.CenterCoords = far ? GridCellCoords(50, 50) : GridCellCoords(0, 0);
+                SendMsg(enter);
+                RequestHealthChangeBroadcast req{};
+                req.Id = static_cast<uint32_t>(std::stoul(m_mode.substr(first + 1, second - first - 1)));
+                req.DeltaHealth = std::stof(m_mode.substr(second + 1));
+                std::cout << "[client] Sending RequestHealthChangeBroadcast id=" << req.Id << " delta=" << req.DeltaHealth << "\n" << std::flush;
+                SendMsg(req);
+                m_actionTime = std::chrono::steady_clock::now();
             }
 
             if (IsQerMode() && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
@@ -977,6 +1006,13 @@ int main(int argc, char** argv)
             }
         }
 
+        if (mode.rfind("health-", 0) == 0 && client.m_sentAssign &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - client.m_actionTime).count() >= 1000)
+        {
+            client.Close();
+            break;
+        }
+
         if ((mode == "dyn-register-once" || mode == "stale-epoch-events" || mode == "legacy-epoch-events") && client.m_assignResponses.size() >= 1)
         {
             const auto sinceAction = std::chrono::duration_cast<std::chrono::milliseconds>(now - client.m_actionTime).count();
@@ -1026,6 +1062,9 @@ int main(int argc, char** argv)
         const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale") ? 2 : 1);
         return (client.m_gotAuthResponse && client.m_assignResponses.size() >= expected) ? 0 : 1;
     }
+
+    if (mode.rfind("health-", 0) == 0)
+        return (client.m_gotAuthResponse && client.m_sentAssign) ? 0 : 1;
 
     if (mode == "dyn-diff-base")
         return (client.m_gotAuthResponse && client.m_assignResponses.size() == 2 && client.m_assignResponses[0].serverId != client.m_assignResponses[1].serverId) ? 0 : 1;
