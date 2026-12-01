@@ -119,7 +119,7 @@ void InventoryService::OnInventorySnapshot(const NotifyInventorySnapshot& acMess
             return;
 
         pRemote->LastRecoveredInventoryRevision = acMessage.Revision;
-        if (pActor->GetActorInventory() == acMessage.CurrentInventory)
+        if (pActor->GetActorInventory().MatchesSnapshot(acMessage.CurrentInventory))
         {
             pRemote->EquipmentRecoveryEpoch = 0;
             pRemote->EquipmentRecoveryAttempts = 0;

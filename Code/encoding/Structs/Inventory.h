@@ -73,6 +73,7 @@ struct Inventory
 
     bool operator==(const Inventory& acRhs) const noexcept;
     bool operator!=(const Inventory& acRhs) const noexcept;
+    [[nodiscard]] bool MatchesSnapshot(const Inventory& acSnapshot) const noexcept;
 
     void Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept;
     void Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;

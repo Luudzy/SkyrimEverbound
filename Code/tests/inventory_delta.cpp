@@ -142,3 +142,29 @@ TEST_CASE("inventory equipment: same-base variants keep their own worn hand", "[
     REQUIRE(snapshot.Entries[0].Count == 1);
     REQUIRE(snapshot.Entries[1].Count == 1);
 }
+
+TEST_CASE("Inventory recovery compares stack multiplicity and equipped magic", "[inventory.snapshot]")
+{
+    Inventory snapshot;
+    auto weapon = MakeEntry(0x100, 1, true);
+    weapon.EnchantData.IsWeapon = true;
+    weapon.EnchantData.Effects.push_back({12.5f, 0, 10, 2.0f, GameId{0, 0x101}});
+    const auto potions = MakeEntry(0x200, 3);
+    snapshot.Entries = {weapon, potions, potions};
+    snapshot.CurrentMagicEquipment.LeftHandSpell = GameId{0, 0x300};
+
+    Inventory observed = snapshot;
+    observed.Entries = {potions, weapon, potions};
+    CHECK(observed.MatchesSnapshot(snapshot));
+
+    observed.Entries.back() = weapon;
+    CHECK_FALSE(observed.MatchesSnapshot(snapshot));
+    observed.Entries.back() = potions;
+
+    observed.Entries[1].EnchantData.Effects.front().Magnitude = 20.0f;
+    CHECK_FALSE(observed.MatchesSnapshot(snapshot));
+    observed.Entries[1] = weapon;
+
+    observed.CurrentMagicEquipment.LeftHandSpell = {};
+    CHECK_FALSE(observed.MatchesSnapshot(snapshot));
+}
