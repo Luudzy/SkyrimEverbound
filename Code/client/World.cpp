@@ -115,7 +115,11 @@ World::World()
     BehaviorVar::Get()->Init();
 }
 
-World::~World() = default;
+World::~World()
+{
+    m_runner.Shutdown();
+    m_equipmentDispatch.reset();
+}
 
 void World::Update() noexcept
 {

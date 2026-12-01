@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <Events/EquipmentChangeEvent.h>
 
 #include "EquipmentOwnership.h"
@@ -13,6 +14,7 @@ class EquipmentDispatch
 {
 public:
     explicit EquipmentDispatch(World& aWorld) noexcept;
+    ~EquipmentDispatch() noexcept;
 
     static void Configure() noexcept;
     static bool IsEnabled() noexcept;
@@ -40,6 +42,7 @@ private:
 
     World& m_world;
     EquipmentOwnership m_ownership;
+    std::shared_ptr<std::atomic<bool>> m_alive;
     std::atomic<uint32_t> m_queued{0};
     std::atomic_flag m_full = ATOMIC_FLAG_INIT;
     std::atomic_flag m_stale = ATOMIC_FLAG_INIT;

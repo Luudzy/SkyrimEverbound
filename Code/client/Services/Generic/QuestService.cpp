@@ -62,6 +62,12 @@ QuestService::QuestService(World& aWorld, entt::dispatcher& aDispatcher)
     pEventList->topicInfoEvent.RegisterSink(this);
 }
 
+QuestService::~QuestService()
+{
+    if (m_alive)
+        m_alive->store(false, std::memory_order_release);
+}
+
 void QuestService::OnConnected(const ConnectedEvent&) noexcept
 {
     // TODO: this should be followed with whatever the quest leader selected
@@ -146,9 +152,11 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
             }
         }
         
-        m_world.GetRunner().Queue(
-            [&, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = pQuest->IsStopped(), type = pQuest->type]()
+        m_world.GetRunner().QueueForSession(
+            [this, alive = m_alive, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = pQuest->IsStopped(), type = pQuest->type]()
             {
+                if (!alive->load(std::memory_order_acquire))
+                    return;
                 GameId Id;
                 auto& modSys = m_world.GetModSystem();
                 if (modSys.GetServerModId(formId, Id))
@@ -202,9 +210,11 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
             }
         }
 
-        m_world.GetRunner().Queue(
-            [&, formId = apEvent->formId, stageId = apEvent->stageId, type = pQuest->type]()
+        m_world.GetRunner().QueueForSession(
+            [this, alive = m_alive, formId = apEvent->formId, stageId = apEvent->stageId, type = pQuest->type]()
             {
+                if (!alive->load(std::memory_order_acquire))
+                    return;
                 GameId Id;
                 auto& modSys = m_world.GetModSystem();
                 if (modSys.GetServerModId(formId, Id))
@@ -226,9 +236,11 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
 BSTEventResult QuestService::OnEvent(const TESQuestStageItemDoneEvent* apEvent, const EventDispatcher<TESQuestStageItemDoneEvent>*)
 {
     // Sent once the fragment of one of the stage's log entries has run, usually from a script thread
-    m_world.GetRunner().Queue(
-        [this, questFormId = apEvent->formId, stage = apEvent->stageId]()
+    m_world.GetRunner().QueueForSession(
+        [this, alive = m_alive, questFormId = apEvent->formId, stage = apEvent->stageId]()
         {
+            if (!alive->load(std::memory_order_acquire))
+                return;
             auto it = m_heldStages.find(questFormId);
             if (it == m_heldStages.end())
                 return;

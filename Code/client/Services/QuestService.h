@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <memory>
 #include <World.h>
 #include <Events/EventDispatcher.h>
 #include <Games/Events.h>
@@ -41,7 +43,7 @@ class QuestService final : public BSTEventSink<TESQuestStartStopEvent>,
 {
 public:
     QuestService(World&, entt::dispatcher&);
-    ~QuestService() = default;
+    ~QuestService();
 
     static bool IsNonSyncableQuest(TESQuest* apQuest);
     static void DebugDumpQuests();
@@ -77,6 +79,7 @@ private:
     void NotifyOverlayOfQuestUpdate(uint32_t aFormId) noexcept;
 
     World& m_world;
+    std::shared_ptr<std::atomic<bool>> m_alive{std::make_shared<std::atomic<bool>>(true)};
     // Keyed by quest form ID
     Map<uint32_t, HeldStages> m_heldStages{};
 

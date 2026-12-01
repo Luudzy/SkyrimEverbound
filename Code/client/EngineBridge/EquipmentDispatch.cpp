@@ -27,6 +27,7 @@ bool EquipmentDispatch::IsEnabled() noexcept
 
 EquipmentDispatch::EquipmentDispatch(World& aWorld) noexcept
     : m_world(aWorld)
+    , m_alive(std::make_shared<std::atomic<bool>>(true))
     , m_localAdded(aWorld.on_construct<LocalComponent>().connect<&EquipmentDispatch::OnBindingChanged>(this))
     , m_localUpdated(aWorld.on_update<LocalComponent>().connect<&EquipmentDispatch::OnBindingChanged>(this))
     , m_localRemoved(aWorld.on_destroy<LocalComponent>().connect<&EquipmentDispatch::OnBindingRemoved>(this))
@@ -35,6 +36,12 @@ EquipmentDispatch::EquipmentDispatch(World& aWorld) noexcept
     , m_formRemoved(aWorld.on_destroy<FormIdComponent>().connect<&EquipmentDispatch::OnBindingRemoved>(this))
 {
     spdlog::info("EngineBridge equipment pilot enabled");
+}
+
+EquipmentDispatch::~EquipmentDispatch() noexcept
+{
+    if (m_alive)
+        m_alive->store(false, std::memory_order_release);
 }
 
 void EquipmentDispatch::OnBindingChanged(entt::registry& aRegistry, entt::entity aEntity) noexcept
@@ -54,6 +61,9 @@ void EquipmentDispatch::OnBindingRemoved(entt::registry&, entt::entity aEntity) 
 
 void EquipmentDispatch::Enqueue(EquipmentChangeEvent aEvent) noexcept
 {
+    if (!m_alive || !m_alive->load(std::memory_order_acquire))
+        return;
+
     const auto stamp = m_ownership.Capture(aEvent.ActorId);
     if (!stamp)
         return;
@@ -66,9 +76,14 @@ void EquipmentDispatch::Enqueue(EquipmentChangeEvent aEvent) noexcept
         return;
     }
 
-    m_world.GetRunner().Queue([this, event = std::move(aEvent), captured = *stamp]() {
+    auto alive = m_alive;
+    const bool cEnqueued = m_world.GetRunner().QueueForSession([this, alive = std::move(alive), event = std::move(aEvent), captured = *stamp]() {
+        if (!alive->load(std::memory_order_acquire))
+            return;
         Dispatch(std::move(event), captured);
     });
+    if (!cEnqueued)
+        m_queued.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void EquipmentDispatch::Dispatch(EquipmentChangeEvent aEvent, const EquipmentOwnership::Stamp& acStamp) noexcept

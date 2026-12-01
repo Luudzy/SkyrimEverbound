@@ -1,16 +1,17 @@
 #pragma once
 
-#include <TiltedCore/TaskQueue.hpp>
+#include <DeferredTaskQueue.h>
 
 struct UpdateEvent;
+struct DisconnectedEvent;
 
 /**
- * @brief Dispatches events.
+ * @brief Dispatches events on the main update thread without holding queue locks across callbacks.
  */
 struct RunnerService
 {
     RunnerService(entt::dispatcher& aDispatcher) noexcept;
-    ~RunnerService() noexcept = default;
+    ~RunnerService() noexcept;
 
     TP_NOCOPYMOVE(RunnerService);
 
@@ -20,19 +21,37 @@ struct RunnerService
     void OnUpdate(const UpdateEvent& acUpdateEvent) noexcept;
 
     /**
+     * @brief Cancels pending session-scoped tasks when a session disconnects.
+     */
+    void CancelSession() noexcept;
+
+    /**
+     * @brief Closes the queue and discards pending tasks during World teardown.
+     */
+    void Shutdown() noexcept;
+
+    /**
      * @brief Queues an event for OnUpdate() to execute.
      */
     template <class T> void Trigger(T acEvent)
     {
-        m_runner.Add([event = std::move(acEvent), this]() { m_dispatcher.trigger(std::move(event)); });
+        m_runner.Enqueue([event = std::move(acEvent), this]() { m_dispatcher.trigger(std::move(event)); }, false);
     }
 
     /**
      * @brief Queues a lambda for OnUpdate() to execute.
      */
-    void Queue(std::function<void()> aFunctor) noexcept;
+    bool Queue(std::function<void()> aFunctor) noexcept;
+
+    /**
+     * @brief Queues a session-scoped lambda that is cancelled on disconnect or shutdown.
+     */
+    bool QueueForSession(std::function<void()> aFunctor) noexcept;
 
 private:
+    void OnDisconnected(const DisconnectedEvent& acEvent) noexcept;
+
     entt::dispatcher& m_dispatcher;
-    TiltedPhoques::TaskQueue m_runner;
+    DeferredTaskQueue m_runner;
+    entt::scoped_connection m_disconnectedConnection;
 };
