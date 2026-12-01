@@ -22,6 +22,38 @@
 namespace
 {
 Console::Setting bEnableItemDrops{"Gameplay:bEnableItemDrops", "(Experimental) Syncs dropped items by players", false};
+
+bool TrySendBoundedInventorySnapshot(
+    Player* apPlayer, const uint32_t aServerId, const uint32_t aOwnershipEpoch, const uint32_t aCookie,
+    const InventoryComponent& acInventory) noexcept
+{
+    if (!apPlayer || !(apPlayer->GetCapabilities() & kCapInventorySnapshotRecovery) || !apPlayer->TryConsumeInventorySnapshotBudget())
+        return false;
+
+    // Bound the work and wire size before copying the snapshot, including nested effects.
+    constexpr size_t cMaxEntries = 512;
+    constexpr size_t cMaxEffects = 1024;
+    const auto& inventory = acInventory.GetContent();
+    if (inventory.Entries.size() > cMaxEntries)
+        return false;
+
+    size_t remainingEffects = cMaxEffects;
+    for (const auto& entry : inventory.Entries)
+    {
+        if (entry.EnchantData.Effects.size() > remainingEffects)
+            return false;
+        remainingEffects -= entry.EnchantData.Effects.size();
+    }
+
+    NotifyInventorySnapshot response;
+    response.ServerId = aServerId;
+    response.OwnershipEpoch = aOwnershipEpoch;
+    response.Cookie = aCookie;
+    response.Revision = std::max<uint64_t>(1, acInventory.GetRevision());
+    response.CurrentInventory = inventory;
+    apPlayer->Send(response);
+    return true;
+}
 }
 
 InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher)
@@ -36,7 +68,7 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher)
 void InventoryService::OnInventorySnapshotRequest(const PacketEvent<RequestInventorySnapshot>& acEvent) noexcept
 {
     auto* pPlayer = acEvent.GetSender();
-    if (!pPlayer || !(pPlayer->GetCapabilities() & kCapInventorySnapshotRecovery) || !pPlayer->TryConsumeInventorySnapshotBudget())
+    if (!pPlayer || !(pPlayer->GetCapabilities() & kCapInventorySnapshotRecovery))
         return;
 
     const auto& request = acEvent.Packet;
@@ -59,28 +91,7 @@ void InventoryService::OnInventorySnapshotRequest(const PacketEvent<RequestInven
         !m_world.IsInActorNarrativeScope(entity, *pPlayer))
         return;
 
-    // Bound the work and wire size before copying the snapshot, including nested effects.
-    constexpr size_t cMaxEntries = 512;
-    constexpr size_t cMaxEffects = 1024;
-    const auto& inventory = pInventory->GetContent();
-    if (inventory.Entries.size() > cMaxEntries)
-        return;
-
-    size_t remainingEffects = cMaxEffects;
-    for (const auto& entry : inventory.Entries)
-    {
-        if (entry.EnchantData.Effects.size() > remainingEffects)
-            return;
-        remainingEffects -= entry.EnchantData.Effects.size();
-    }
-
-    NotifyInventorySnapshot response;
-    response.ServerId = request.ServerId;
-    response.OwnershipEpoch = request.OwnershipEpoch;
-    response.Cookie = request.Cookie;
-    response.Revision = pInventory->GetRevision();
-    response.CurrentInventory = inventory;
-    pPlayer->Send(response);
+    TrySendBoundedInventorySnapshot(pPlayer, request.ServerId, request.OwnershipEpoch, request.Cookie, *pInventory);
 }
 
 void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept
@@ -154,7 +165,23 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     auto applied = message.Item;
     // Native removal and drop take a positive int32 count, so keep its magnitude representable.
     applied.Count = std::max(applied.Count, -std::numeric_limits<int32_t>::max());
+    const int32_t cRequestedCount = applied.Count;
     applied.Count = inventoryComponent.ApplyDelta(applied);
+
+    // If the canonical quantity applied differs from what the originating client requested (insufficient stock,
+    // concurrent loot clamp, unmatched removal, or saturation), send a bounded authoritative snapshot back to the
+    // sender so it converges without synthesizing phantom items from deltas. Never overwrite a player's own inventory.
+    if (applied.Count != cRequestedCount)
+    {
+        const auto* pCharacterComponent = m_world.try_get<CharacterComponent>(*it);
+        const bool cCanConvergeOrigin = !pOwnerComponent ||
+            ((message.UpdateClients || isRemoteNpcInteraction) && pCharacterComponent && !pCharacterComponent->IsPlayer());
+        if (cCanConvergeOrigin)
+        {
+            TrySendBoundedInventorySnapshot(
+                acMessage.GetSender(), message.ServerId, message.OwnershipEpoch, 0, inventoryComponent);
+        }
+    }
 
     if (applied.Count == 0 || (!message.UpdateClients && !isRemoteNpcInteraction))
         return;

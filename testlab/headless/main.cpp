@@ -20,6 +20,8 @@
 #include <Messages/AssignObjectsResponse.h>
 #include <Messages/CharacterSpawnRequest.h>
 #include <Messages/NotifyInventoryChanges.h>
+#include <Messages/RequestInventorySnapshot.h>
+#include <Messages/NotifyInventorySnapshot.h>
 #include <Messages/NotifyOwnershipTransfer.h>
 #include <Messages/RequestInventoryChanges.h>
 #include <Messages/NotifyInventoryChanges.h>
@@ -687,6 +689,19 @@ public:
                 SendMsg(req);
             }
 
+            if (m_mode == "inv-origin-converge" &&
+                pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                EnterInteriorCellRequest enter{};
+                enter.CellId = {0, 0x9644u};
+                SendMsg(enter);
+                auto req = MakeNpcAssignRequest(791, 0x55010u, 0x6789u);
+                req.WorldSpaceId = {};
+                req.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
+                SendMsg(req);
+            }
+
             if ((m_mode == "inv-concurrent-owner" || m_mode == "inv-concurrent-looter") &&
                 pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
@@ -1253,6 +1268,13 @@ public:
                 SendMsg(PlayerRespawnRequest{});
                 m_actionTime = std::chrono::steady_clock::now();
             }
+            else if (m_mode == "inv-origin-converge" && pResp->Cookie == 791)
+            {
+                // Phase 0: request -9 against 5 gold (clamped to -5, canonical = 0) -> server pushes Cookie=0 convergence snapshot.
+                SendInvDelta(pResp->ServerId, pResp->OwnershipEpoch, -9, 891);
+                m_originConvergeStage = 1;
+                m_actionTime = std::chrono::steady_clock::now();
+            }
             else if (m_mode == "inv-concurrent-looter" && pResp->Cookie == 772)
             {
                 std::cout << "[client] INV_CONCURRENT_FINAL: Gold=" << SumGold(pResp->CurrentInventory) << '\n' << std::flush;
@@ -1333,6 +1355,31 @@ public:
         {
             const auto pRespawn = CastUnique<NotifyPlayerRespawn>(std::move(pMessage));
             std::cout << "[client] RESPAWN_GOLD_LOST: " << pRespawn->GoldLost << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyInventorySnapshot && m_mode == "inv-origin-converge")
+        {
+            const auto pSnap = CastUnique<NotifyInventorySnapshot>(std::move(pMessage));
+            std::cout << "[client] INV_ORIGIN_SNAPSHOT: Cookie=" << pSnap->Cookie
+                      << " Rev=" << pSnap->Revision
+                      << " Gold=" << SumGold(pSnap->CurrentInventory) << '\n' << std::flush;
+            ++m_originSnapshotsReceived;
+            if (pSnap->Cookie == 0 && m_originConvergeStage == 1)
+            {
+                m_originConvergeStage = 2;
+                m_actionTime = std::chrono::steady_clock::now();
+            }
+            else if (pSnap->Cookie == 0 && m_originConvergeStage == 3)
+            {
+                m_originConvergeStage = 4;
+                m_actionTime = std::chrono::steady_clock::now();
+            }
+            else if (pSnap->Cookie == 901 && m_originConvergeStage == 5)
+            {
+                m_invOracleDone = true;
+                m_invOraclePassed = (m_originSnapshotsReceived == 3 && SumGold(pSnap->CurrentInventory) == 0);
+            }
             return;
         }
 
@@ -1560,6 +1607,8 @@ public:
     bool m_sentInvSetup{false};
     bool m_invOracleDone{false};
     bool m_invOraclePassed{false};
+    int m_originConvergeStage{0};
+    int m_originSnapshotsReceived{0};
     bool m_invDisconnectMidDone{false};
     size_t m_forgeOffset{0};
     size_t m_spawnCount{0};
@@ -1768,7 +1817,37 @@ int main(int argc, char** argv)
             }
         }
 
-        if ((mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter" || mode == "dormancy-reenter") && client.m_invOracleDone)
+        if (mode == "inv-origin-converge" && !client.m_assignResponses.empty())
+        {
+            const auto sinceAction = std::chrono::duration_cast<std::chrono::milliseconds>(now - client.m_actionTime).count();
+            const auto& actor = client.m_assignResponses.front();
+            if (client.m_originConvergeStage == 2 && sinceAction >= 1150)
+            {
+                // Phase 1: unmatched removal on 0 gold (applied=0, revision unchanged) -> server pushes Cookie=0 snapshot.
+                client.m_originConvergeStage = 3;
+                client.m_actionTime = now;
+                client.SendInvDelta(actor.serverId, actor.ownershipEpoch, -2, 892);
+            }
+            else if (client.m_originConvergeStage == 4 && sinceAction >= 1150)
+            {
+                // Phase 2: stale-epoch RequestInventorySnapshot must be rejected; valid-epoch Cookie=901 returns snapshot.
+                client.m_originConvergeStage = 5;
+                client.m_actionTime = now;
+                RequestInventorySnapshot staleReq{};
+                staleReq.ServerId = actor.serverId;
+                staleReq.OwnershipEpoch = actor.ownershipEpoch + 5;
+                staleReq.Cookie = 900;
+                client.SendMsg(staleReq);
+
+                RequestInventorySnapshot validReq{};
+                validReq.ServerId = actor.serverId;
+                validReq.OwnershipEpoch = actor.ownershipEpoch;
+                validReq.Cookie = 901;
+                client.SendMsg(validReq);
+            }
+        }
+
+        if ((mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter" || mode == "inv-origin-converge" || mode == "dormancy-reenter") && client.m_invOracleDone)
         {
             client.Close();
             break;
@@ -1815,7 +1894,7 @@ int main(int argc, char** argv)
     if (mode == "dup-assign-player")
         return (client.m_gotAuthResponse && client.m_sentDupPlayerAssign && client.m_assignResponses.size() == 1) ? 0 : 1;
 
-    if (mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter" || mode == "dormancy-reenter")
+    if (mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter" || mode == "inv-origin-converge" || mode == "dormancy-reenter")
         return (client.m_gotAuthResponse && client.m_invOracleDone && client.m_invOraclePassed) ? 0 : 1;
 
     if (mode == "inv-disconnect-mid")

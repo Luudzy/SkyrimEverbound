@@ -283,3 +283,29 @@ def test_player_respawn_gold_loss_sums_split_stacks_and_is_idempotent(run_dir, r
         assert passed, r.stdout + r.stderr
     finally:
         srv.stop()
+
+
+@pytest.mark.server
+def test_originating_client_converges_via_bounded_snapshot_on_clamp_and_unmatched_removal(inv_server, report):
+    """When accepted quantity != requested (insufficient stock clamp or unmatched removal), server pushes
+    bounded NotifyInventorySnapshot(Cookie=0) back to the originating client; solicited RequestInventorySnapshot
+    also enforces OwnershipEpoch and returns matching Cookie."""
+    r = _run_client(inv_server.port, "inv-origin-converge", timeout_ms=10000)
+    snaps = re.findall(r"INV_ORIGIN_SNAPSHOT: Cookie=(\d+) Rev=(\d+) Gold=(-?\d+)", r.stdout)
+    # 1) Clamped -9 against 5 gold -> Cookie=0, Rev=2, Gold=0
+    # 2) Unmatched -2 against 0 gold -> Cookie=0, Rev=2 (no-op revision preserved), Gold=0
+    # 3) Stale-epoch Cookie=900 rejected; valid-epoch Cookie=901 -> Cookie=901, Rev=2, Gold=0
+    passed = (
+        r.returncode == 0
+        and len(snaps) == 3
+        and snaps[0][0] == "0" and snaps[0][2] == "0" and int(snaps[0][1]) >= 2
+        and snaps[1][0] == "0" and snaps[1][1] == snaps[0][1] and snaps[1][2] == "0"
+        and snaps[2][0] == "901" and snaps[2][1] == snaps[0][1] and snaps[2][2] == "0"
+    )
+    report.add(
+        "EVB-INV-origin-converge",
+        "PASS" if passed else "FAIL",
+        {"snapshots": snaps},
+        "Originating client receives bounded canonical snapshot on clamp, unmatched removal, and valid solicited recovery",
+    )
+    assert passed, r.stdout + r.stderr

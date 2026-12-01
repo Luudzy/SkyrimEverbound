@@ -1,11 +1,14 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
+#include <unordered_map>
 
 struct World;
 struct TransportService;
 
 struct UpdateEvent;
+struct DisconnectedEvent;
 struct NotifyObjectInventoryChanges;
 struct NotifyInventoryChanges;
 struct InventoryChangeEvent;
@@ -61,6 +64,7 @@ private:
     void RunWeaponStateUpdates() noexcept;
     void RunEquipmentRecovery() noexcept;
     void OnInventorySnapshot(const NotifyInventorySnapshot& acMessage) noexcept;
+    void OnDisconnected(const DisconnectedEvent&) noexcept;
 
     World& m_world;
     entt::dispatcher& m_dispatcher;
@@ -69,6 +73,8 @@ private:
 
     uint32_t m_nextRecoveryCookie{1};
     std::chrono::steady_clock::time_point m_nextRecoveryRequest{};
+    std::unordered_map<uint64_t, uint64_t> m_lastConvergenceRevisions;
+    entt::scoped_connection m_disconnectedConnection;
     entt::scoped_connection m_snapshotConnection;
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_inventoryConnection;

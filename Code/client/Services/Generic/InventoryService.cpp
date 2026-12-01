@@ -13,6 +13,7 @@
 #include <Messages/NotifyDrawWeapon.h>
 
 #include <Events/UpdateEvent.h>
+#include <Events/DisconnectedEvent.h>
 #include <Events/InventoryChangeEvent.h>
 #include <Events/EquipmentChangeEvent.h>
 
@@ -36,6 +37,7 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher,
     , m_dispatcher(aDispatcher)
     , m_transport(aTransport)
 {
+    m_disconnectedConnection = m_dispatcher.sink<DisconnectedEvent>().connect<&InventoryService::OnDisconnected>(this);
     m_snapshotConnection = m_dispatcher.sink<NotifyInventorySnapshot>().connect<&InventoryService::OnInventorySnapshot>(this);
     m_updateConnection = m_dispatcher.sink<UpdateEvent>().connect<&InventoryService::OnUpdate>(this);
     m_inventoryConnection = m_dispatcher.sink<InventoryChangeEvent>().connect<&InventoryService::OnInventoryChangeEvent>(this);
@@ -86,51 +88,149 @@ void InventoryService::RunEquipmentRecovery() noexcept
     }
 }
 
+void InventoryService::OnDisconnected(const DisconnectedEvent&) noexcept
+{
+    m_lastConvergenceRevisions.clear();
+}
+
 void InventoryService::OnInventorySnapshot(const NotifyInventorySnapshot& acMessage) noexcept
 {
-    if (!m_transport.IsOnline() || !(m_transport.GetCapabilities() & kCapInventorySnapshotRecovery) || !acMessage.Cookie)
+    if (!m_transport.IsOnline() || !(m_transport.GetCapabilities() & kCapInventorySnapshotRecovery) || acMessage.Revision == 0)
         return;
 
-    auto view = m_world.view<RemoteComponent, FormIdComponent>(entt::exclude<LocalComponent, WaitingFor3D>);
-    for (auto entity : view)
+    // Branch A: solicited equipment/inventory recovery (Cookie != 0) for a RemoteComponent actor.
+    if (acMessage.Cookie != 0)
     {
-        auto& remote = view.get<RemoteComponent>(entity);
-        if (remote.Id != acMessage.ServerId || remote.OwnershipEpoch != acMessage.OwnershipEpoch ||
-            remote.EquipmentRecoveryEpoch != acMessage.OwnershipEpoch || remote.EquipmentRecoveryCookie != acMessage.Cookie ||
-            std::chrono::steady_clock::now() >= remote.EquipmentRecoveryDeadline || acMessage.Revision == 0 ||
-            acMessage.Revision <= remote.LastRecoveredInventoryRevision)
-            continue;
-
-        auto* pActor = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(entity).Id));
-        if (!pActor || !pActor->GetNiNode())
-            return;
-
-        remote.EquipmentRecoveryCookie = 0;
-        const uint32_t formId = view.get<FormIdComponent>(entity).Id;
-        pActor->SetActorInventory(acMessage.CurrentInventory);
-
-        if (!m_world.valid(entity) || m_world.any_of<LocalComponent, WaitingFor3D>(entity))
-            return;
-
-        auto* pRemote = m_world.try_get<RemoteComponent>(entity);
-        pActor = Cast<Actor>(TESForm::GetById(formId));
-        const auto* pForm = m_world.try_get<FormIdComponent>(entity);
-        if (!pRemote || !pActor || !pForm || pForm->Id != formId || pRemote->Id != acMessage.ServerId ||
-            pRemote->OwnershipEpoch != acMessage.OwnershipEpoch || pRemote->EquipmentRecoveryEpoch != acMessage.OwnershipEpoch)
-            return;
-
-        pRemote->LastRecoveredInventoryRevision = acMessage.Revision;
-        if (pActor->GetActorInventory().MatchesSnapshot(acMessage.CurrentInventory))
+        auto view = m_world.view<RemoteComponent, FormIdComponent>(entt::exclude<LocalComponent, WaitingFor3D>);
+        for (auto entity : view)
         {
-            pRemote->EquipmentRecoveryEpoch = 0;
-            pRemote->EquipmentRecoveryAttempts = 0;
-        }
-        else
-        {
-            spdlog::warn("[Deferred] inventory recovery did not converge for actor {:X} at revision {}", acMessage.ServerId, acMessage.Revision);
+            auto& remote = view.get<RemoteComponent>(entity);
+            if (remote.Id != acMessage.ServerId || remote.OwnershipEpoch != acMessage.OwnershipEpoch ||
+                remote.EquipmentRecoveryEpoch != acMessage.OwnershipEpoch || remote.EquipmentRecoveryCookie != acMessage.Cookie ||
+                std::chrono::steady_clock::now() >= remote.EquipmentRecoveryDeadline ||
+                acMessage.Revision <= remote.LastRecoveredInventoryRevision)
+                continue;
+
+            auto* pActor = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(entity).Id));
+            if (!pActor || !pActor->GetNiNode())
+                return;
+
+            remote.EquipmentRecoveryCookie = 0;
+            const uint32_t formId = view.get<FormIdComponent>(entity).Id;
+            pActor->SetActorInventory(acMessage.CurrentInventory);
+
+            if (!m_world.valid(entity) || m_world.any_of<LocalComponent, WaitingFor3D>(entity))
+                return;
+
+            auto* pRemote = m_world.try_get<RemoteComponent>(entity);
+            pActor = Cast<Actor>(TESForm::GetById(formId));
+            const auto* pForm = m_world.try_get<FormIdComponent>(entity);
+            if (!pRemote || !pActor || !pForm || pForm->Id != formId || pRemote->Id != acMessage.ServerId ||
+                pRemote->OwnershipEpoch != acMessage.OwnershipEpoch || pRemote->EquipmentRecoveryEpoch != acMessage.OwnershipEpoch)
+                return;
+
+            pRemote->LastRecoveredInventoryRevision = acMessage.Revision;
+            if (pActor->GetActorInventory().MatchesSnapshot(acMessage.CurrentInventory))
+            {
+                pRemote->EquipmentRecoveryEpoch = 0;
+                pRemote->EquipmentRecoveryAttempts = 0;
+            }
+            else
+            {
+                spdlog::warn("[Deferred] inventory recovery did not converge for actor {:X} at revision {}", acMessage.ServerId, acMessage.Revision);
+            }
+            return;
         }
         return;
     }
+
+    // Branch B: unsolicited authoritative divergence convergence (Cookie == 0) pushed when this client's
+    // requested delta differed from the server's applied quantity (insufficient stock, concurrent loot, unmatched removal).
+    const uint64_t cRevKey = (static_cast<uint64_t>(acMessage.ServerId) << 32) | acMessage.OwnershipEpoch;
+    if (acMessage.OwnershipEpoch != 0)
+    {
+        auto remoteView = m_world.view<RemoteComponent>(entt::exclude<LocalComponent>);
+        for (auto entity : remoteView)
+        {
+            auto& remote = remoteView.get<RemoteComponent>(entity);
+            if (remote.Id != acMessage.ServerId || remote.OwnershipEpoch != acMessage.OwnershipEpoch)
+                continue;
+
+            if (acMessage.Revision < remote.LastRecoveredInventoryRevision)
+                return;
+
+            if (auto* pWaiting = m_world.try_get<WaitingFor3D>(entity))
+            {
+                pWaiting->SpawnRequest.InventoryContent = acMessage.CurrentInventory;
+                remote.LastRecoveredInventoryRevision = acMessage.Revision;
+                return;
+            }
+
+            const auto* pForm = m_world.try_get<FormIdComponent>(entity);
+            Actor* pActor = pForm ? Cast<Actor>(TESForm::GetById(pForm->Id)) : nullptr;
+            if (!pActor || !pActor->GetNiNode() || !pActor->GetExtension() || pActor->GetExtension()->IsPlayer())
+                return;
+
+            const uint32_t formId = pForm->Id;
+            if (!pActor->GetActorInventory().MatchesSnapshot(acMessage.CurrentInventory))
+                pActor->SetActorInventory(acMessage.CurrentInventory);
+
+            if (!m_world.valid(entity))
+                return;
+            auto* pRemotePost = m_world.try_get<RemoteComponent>(entity);
+            const auto* pFormPost = m_world.try_get<FormIdComponent>(entity);
+            if (pRemotePost && pFormPost && pFormPost->Id == formId && pRemotePost->Id == acMessage.ServerId &&
+                pRemotePost->OwnershipEpoch == acMessage.OwnershipEpoch)
+            {
+                pRemotePost->LastRecoveredInventoryRevision = acMessage.Revision;
+            }
+            return;
+        }
+
+        auto localView = m_world.view<LocalComponent, FormIdComponent>();
+        for (auto entity : localView)
+        {
+            const auto& local = localView.get<LocalComponent>(entity);
+            if (local.Id != acMessage.ServerId || local.OwnershipEpoch != acMessage.OwnershipEpoch)
+                continue;
+
+            const auto revIt = m_lastConvergenceRevisions.find(cRevKey);
+            if (revIt != m_lastConvergenceRevisions.end() && acMessage.Revision < revIt->second)
+                return;
+
+            const uint32_t formId = localView.get<FormIdComponent>(entity).Id;
+            Actor* pActor = Cast<Actor>(TESForm::GetById(formId));
+            if (!pActor || !pActor->GetNiNode() || !pActor->GetExtension() || pActor->GetExtension()->IsPlayer())
+                return;
+
+            if (!pActor->GetActorInventory().MatchesSnapshot(acMessage.CurrentInventory))
+                pActor->SetActorInventory(acMessage.CurrentInventory);
+
+            m_lastConvergenceRevisions[cRevKey] = acMessage.Revision;
+            return;
+        }
+        return;
+    }
+
+    // Shared non-actor container (OwnershipEpoch == 0).
+    const auto revIt = m_lastConvergenceRevisions.find(cRevKey);
+    if (revIt != m_lastConvergenceRevisions.end() && acMessage.Revision < revIt->second)
+        return;
+
+    TESObjectREFR* pObject = Utils::GetByServerId<TESObjectREFR>(acMessage.ServerId);
+    if (!pObject || Cast<Actor>(pObject))
+        return;
+
+    Inventory current = pObject->GetInventory();
+    if (!current.MatchesSnapshot(acMessage.CurrentInventory))
+    {
+        ScopedInventoryOverride _;
+        if (current.ContainsQuestItems())
+            pObject->SetInventoryRetainingQuestItems(current, acMessage.CurrentInventory);
+        else
+            pObject->SetInventory(acMessage.CurrentInventory);
+    }
+    m_lastConvergenceRevisions[cRevKey] = acMessage.Revision;
 }
 
 void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEvent) noexcept
