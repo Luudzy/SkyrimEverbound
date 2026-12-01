@@ -1,4 +1,5 @@
 #include "Forms/TESObjectCELL.h"
+#include <EngineBridge/ActorBindingTracker.h>
 #include <LifecycleRecorder.h>
 #include "Forms/TESWorldSpace.h"
 #include "Services/PapyrusService.h"
@@ -165,7 +166,8 @@ void LogActorLifecycle(const char* apEvent, const uint32_t aFormId, const uint32
                 break;
             }
         }
-        Lifecycle::Recorder::Get().Record(event, Lifecycle::Phase::Point, aServerId, aFormId, aEpoch, aOwnerId);
+        const uint32_t cBindingGen = aServerId != kLifecycleUnknown ? World::Get().GetActorBindings().GetGeneration(aServerId) : 0u;
+        Lifecycle::Recorder::Get().Record(event, Lifecycle::Phase::Point, aServerId, aFormId, aEpoch, aOwnerId, 0, cBindingGen);
     }
 }
 } // namespace

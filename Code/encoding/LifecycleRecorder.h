@@ -7,7 +7,7 @@
 //  - Storage is allocated by Configure() at startup, outside the crash path.
 //  - Readers and writers try to claim a slot once. A crash can leave a slot claimed, so readers skip it.
 //  - DumpToFile() uses stack storage and Win32 file APIs. File I/O can still block.
-// Binding generation: reserved field, 0 until the client defines a per-binding generation (see the ledger).
+// Binding generation: populated from ActorBindings::Registry for tracked actors (0 when unknown/untracked).
 
 #include <atomic>
 #include <chrono>
@@ -366,16 +366,17 @@ class Recorder
 class NativeScope
 {
   public:
-    NativeScope(const Operation aOperation, const uint32_t aServerId, const uint32_t aFormId, const uint32_t aEpoch = 0) noexcept
+    NativeScope(const Operation aOperation, const uint32_t aServerId, const uint32_t aFormId, const uint32_t aEpoch = 0, const uint32_t aBindingGeneration = 0) noexcept
         : m_operation(static_cast<uint32_t>(aOperation))
         , m_serverId(aServerId)
         , m_formId(aFormId)
         , m_epoch(aEpoch)
+        , m_bindingGeneration(aBindingGeneration)
     {
-        Recorder::Get().Record(Event::NativeOperation, Phase::Enter, m_serverId, m_formId, m_epoch, m_operation);
+        Recorder::Get().Record(Event::NativeOperation, Phase::Enter, m_serverId, m_formId, m_epoch, m_operation, 0, m_bindingGeneration);
     }
 
-    ~NativeScope() { Recorder::Get().Record(Event::NativeOperation, Phase::Exit, m_serverId, m_formId, m_epoch, m_operation); }
+    ~NativeScope() { Recorder::Get().Record(Event::NativeOperation, Phase::Exit, m_serverId, m_formId, m_epoch, m_operation, 0, m_bindingGeneration); }
 
     NativeScope(const NativeScope&) = delete;
     NativeScope& operator=(const NativeScope&) = delete;
@@ -385,5 +386,6 @@ class NativeScope
     uint32_t m_serverId;
     uint32_t m_formId;
     uint32_t m_epoch;
+    uint32_t m_bindingGeneration;
 };
 } // namespace Lifecycle

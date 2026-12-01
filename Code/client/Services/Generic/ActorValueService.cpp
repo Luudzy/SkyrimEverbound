@@ -1,6 +1,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Services/ActorValueService.h>
+#include <EngineBridge/ActorBindingTracker.h>
 #include <LifecycleRecorder.h>
 #include <World.h>
 #include <Forms/ActorValueInfo.h>
@@ -400,28 +401,18 @@ void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessa
         spdlog::info(
             "Dropped death state {} for server id {:X} at epoch {}, entity found: {}, has form id: {}, waiting for 3D: {}", acMessage.IsDead, acMessage.Id, acMessage.OwnershipEpoch,
             cEntity.has_value(), cEntity && m_world.all_of<FormIdComponent>(*cEntity), cEntity && m_world.all_of<WaitingFor3D>(*cEntity));
+        Lifecycle::Recorder::Get().Record(
+            Lifecycle::Event::PendingCancelled, Lifecycle::Phase::Point, acMessage.Id, Lifecycle::kUnknown, acMessage.OwnershipEpoch,
+            static_cast<uint32_t>(acMessage.IsDead ? Lifecycle::Operation::Kill : Lifecycle::Operation::Resurrect),
+            static_cast<uint32_t>(cEntity ? ActorBindings::Verdict::StaleEpoch : ActorBindings::Verdict::UnknownEntity),
+            m_world.GetActorBindings().GetGeneration(acMessage.Id));
         return;
     }
 
-    auto& formIdComponent = view.get<FormIdComponent>(*it);
-    Actor* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-
-    if (!pActor)
-        return;
-
-    ActorExtension* pExtension = pActor->GetExtension();
-    // Players should never be killed
-    if (pExtension->IsPlayer())
-        return;
-
-    if (pActor->IsDead() != acMessage.IsDead)
-    {
-        spdlog::info("Applying death state {} to remote actor {:X}, server id: {:X}, position: ({:.0f}, {:.0f}, {:.0f})", acMessage.IsDead, pActor->formID, acMessage.Id,
-                     pActor->position.x, pActor->position.y, pActor->position.z);
-        Lifecycle::Recorder::Get().Record(Lifecycle::Event::DeathState, Lifecycle::Phase::Point, acMessage.Id, pActor->formID, 0, acMessage.IsDead ? 1u : 0u, 1);
+    m_world.GetActorBindings().ExecuteRemoteDeathState(
+        acMessage.Id, acMessage.OwnershipEpoch, acMessage.IsDead,
+        [isDead = acMessage.IsDead](Actor* apActor)
         {
-            Lifecycle::NativeScope scope(acMessage.IsDead ? Lifecycle::Operation::Kill : Lifecycle::Operation::Resurrect, acMessage.Id, pActor->formID);
-            acMessage.IsDead ? pActor->Kill() : pActor->Respawn();
-        }
-    }
+            isDead ? apActor->Kill() : apActor->Respawn();
+        });
 }

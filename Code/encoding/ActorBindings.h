@@ -160,6 +160,40 @@ class Registry
         return Prerequisites(aOperation) & ~have;
     }
 
+    // Synchronizes a server entity binding from ECS state: same FormId preserves BindingGeneration and only updates epoch;
+    // a new or changed FormId mints a new BindingGeneration; zero FormId or epoch invalidates the binding.
+    uint32_t SyncBinding(const uint32_t aEntityId, const uint32_t aFormId, const uint32_t aOwnershipEpoch) noexcept
+    {
+        if (aFormId == 0 || aOwnershipEpoch == 0)
+        {
+            Invalidate(aEntityId);
+            return 0;
+        }
+
+        const auto it = m_bindings.find(aEntityId);
+        if (it != m_bindings.end() && it->second.FormId == aFormId)
+        {
+            it->second.OwnershipEpoch = aOwnershipEpoch;
+            return it->second.Generation;
+        }
+
+        return Bind(aEntityId, aFormId, aOwnershipEpoch);
+    }
+
+    std::optional<uint32_t> FormIdFor(const uint32_t aEntityId) const noexcept
+    {
+        const auto it = m_bindings.find(aEntityId);
+        if (it == m_bindings.end())
+            return std::nullopt;
+        return it->second.FormId;
+    }
+
+    uint32_t GenerationFor(const uint32_t aEntityId) const noexcept
+    {
+        const auto it = m_bindings.find(aEntityId);
+        return it == m_bindings.end() ? 0u : it->second.Generation;
+    }
+
     size_t Size() const noexcept { return m_bindings.size(); }
 
   private:

@@ -15,6 +15,7 @@
 
 namespace EngineBridge
 {
+class ActorBindingTracker;
 class EquipmentDispatch;
 }
 
@@ -28,6 +29,7 @@ struct World : entt::registry
     RunnerService& GetRunner() noexcept;
     TransportService& GetTransport() noexcept;
     ModSystem& GetModSystem() noexcept;
+    EngineBridge::ActorBindingTracker& GetActorBindings() noexcept { return *m_actorBindings; }
     EngineBridge::EquipmentDispatch* GetEquipmentDispatch() noexcept { return m_equipmentDispatch.get(); }
 
     PartyService& GetPartyService() noexcept { return ctx().at<PartyService>(); }
@@ -57,6 +59,7 @@ private:
     TransportService m_transport;
     ModSystem m_modSystem;
     ServerSettings m_serverSettings{};
+    std::unique_ptr<EngineBridge::ActorBindingTracker> m_actorBindings;
     std::unique_ptr<EngineBridge::EquipmentDispatch> m_equipmentDispatch;
 
     std::chrono::high_resolution_clock::time_point m_lastFrameTime;

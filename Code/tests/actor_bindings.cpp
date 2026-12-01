@@ -109,3 +109,29 @@ TEST_CASE("bindings: revalidation after a reentrant native call catches destruct
     registry.Invalidate(8);                                                    // the call re-entered and removed the actor
     CHECK(registry.Validate(ticket, Operation::ForceAction) == Verdict::UnknownEntity); // after the native call
 }
+
+TEST_CASE("bindings: SyncBinding preserves generation across epoch updates and mints a new one on form change", "[actor.bindings]")
+{
+    Registry registry;
+    const uint32_t gen1 = registry.SyncBinding(42, 0x100, 1);
+    REQUIRE(gen1 > 0);
+    CHECK(registry.FormIdFor(42) == std::optional<uint32_t>{0x100});
+    CHECK(registry.GenerationFor(42) == gen1);
+
+    const auto ticket1 = *registry.Capture(42);
+    // Epoch change for the same form keeps the generation but invalidates old-epoch tickets.
+    const uint32_t gen2 = registry.SyncBinding(42, 0x100, 2);
+    CHECK(gen2 == gen1);
+    CHECK(registry.Validate(ticket1, Operation::ApplyDeathState) == Verdict::StaleEpoch);
+    CHECK(registry.Validate(*registry.Capture(42), Operation::ApplyDeathState) == Verdict::Ok);
+
+    // Rebinding to a new local form mints a new generation.
+    const uint32_t gen3 = registry.SyncBinding(42, 0x200, 2);
+    CHECK(gen3 != gen1);
+    CHECK(registry.FormIdFor(42) == std::optional<uint32_t>{0x200});
+
+    // Zero form or zero epoch invalidates the binding.
+    CHECK(registry.SyncBinding(42, 0, 2) == 0);
+    CHECK(registry.FormIdFor(42) == std::nullopt);
+    CHECK(registry.GenerationFor(42) == 0);
+}

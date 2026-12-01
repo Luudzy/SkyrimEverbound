@@ -168,6 +168,25 @@ TEST_CASE("flight recorder: the crash dump file is readable and complete", "[lif
 }
 #endif
 
+TEST_CASE("flight recorder: NativeScope carries ownership epoch and binding generation on Enter and Exit", "[lifecycle.recorder]")
+{
+    Recorder::Get().Configure(true, 64);
+    {
+        NativeScope scope(Operation::Kill, 0x200028, 0x5A6CA, 3, 7);
+    }
+
+    Payload out[4]{};
+    const size_t n = Recorder::Get().Snapshot(out, 4);
+    REQUIRE(n == 2);
+    CHECK(out[0].Type == static_cast<uint16_t>(Event::NativeOperation));
+    CHECK(out[0].Phase == static_cast<uint16_t>(Phase::Enter));
+    CHECK(out[0].OwnershipEpoch == 3);
+    CHECK(out[0].BindingGeneration == 7);
+    CHECK(out[1].Phase == static_cast<uint16_t>(Phase::Exit));
+    CHECK(out[1].OwnershipEpoch == 3);
+    CHECK(out[1].BindingGeneration == 7);
+}
+
 TEST_CASE("flight recorder: overhead is small enough to leave enabled", "[lifecycle.recorder][.overhead]")
 {
     constexpr uint32_t kIterations = 2000000;

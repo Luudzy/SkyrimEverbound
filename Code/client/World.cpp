@@ -4,6 +4,7 @@
 
 #include <atomic>
 
+#include <EngineBridge/ActorBindingTracker.h>
 #include <EngineBridge/EquipmentDispatch.h>
 
 #include <Services/DiscoveryService.h>
@@ -87,6 +88,7 @@ World::World()
     , m_modSystem(m_dispatcher)
     , m_lastFrameTime{std::chrono::high_resolution_clock::now()}
 {
+    m_actorBindings = std::make_unique<EngineBridge::ActorBindingTracker>(*this, m_dispatcher);
     if (EngineBridge::EquipmentDispatch::IsEnabled())
         m_equipmentDispatch = std::make_unique<EngineBridge::EquipmentDispatch>(*this);
 
@@ -119,6 +121,7 @@ World::~World()
 {
     m_runner.Shutdown();
     m_equipmentDispatch.reset();
+    m_actorBindings.reset();
 }
 
 void World::Update() noexcept
