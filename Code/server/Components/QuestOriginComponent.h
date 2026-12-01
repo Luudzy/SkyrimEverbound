@@ -28,5 +28,5 @@ struct QuestOriginComponent
     uint32_t Generation; // creation generation within an instance (bumped when a dead alias actor is legitimately respawned)
     uint32_t RegistrantId;       // player that registered this generation's local actor (0 = unknown)
     uint32_t RegistrantLocalRef; // that player's local reference id, only meaningful together with RegistrantId
-    uint32_t PartyId = 0xFFFFFFFFu; // party that runs this quest instance (kNoParty until the registrant is in one)
+    uint32_t PartyId = 0xFFFFFFFFu; // fixed at creation; kNoParty means the registrant session runs it solo
 };

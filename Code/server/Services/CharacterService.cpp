@@ -255,7 +255,7 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
         }
         else
         {
-            const uint32_t instance = m_world.GetQuestService().GetQuestInstance(message.QuestId);
+            const uint32_t instance = m_world.GetQuestService().GetMq104Instance(*acMessage.pPlayer);
             const uint32_t registrantParty = acMessage.pPlayer->GetParty().JoinedPartyId.value_or(QuestEntityRegistry::kNoParty);
             const auto questView = m_world.view<QuestOriginComponent, CharacterComponent, OwnerComponent, CellIdComponent, MovementComponent, InventoryComponent, ActorValuesComponent>();
             const auto canonical = std::find_if(
@@ -264,7 +264,7 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                 {
                     const auto& origin = questView.get<QuestOriginComponent>(entity);
                     return origin.QuestId == message.QuestId && origin.AliasId == message.QuestAliasId && origin.Instance == instance &&
-                           QuestEntityRegistry::SamePartyScope(origin.PartyId, registrantParty);
+                           QuestEntityRegistry::SameNarrativeScope(origin.PartyId, registrantParty, origin.RegistrantId == acMessage.pPlayer->GetId());
                 });
 
             if (canonical != std::end(questView))
@@ -288,8 +288,6 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                 const auto outcome = QuestEntityRegistry::ClassifyRegistration(
                     {character.IsDead(), message.CurrentActorData.IsDead, sameRegistrant, sameRegistrant && origin.RegistrantLocalRef == refId.BaseId,
                      sameOwner, narrativeAuthority});
-                if (origin.PartyId == QuestEntityRegistry::kNoParty)
-                    origin.PartyId = registrantParty;
 
                 if (outcome == QuestEntityRegistry::RegistrationOutcome::StaleLiveReport)
                     spdlog::debug("Quest alias {} ({}): entity {:X} is dead but the same reference {:X} reports alive; keeping the corpse, not a respawn", pAlias->Name, pAlias->AliasId, World::ToInteger(cEntity), refId.BaseId);
@@ -879,7 +877,7 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
 
         if (message.QuestId != GameId{} && QuestEntityRegistry::FindPilotAlias(message.QuestId, message.QuestAliasId))
         {
-            m_world.emplace<QuestOriginComponent>(cEntity, message.QuestId, message.QuestAliasId, m_world.GetQuestService().GetQuestInstance(message.QuestId), aQuestGeneration, acMessage.pPlayer->GetId(), gameId.BaseId).PartyId =
+            m_world.emplace<QuestOriginComponent>(cEntity, message.QuestId, message.QuestAliasId, m_world.GetQuestService().GetMq104Instance(*acMessage.pPlayer), aQuestGeneration, acMessage.pPlayer->GetId(), gameId.BaseId).PartyId =
                 acMessage.pPlayer->GetParty().JoinedPartyId.value_or(QuestEntityRegistry::kNoParty);
             spdlog::debug("Entity {:X} is canonical for quest {:x}:{:x} alias {} (generation {})", World::ToInteger(cEntity), message.QuestId.ModId, message.QuestId.BaseId, message.QuestAliasId, aQuestGeneration);
         }

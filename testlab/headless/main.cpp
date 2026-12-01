@@ -243,6 +243,18 @@ public:
         if (parts.size() >= 5)
             m_qerQuest = static_cast<uint32_t>(std::stoul(parts[4], nullptr, 16));
     }
+    void RegisterQerActor()
+    {
+        m_sentAssign = true;
+        ParseQerMode();
+        const bool deadFirst = QerKind() == "respawn" || QerKind() == "stale";
+        std::cout << "[client] QER register alias=" << m_qerAlias << " ref=" << std::hex << m_qerRef << " base=" << m_qerBase
+                  << std::dec << " kind=" << QerKind() << '\n' << std::flush;
+        if (QerKind() == "scope-hold")
+            SendQuestState(RequestQuestUpdate::Started);
+        SendMsg(MakeQerRequest(501, deadFirst));
+    }
+
     AssignCharacterRequest MakeQerRequest(uint32_t cookie, bool dead)
     {
         auto req = MakeDynamicAssignRequest(cookie, m_qerRef, m_qerBase);
@@ -490,11 +502,10 @@ public:
 
             if (IsQerMode() && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
-                m_sentAssign = true;
-                ParseQerMode();
-                const bool deadFirst = QerKind() == "respawn" || QerKind() == "stale";
-                std::cout << "[client] QER register alias=" << m_qerAlias << " ref=" << std::hex << m_qerRef << " base=" << m_qerBase << std::dec << " kind=" << QerKind() << "\n" << std::flush;
-                SendMsg(MakeQerRequest(501, deadFirst));
+                if (QerKind() == "party-hold")
+                    SendMsg(PartyCreateRequest{});
+                else if (QerKind() != "party-reg")
+                    RegisterQerActor();
             }
 
             if ((m_mode == "dup-assign-dynamic" || m_mode == "dyn-diff-base" || m_mode == "dyn-register-once") &&
@@ -585,6 +596,18 @@ public:
                 std::cout << "[client] Sending AssignCharacterRequest (inv-order NPC 0:55004, gold=100)\n" << std::flush;
                 SendMsg(req);
             }
+            return;
+        }
+
+        if (opcode == kNotifyPartyJoined && IsQerMode() && !m_sentAssign)
+        {
+            RegisterQerActor();
+            return;
+        }
+
+        if (opcode == kNotifyPlayerLeft && IsQerMode() && QerKind() == "scope-hold" && m_assignResponses.size() == 1)
+        {
+            SendMsg(MakeQerRequest(502, false));
             return;
         }
 
@@ -1138,8 +1161,8 @@ int main(int argc, char** argv)
         if (mode.rfind("qer-", 0) == 0)
         {
             const std::string kind = mode.substr(4, mode.find(':') - 4);
-            const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale") ? 2 : 1);
-            if (kind != "hold" && client.m_assignResponses.size() >= expected)
+            const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale" || kind == "scope-hold") ? 2 : 1);
+            if (kind != "hold" && kind != "party-hold" && client.m_assignResponses.size() >= expected)
             {
                 if (client.m_actionTime.time_since_epoch().count() == 0)
                     client.m_actionTime = now;
@@ -1211,7 +1234,7 @@ int main(int argc, char** argv)
     if (mode.rfind("qer-", 0) == 0)
     {
         const std::string kind = mode.substr(4, mode.find(':') - 4);
-        const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale") ? 2 : 1);
+        const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale" || kind == "scope-hold") ? 2 : 1);
         return (client.m_gotAuthResponse && client.m_assignResponses.size() >= expected) ? 0 : 1;
     }
 

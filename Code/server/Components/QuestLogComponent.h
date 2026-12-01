@@ -5,8 +5,10 @@
 #endif
 
 #include <Structs/QuestLog.h>
+#include <QuestEntityRegistry.h>
 
 struct QuestLogComponent
 {
     QuestLog QuestContent;
+    QuestEntityRegistry::QuestRun SoloMq104Run;
 };

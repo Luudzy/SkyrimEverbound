@@ -27,12 +27,16 @@ QuestService::QuestService(World& aWorld, entt::dispatcher& aDispatcher)
     m_questUpdateConnection = aDispatcher.sink<PacketEvent<RequestQuestUpdate>>().connect<&QuestService::OnQuestChanges>(this);
 }
 
-uint32_t QuestService::GetQuestInstance(const GameId& aQuestId) const noexcept
+uint32_t QuestService::GetMq104Instance(const Player& acPlayer) const noexcept
 {
-    const auto it = m_questRuns.find({aQuestId.ModId, aQuestId.BaseId});
-    if (it == m_questRuns.end())
-        return 1u;
-    return it->second.Running ? it->second.Instance : it->second.Instance + 1u;
+    const auto& partyId = acPlayer.GetParty().JoinedPartyId;
+    if (partyId)
+    {
+        if (const auto* pParty = m_world.GetPartyService().GetById(*partyId))
+            return pParty->Mq104Run.GetCurrentOrPendingInstance();
+    }
+
+    return acPlayer.GetQuestLogComponent().SoloMq104Run.GetCurrentOrPendingInstance();
 }
 
 void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessage) noexcept
@@ -50,23 +54,20 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         return;
     }
 
+    auto& questComponent = pPlayer->GetQuestLogComponent();
+    PartyService::Party* pParty = m_world.GetPartyService().GetPlayerParty(pPlayer);
     if (message.Id == GameId{0, QuestEntityRegistry::kMq104QuestFormId})
     {
-        // Quest execution instance: a start while the quest was not running opens a new run; a stop closes it.
-        if (message.Status == RequestQuestUpdate::Started)
+        auto& run = pParty ? pParty->Mq104Run : questComponent.SoloMq104Run;
+        if (message.Status == RequestQuestUpdate::Started && !run.Running)
         {
-            auto& run = m_questRuns[{message.Id.ModId, message.Id.BaseId}];
-            if (!run.Running)
-            {
-                ++run.Instance;
-                run.Running = true;
-            }
+            ++run.Instance;
+            run.Running = true;
         }
         else if (message.Status == RequestQuestUpdate::Stopped)
-            m_questRuns[{message.Id.ModId, message.Id.BaseId}].Running = false;
+            run.Running = false;
     }
 
-    auto& questComponent = pPlayer->GetQuestLogComponent();
     auto& entries = questComponent.QuestContent.Entries;
 
     auto questIt = std::find_if(entries.begin(), entries.end(), [&message](const auto& e) { return e.Id == message.Id; });
@@ -131,7 +132,6 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     }
 
     const auto& partyComponent = acMessage.pPlayer->GetParty();
-    PartyService::Party* pParty = m_world.GetPartyService().GetPlayerParty(pPlayer);
     if (!pParty)
         return;
 

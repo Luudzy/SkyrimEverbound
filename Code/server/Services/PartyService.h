@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Events/PacketEvent.h>
+#include <QuestEntityRegistry.h>
 
 struct World;
 struct UpdateEvent;
@@ -26,6 +27,7 @@ struct PartyService
         GameId CachedWeather{};
         // Stages each quest reached since it started, as relayed to the party
         Map<GameId, TiltedPhoques::Set<uint16_t>> QuestStages{};
+        QuestEntityRegistry::QuestRun Mq104Run;
     };
 
     PartyService(World& aWorld, entt::dispatcher& aDispatcher) noexcept;

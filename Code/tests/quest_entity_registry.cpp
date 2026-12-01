@@ -152,11 +152,11 @@ TEST_CASE("QER registration: the narrative authority may replace a dead alias ac
 TEST_CASE("QER registration: independent parties never share canonical actors", "[qer.decision]")
 {
     using QuestEntityRegistry::kNoParty;
-    using QuestEntityRegistry::SamePartyScope;
-    CHECK(SamePartyScope(3, 3));
-    CHECK_FALSE(SamePartyScope(3, 4));
-    // A quest registered before the group formed still maps to one entity.
-    CHECK(SamePartyScope(kNoParty, 4));
-    CHECK(SamePartyScope(3, kNoParty));
-    CHECK(SamePartyScope(kNoParty, kNoParty));
+    using QuestEntityRegistry::SameNarrativeScope;
+    CHECK(SameNarrativeScope(3, 3, false));
+    CHECK_FALSE(SameNarrativeScope(3, 4, true));
+    CHECK_FALSE(SameNarrativeScope(kNoParty, 4, true));
+    CHECK_FALSE(SameNarrativeScope(3, kNoParty, true));
+    CHECK_FALSE(SameNarrativeScope(kNoParty, kNoParty, false));
+    CHECK(SameNarrativeScope(kNoParty, kNoParty, true));
 }

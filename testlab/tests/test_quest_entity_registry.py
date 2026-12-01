@@ -30,7 +30,7 @@ def _responses(out):
 def qer_server(run_dir):
     if not HEADLESS.exists():
         pytest.skip("BLOCKED: headless client not built (xmake -P testlab/headless)")
-    srv = DedicatedServer(run_dir / "server-qer", extra={"General": {"sLogLevel": "debug"}})
+    srv = DedicatedServer(run_dir / "server-qer", extra={"General": {"sLogLevel": "debug"}, "Gameplay": {"bAutoPartyJoin": "true"}})
     srv.password = ""
     srv.start()
     yield srv
@@ -53,9 +53,9 @@ def _finish(p):
 
 
 @pytest.mark.server
-def test_same_alias_on_two_clients_is_one_entity(qer_server, report):
-    a = _hold(qer_server.port, "qer-hold:25:ef0:a27cc")
-    b = _run(qer_server.port, "qer-reg:25:123:a27cc")
+def test_same_alias_on_two_party_members_is_one_entity(qer_server, report):
+    a = _hold(qer_server.port, "qer-party-hold:25:ef0:a27cc")
+    b = _run(qer_server.port, "qer-party-reg:25:123:a27cc")
     out_a = _finish(a)
     ra, rb = _responses(out_a), _responses(b.stdout)
     time.sleep(2.5)
@@ -150,3 +150,21 @@ def test_reconnect_after_entity_removal_creates_a_fresh_owner(qer_server, report
     passed = len(r1) == 1 and len(r2) == 1 and r1[0][3] == 1 and r2[0][3] == 1
     report.add("QER-reconnect", "PASS" if passed else "FAIL", {"first": r1, "second": r2}, "after the only owner left, a reconnect registers as owner again")
     assert passed, (r1, r2)
+
+
+@pytest.mark.server
+def test_independent_quest_restart_does_not_change_another_solo_run(qer_server, report):
+    a = _hold(qer_server.port, "qer-scope-hold:25:ef0:a27cc")
+    try:
+        b = _run(qer_server.port, "qer-restart:25:123:a27cc")
+    finally:
+        out_a = _finish(a)
+    a_responses, b_responses = _responses(out_a), _responses(b.stdout)
+    a_ids = [r[1] for r in a_responses]
+    b_ids = [r[1] for r in b_responses]
+    passed = (b.returncode == 0 and len(a_ids) == 2 and len(b_ids) == 3 and
+              a_ids[0] == a_ids[1] and b_ids[0] == b_ids[1] != b_ids[2] and
+              not set(a_ids).intersection(b_ids) and all(r[3] for r in a_responses + b_responses))
+    report.add("QER-independent-solo-runs", "PASS" if passed else "FAIL",
+               {"a": a_responses, "b": b_responses}, "Solo runs have separate actors and start/stop state")
+    assert passed, (out_a, b.stdout)

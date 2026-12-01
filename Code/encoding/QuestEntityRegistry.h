@@ -62,12 +62,19 @@ inline const PilotAlias* FindPilotAlias(const GameId& aQuestId, const uint32_t a
 
 inline constexpr uint32_t kNoParty = 0xFFFFFFFFu;
 
-// Two parties running the same quest never share canonical actors. A registrant or entity not yet in a party matches any
-// party, so a quest registered just before the group forms still maps to one entity.
-inline constexpr bool SamePartyScope(const uint32_t aCanonicalParty, const uint32_t aRegistrantParty) noexcept
+// Parties share their run; ungrouped registrations are private to a player session.
+inline constexpr bool SameNarrativeScope(uint32_t aCanonicalParty, uint32_t aRegistrantParty, bool aSameRegistrant) noexcept
 {
-    return aCanonicalParty == kNoParty || aRegistrantParty == kNoParty || aCanonicalParty == aRegistrantParty;
+    return aCanonicalParty == aRegistrantParty && (aCanonicalParty != kNoParty || aSameRegistrant);
 }
+
+struct QuestRun
+{
+    uint32_t Instance{};
+    bool Running{};
+
+    [[nodiscard]] uint32_t GetCurrentOrPendingInstance() const noexcept { return Running ? Instance : Instance + 1u; }
+};
 
 enum class RegistrationOutcome
 {
