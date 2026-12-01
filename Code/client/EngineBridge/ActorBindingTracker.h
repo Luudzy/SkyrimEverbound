@@ -1,9 +1,12 @@
 #pragma once
 
+#include "ActorBindingSync.h"
 #include <ActorBindings.h>
+#include <Components/FormIdComponent.h>
+#include <Components/LocalComponent.h>
+#include <Components/RemoteComponent.h>
 #include <cstdint>
 #include <functional>
-#include <unordered_map>
 
 struct World;
 struct Actor;
@@ -39,24 +42,12 @@ public:
 private:
     void OnSessionReset(const ConnectedEvent&) noexcept;
     void OnSessionDisconnected(const DisconnectedEvent&) noexcept;
-    void OnBindingChanged(entt::registry& aRegistry, entt::entity aEntity) noexcept;
-    void OnBindingRemoved(entt::registry& aRegistry, entt::entity aEntity) noexcept;
-    void SyncEntity(entt::registry& aRegistry, entt::entity aEntity) noexcept;
 
     World& m_world;
     ActorBindings::Registry m_registry;
-    std::unordered_map<uint32_t, uint32_t> m_entityToServerId;
+    EcsBindingSync<FormIdComponent, LocalComponent, RemoteComponent> m_sync;
 
     entt::scoped_connection m_connectedConnection;
     entt::scoped_connection m_disconnectedConnection;
-    entt::scoped_connection m_formAdded;
-    entt::scoped_connection m_formUpdated;
-    entt::scoped_connection m_formRemoved;
-    entt::scoped_connection m_localAdded;
-    entt::scoped_connection m_localUpdated;
-    entt::scoped_connection m_localRemoved;
-    entt::scoped_connection m_remoteAdded;
-    entt::scoped_connection m_remoteUpdated;
-    entt::scoped_connection m_remoteRemoved;
 };
 } // namespace EngineBridge

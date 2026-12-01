@@ -918,20 +918,26 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
             m_world.remove<LocalAnimationComponent, LocalComponent>(cEntity);
             if (m_world.all_of<RemoteComponent>(cEntity))
             {
-                auto& remote = m_world.get<RemoteComponent>(cEntity);
-                if (remote.OwnershipEpoch != acMessage.OwnershipEpoch)
+                bool epochChanged = false;
+                m_world.patch<RemoteComponent>(cEntity, [&](RemoteComponent& aRemote) {
+                    if (aRemote.OwnershipEpoch != acMessage.OwnershipEpoch)
+                    {
+                        epochChanged = true;
+                        aRemote.EquipmentRecoveryEpoch = 0;
+                        aRemote.EquipmentRecoveryCookie = 0;
+                        aRemote.EquipmentRecoveryAttempts = 0;
+                        aRemote.EquipmentRecoveryDeadline = {};
+                    }
+                    aRemote.OwnershipEpoch = acMessage.OwnershipEpoch;
+                });
+                if (epochChanged)
                 {
-                    remote.EquipmentRecoveryEpoch = 0;
-                    remote.EquipmentRecoveryCookie = 0;
-                    remote.EquipmentRecoveryAttempts = 0;
-                    remote.EquipmentRecoveryDeadline = {};
                     if (const auto* pOldInterpolation = m_world.try_get<InterpolationComponent>(cEntity))
                     {
                         const glm::vec3 cPosition = pOldInterpolation->Position;
                         InterpolationSystem::Setup(m_world, cEntity).Position = cPosition;
                     }
                 }
-                remote.OwnershipEpoch = acMessage.OwnershipEpoch;
             }
             else if (cachedRefId != 0)
                 m_world.emplace<RemoteComponent>(cEntity, acMessage.ServerId, cachedRefId, acMessage.OwnershipEpoch);
@@ -983,21 +989,28 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         if (!m_world.all_of<RemoteAnimationComponent>(cEntity))
             AnimationSystem::Setup(m_world, cEntity);
     }
-    else if (auto* pRemoteComponent = m_world.try_get<RemoteComponent>(cEntity))
+    else if (m_world.all_of<RemoteComponent>(cEntity))
     {
-        if (pRemoteComponent->OwnershipEpoch != acMessage.OwnershipEpoch)
+        bool epochChanged = false;
+        m_world.patch<RemoteComponent>(cEntity, [&](RemoteComponent& aRemote) {
+            if (aRemote.OwnershipEpoch != acMessage.OwnershipEpoch)
+            {
+                epochChanged = true;
+                aRemote.EquipmentRecoveryEpoch = 0;
+                aRemote.EquipmentRecoveryCookie = 0;
+                aRemote.EquipmentRecoveryAttempts = 0;
+                aRemote.EquipmentRecoveryDeadline = {};
+            }
+            aRemote.OwnershipEpoch = acMessage.OwnershipEpoch;
+        });
+        if (epochChanged)
         {
-            pRemoteComponent->EquipmentRecoveryEpoch = 0;
-            pRemoteComponent->EquipmentRecoveryCookie = 0;
-            pRemoteComponent->EquipmentRecoveryAttempts = 0;
-            pRemoteComponent->EquipmentRecoveryDeadline = {};
             if (const auto* pOldInterpolation = m_world.try_get<InterpolationComponent>(cEntity))
             {
                 const glm::vec3 cPosition = pOldInterpolation->Position;
                 InterpolationSystem::Setup(m_world, cEntity).Position = cPosition;
             }
         }
-        pRemoteComponent->OwnershipEpoch = acMessage.OwnershipEpoch;
     }
 
     ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, acMessage.CurrentActorData, pActor && pActor->GetNiNode(), false);

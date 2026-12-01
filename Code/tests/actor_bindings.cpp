@@ -2,8 +2,32 @@
 #include <catch2/catch.hpp>
 
 #include <ActorBindings.h>
+#include "../client/EngineBridge/ActorBindingSync.h"
 
 using namespace ActorBindings;
+
+namespace
+{
+struct TestFormIdComponent
+{
+    uint32_t Id = 0;
+};
+
+struct TestLocalComponent
+{
+    uint32_t Id = 0;
+    uint32_t OwnershipEpoch = 0;
+};
+
+struct TestRemoteComponent
+{
+    uint32_t Id = 0;
+    uint32_t CachedRefId = 0;
+    uint32_t OwnershipEpoch = 0;
+};
+
+using TestSync = EngineBridge::EcsBindingSync<TestFormIdComponent, TestLocalComponent, TestRemoteComponent>;
+} // namespace
 
 TEST_CASE("bindings: a captured ticket validates while nothing changed", "[actor.bindings]")
 {
@@ -134,4 +158,89 @@ TEST_CASE("bindings: SyncBinding preserves generation across epoch updates and m
     CHECK(registry.SyncBinding(42, 0, 2) == 0);
     CHECK(registry.FormIdFor(42) == std::nullopt);
     CHECK(registry.GenerationFor(42) == 0);
+}
+
+TEST_CASE("bindings: EcsBindingSync invalidates on EnTT on_destroy before pool erasure", "[actor.bindings]")
+{
+    entt::registry ecs;
+    Registry bindings;
+    TestSync sync(ecs, bindings);
+
+    const auto e1 = ecs.create();
+    ecs.emplace<TestFormIdComponent>(e1, 0x101u);
+    ecs.emplace<TestRemoteComponent>(e1, 10u, 0x101u, 1u);
+
+    const auto ticket1 = bindings.Capture(10u);
+    REQUIRE(ticket1.has_value());
+    CHECK(bindings.FormIdFor(10u) == std::optional<uint32_t>{0x101u});
+
+    // Removing FormIdComponent fires on_destroy while FormIdComponent is still in its pool.
+    ecs.remove<TestFormIdComponent>(e1);
+    CHECK(bindings.Capture(10u) == std::nullopt);
+    CHECK(bindings.Validate(*ticket1, Operation::ApplyDeathState) == Verdict::UnknownEntity);
+
+    // Re-adding FormIdComponent rebinds with a new generation.
+    ecs.emplace<TestFormIdComponent>(e1, 0x101u);
+    const auto ticket2 = bindings.Capture(10u);
+    REQUIRE(ticket2.has_value());
+    CHECK(ticket2->BindingGeneration != ticket1->BindingGeneration);
+
+    // Removing RemoteComponent invalidates immediately during on_destroy.
+    ecs.remove<TestRemoteComponent>(e1);
+    CHECK(bindings.Capture(10u) == std::nullopt);
+    CHECK(bindings.Validate(*ticket2, Operation::ApplyDeathState) == Verdict::UnknownEntity);
+
+    // Destroying an entity with both FormIdComponent and LocalComponent invalidates cleanly.
+    ecs.emplace<TestLocalComponent>(e1, 10u, 2u);
+    const auto ticket3 = bindings.Capture(10u);
+    REQUIRE(ticket3.has_value());
+    ecs.destroy(e1);
+    CHECK(bindings.Capture(10u) == std::nullopt);
+    CHECK(bindings.Validate(*ticket3, Operation::ApplyDeathState) == Verdict::UnknownEntity);
+}
+
+TEST_CASE("bindings: EcsBindingSync tracks patch epoch updates, dual-component handoffs, and entity replacement", "[actor.bindings]")
+{
+    entt::registry ecs;
+    Registry bindings;
+    TestSync sync(ecs, bindings);
+
+    const auto e1 = ecs.create();
+    ecs.emplace<TestFormIdComponent>(e1, 0x200u);
+    ecs.emplace<TestRemoteComponent>(e1, 20u, 0x200u, 1u);
+
+    const auto epoch1Ticket = bindings.Capture(20u);
+    REQUIRE(epoch1Ticket.has_value());
+
+    // Patching RemoteComponent::OwnershipEpoch triggers on_update and invalidates old-epoch tickets.
+    ecs.patch<TestRemoteComponent>(e1, [](TestRemoteComponent& aRemote) { aRemote.OwnershipEpoch = 2u; });
+    CHECK(bindings.Validate(*epoch1Ticket, Operation::ApplyDeathState) == Verdict::StaleEpoch);
+    const auto epoch2Ticket = bindings.Capture(20u);
+    REQUIRE(epoch2Ticket.has_value());
+    CHECK(epoch2Ticket->OwnershipEpoch == 2u);
+    CHECK(epoch2Ticket->BindingGeneration == epoch1Ticket->BindingGeneration);
+
+    // Transiently holding Local + Remote, then removing Local falls back to Remote epoch instead of staying on Local.
+    ecs.emplace<TestLocalComponent>(e1, 20u, 3u);
+    CHECK(bindings.Capture(20u)->OwnershipEpoch == 3u);
+    ecs.remove<TestLocalComponent>(e1);
+    REQUIRE(bindings.Capture(20u).has_value());
+    CHECK(bindings.Capture(20u)->OwnershipEpoch == 2u);
+
+    // A newer entity taking over ServerId 20 is NOT invalidated when stale entity e1 is destroyed later.
+    const auto e2 = ecs.create();
+    ecs.emplace<TestFormIdComponent>(e2, 0x205u);
+    ecs.emplace<TestRemoteComponent>(e2, 20u, 0x205u, 4u);
+    const auto e2Ticket = bindings.Capture(20u);
+    REQUIRE(e2Ticket.has_value());
+    CHECK(bindings.FormIdFor(20u) == std::optional<uint32_t>{0x205u});
+
+    ecs.destroy(e1);
+    CHECK(bindings.Validate(*e2Ticket, Operation::ApplyDeathState) == Verdict::Ok);
+    CHECK(bindings.FormIdFor(20u) == std::optional<uint32_t>{0x205u});
+
+    // Session reset voids all tickets and clears bindings.
+    sync.ResetSession();
+    CHECK(bindings.Size() == 0);
+    CHECK(bindings.Validate(*e2Ticket, Operation::ApplyDeathState) == Verdict::StaleSession);
 }

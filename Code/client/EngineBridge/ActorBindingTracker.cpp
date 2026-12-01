@@ -16,78 +16,20 @@ namespace EngineBridge
 {
 ActorBindingTracker::ActorBindingTracker(World& aWorld, entt::dispatcher& aDispatcher) noexcept
     : m_world(aWorld)
+    , m_sync(aWorld, m_registry)
     , m_connectedConnection(aDispatcher.sink<ConnectedEvent>().connect<&ActorBindingTracker::OnSessionReset>(this))
     , m_disconnectedConnection(aDispatcher.sink<DisconnectedEvent>().connect<&ActorBindingTracker::OnSessionDisconnected>(this))
-    , m_formAdded(aWorld.on_construct<FormIdComponent>().connect<&ActorBindingTracker::OnBindingChanged>(this))
-    , m_formUpdated(aWorld.on_update<FormIdComponent>().connect<&ActorBindingTracker::OnBindingChanged>(this))
-    , m_formRemoved(aWorld.on_destroy<FormIdComponent>().connect<&ActorBindingTracker::OnBindingRemoved>(this))
-    , m_localAdded(aWorld.on_construct<LocalComponent>().connect<&ActorBindingTracker::OnBindingChanged>(this))
-    , m_localUpdated(aWorld.on_update<LocalComponent>().connect<&ActorBindingTracker::OnBindingChanged>(this))
-    , m_localRemoved(aWorld.on_destroy<LocalComponent>().connect<&ActorBindingTracker::OnBindingRemoved>(this))
-    , m_remoteAdded(aWorld.on_construct<RemoteComponent>().connect<&ActorBindingTracker::OnBindingChanged>(this))
-    , m_remoteUpdated(aWorld.on_update<RemoteComponent>().connect<&ActorBindingTracker::OnBindingChanged>(this))
-    , m_remoteRemoved(aWorld.on_destroy<RemoteComponent>().connect<&ActorBindingTracker::OnBindingRemoved>(this))
 {
 }
 
 void ActorBindingTracker::OnSessionReset(const ConnectedEvent&) noexcept
 {
-    m_registry.Reconnect();
-    m_entityToServerId.clear();
+    m_sync.ResetSession();
 }
 
 void ActorBindingTracker::OnSessionDisconnected(const DisconnectedEvent&) noexcept
 {
-    m_registry.Reconnect();
-    m_entityToServerId.clear();
-}
-
-void ActorBindingTracker::OnBindingChanged(entt::registry& aRegistry, const entt::entity aEntity) noexcept
-{
-    SyncEntity(aRegistry, aEntity);
-}
-
-void ActorBindingTracker::OnBindingRemoved(entt::registry& aRegistry, const entt::entity aEntity) noexcept
-{
-    SyncEntity(aRegistry, aEntity);
-}
-
-void ActorBindingTracker::SyncEntity(entt::registry& aRegistry, const entt::entity aEntity) noexcept
-{
-    const uint32_t cEntityKey = entt::to_integral(aEntity);
-    const auto* pForm = aRegistry.try_get<FormIdComponent>(aEntity);
-    const auto* pLocal = aRegistry.try_get<LocalComponent>(aEntity);
-    const auto* pRemote = aRegistry.try_get<RemoteComponent>(aEntity);
-
-    uint32_t serverId = 0;
-    uint32_t epoch = 0;
-    if (pLocal)
-    {
-        serverId = pLocal->Id;
-        epoch = pLocal->OwnershipEpoch;
-    }
-    else if (pRemote)
-    {
-        serverId = pRemote->Id;
-        epoch = pRemote->OwnershipEpoch;
-    }
-
-    const auto priorIt = m_entityToServerId.find(cEntityKey);
-    if (!pForm || pForm->Id == 0 || epoch == 0 || (!pLocal && !pRemote))
-    {
-        if (priorIt != m_entityToServerId.end())
-        {
-            m_registry.Invalidate(priorIt->second);
-            m_entityToServerId.erase(priorIt);
-        }
-        return;
-    }
-
-    if (priorIt != m_entityToServerId.end() && priorIt->second != serverId)
-        m_registry.Invalidate(priorIt->second);
-
-    m_entityToServerId[cEntityKey] = serverId;
-    m_registry.SyncBinding(serverId, pForm->Id, epoch);
+    m_sync.ResetSession();
 }
 
 uint32_t ActorBindingTracker::GetGeneration(const uint32_t aServerId) const noexcept
