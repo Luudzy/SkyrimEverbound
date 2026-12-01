@@ -24,7 +24,7 @@ Base local: HEAD everbound-dev. Verificado por ancestralidade: **#887** (posse p
 |---|---|---|---|---|
 | 861 Remote NPC weapons disappearing | aberto | ajuste em TESObjectREFR.cpp (+26/−16) | relacionado a [WeaponLog]/armas perdidas | revisar contra a reconciliação de equipamento atual; candidato |
 | 898 Restaurar estado da arma se draw/sheathe forçado é recusado (#810) | aberto | Animation.cpp, Actor.cpp (+22/−1) | estado de arma vs flags (ver auditoria de `flags2`) | candidato após entender o contrato de flags |
-| 929 Null-check em SetMagicEquipment | aberto | ignora feitiço/shout/efeito que não resolve (mod ausente); remove TP_ASSERT em Projectile launch e enchantment | **segurança nativa**: evita desreferência nula em combate; lembra o modo de falha do crash P2 (não provado relacionado) | **melhor candidato**: pequeno e testável; compatibilidade com mods de terceiros segue adiada, mas o null-check é segurança |
+| 929 Null-check em SetMagicEquipment | aberto upstream | **o conteúdo já está no código local** (commit 4b1814c9, v0.1): pula feitiço/shout/efeito que não resolve e remove TP_ASSERT em Projectile launch/enchantment (verificado por busca de strings no histórico) | segurança nativa | nada a importar; só conferir cobertura de teste |
 | 913 Overhaul item drops sync (rascunho, +1658) | aberto/rascunho | reescreve sincronização de drops/pickup | relevante ao relato de drops; grande e instável | só referência de pesquisa |
 | 891 Stale replication bindings de portas/contêineres | aberto | novo opcode NotifyRemoveObjects | objetos, não atores; muda protocolo | adiado; exigiria versionamento (ADR-0012) |
 | 879 Mod anim event sync + /wave | aberto | eventos de animação de mods | compat. de mods adiada | adiado |
