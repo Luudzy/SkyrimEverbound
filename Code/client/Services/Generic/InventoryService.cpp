@@ -97,7 +97,8 @@ void InventoryService::OnInventorySnapshot(const NotifyInventorySnapshot& acMess
         auto& remote = view.get<RemoteComponent>(entity);
         if (remote.Id != acMessage.ServerId || remote.OwnershipEpoch != acMessage.OwnershipEpoch ||
             remote.EquipmentRecoveryEpoch != acMessage.OwnershipEpoch || remote.EquipmentRecoveryCookie != acMessage.Cookie ||
-            std::chrono::steady_clock::now() >= remote.EquipmentRecoveryDeadline || acMessage.Revision < remote.LastRecoveredInventoryRevision)
+            std::chrono::steady_clock::now() >= remote.EquipmentRecoveryDeadline || acMessage.Revision == 0 ||
+            acMessage.Revision <= remote.LastRecoveredInventoryRevision)
             continue;
 
         auto* pActor = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(entity).Id));

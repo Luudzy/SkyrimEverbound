@@ -920,6 +920,9 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
                 if (remote.OwnershipEpoch != acMessage.OwnershipEpoch)
                 {
                     remote.EquipmentRecoveryEpoch = 0;
+                    remote.EquipmentRecoveryCookie = 0;
+                    remote.EquipmentRecoveryAttempts = 0;
+                    remote.EquipmentRecoveryDeadline = {};
                     if (const auto* pOldInterpolation = m_world.try_get<InterpolationComponent>(cEntity))
                     {
                         const glm::vec3 cPosition = pOldInterpolation->Position;
@@ -983,6 +986,9 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         if (pRemoteComponent->OwnershipEpoch != acMessage.OwnershipEpoch)
         {
             pRemoteComponent->EquipmentRecoveryEpoch = 0;
+            pRemoteComponent->EquipmentRecoveryCookie = 0;
+            pRemoteComponent->EquipmentRecoveryAttempts = 0;
+            pRemoteComponent->EquipmentRecoveryDeadline = {};
             if (const auto* pOldInterpolation = m_world.try_get<InterpolationComponent>(cEntity))
             {
                 const glm::vec3 cPosition = pOldInterpolation->Position;

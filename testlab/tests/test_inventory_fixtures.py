@@ -225,3 +225,61 @@ def test_inventory_relay_reports_only_applied_quantities(inv_server, run_dir, re
         if owner.poll() is None:
             owner.kill()
         owner.wait(timeout=5)
+
+
+@pytest.mark.server
+def test_concurrent_loot_and_unmatched_removal_stay_conserved(inv_server, run_dir, report):
+    owner_log = run_dir / "inv-concurrent-owner.log"
+    with owner_log.open("w", encoding="utf-8") as stream:
+        owner = subprocess.Popen(
+            [str(HEADLESS), "--host", "127.0.0.1", "--port", str(inv_server.port), "--mode", "inv-concurrent-owner",
+             "--timeout-ms", "8000", "--password", ""], stdout=stream, stderr=subprocess.STDOUT,
+        )
+    try:
+        deadline = time.monotonic() + 5
+        while "Cookie=771 " not in owner_log.read_text(encoding="utf-8"):
+            if owner.poll() is not None or time.monotonic() >= deadline:
+                pytest.fail(owner_log.read_text(encoding="utf-8"))
+            time.sleep(0.025)
+
+        looter = _run_client(inv_server.port, "inv-concurrent-looter", timeout_ms=4000)
+        time.sleep(0.4)
+        owner.terminate()
+        owner.wait(timeout=5)
+        owner_out = owner_log.read_text(encoding="utf-8")
+
+        final_gold = re.findall(r"INV_CONCURRENT_FINAL: Gold=(-?\d+)", looter.stdout)
+        owner_relays = re.findall(r"INV_CONCURRENT_RELAY: Base=([0-9a-fA-F]+) Count=(-?\d+)", owner_out)
+        looter_relays = re.findall(r"INV_CONCURRENT_RELAY: Base=([0-9a-fA-F]+) Count=(-?\d+)", looter.stdout)
+        # Owner took -3 (relayed to looter) or looter clamped -4 -> -2 (relayed to owner); total applied across both is -5, never negative, unmatched sword never relayed.
+        all_counts = [int(c) for _, c in owner_relays + looter_relays]
+        all_bases = {b.lower() for b, _ in owner_relays + looter_relays}
+        passed = (looter.returncode == 0 and final_gold == ["0"] and sum(all_counts) == -5 and
+                  all(c < 0 for c in all_counts) and all_bases == {"f"})
+        report.add("EVB-INV-concurrent-loot", "PASS" if passed else "FAIL",
+                   {"final_gold": final_gold, "owner_relays": owner_relays, "looter_relays": looter_relays},
+                   "Concurrent -3/-4 loot against 5 gold clamps total applied to -5 and drops unmatched enchanted removal")
+        assert passed, owner_out + looter.stdout + looter.stderr
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+        owner.wait(timeout=5)
+
+
+@pytest.mark.server
+def test_player_respawn_gold_loss_sums_split_stacks_and_is_idempotent(run_dir, report):
+    if not HEADLESS.exists():
+        pytest.skip(f"BLOCKED: headless client not built ({BUILD_HINT})")
+    srv = DedicatedServer(run_dir / "server-inv-respawn", extra={"General": {"sLogLevel": "debug"}, "Gameplay": {"fGoldLossFactor": "0.25"}})
+    srv.password = ""
+    srv.start()
+    try:
+        r = _run_client(srv.port, "inv-respawn-idempotent", timeout_ms=2500)
+        losses = re.findall(r"RESPAWN_GOLD_LOST: (\d+)", r.stdout)
+        # Player has [40, 60] = 100 gold across split stacks; two back-to-back PlayerRespawnRequests must deduct 25 ONCE.
+        passed = r.returncode == 0 and losses == ["25"]
+        report.add("EVB-INV-respawn-idempotent", "PASS" if passed else "FAIL", {"gold_losses": losses},
+                   "Duplicate PlayerRespawnRequest charges 25% of aggregate split gold stacks once")
+        assert passed, r.stdout + r.stderr
+    finally:
+        srv.stop()

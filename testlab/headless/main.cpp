@@ -54,6 +54,8 @@
 #include <Messages/NotifyPlayerJoined.h>
 #include <Messages/TeleportCommandRequest.h>
 #include <Messages/TeleportCommandResponse.h>
+#include <Messages/PlayerRespawnRequest.h>
+#include <Messages/NotifyPlayerRespawn.h>
 #include <vector>
 #include <TiltedCore/Serialization.hpp>
 #include <Messages/ServerMessageFactory.h>
@@ -657,6 +659,35 @@ public:
                 }
             }
 
+            if (m_mode == "inv-respawn-idempotent" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                EnterInteriorCellRequest enter{};
+                enter.CellId = {0, 0x9644u};
+                SendMsg(enter);
+                auto req = MakePlayerAssignRequest(761);
+                req.WorldSpaceId = {};
+                req.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(40));
+                req.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(60));
+                SendMsg(req);
+            }
+
+            if ((m_mode == "inv-concurrent-owner" || m_mode == "inv-concurrent-looter") &&
+                pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                EnterInteriorCellRequest enter{};
+                enter.CellId = {0, 0x9644u};
+                SendMsg(enter);
+                if (m_mode == "inv-concurrent-owner")
+                {
+                    auto req = MakeNpcAssignRequest(771, 0x55009u, 0x6789u);
+                    req.WorldSpaceId = {};
+                    req.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
+                    SendMsg(req);
+                }
+            }
+
             if (m_mode == "inv-delta-bounds" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentInvSetup)
             {
                 m_sentInvSetup = true;
@@ -1184,6 +1215,18 @@ public:
                 std::cout << "[client] Sending DUPLICATE AssignCharacterRequest (Player 0:14) #2\n" << std::flush;
                 SendMsg(MakePlayerAssignRequest(202));
             }
+            else if (m_mode == "inv-respawn-idempotent" && pResp->Cookie == 761)
+            {
+                SendMsg(PlayerRespawnRequest{});
+                SendMsg(PlayerRespawnRequest{});
+                m_actionTime = std::chrono::steady_clock::now();
+            }
+            else if (m_mode == "inv-concurrent-looter" && pResp->Cookie == 772)
+            {
+                std::cout << "[client] INV_CONCURRENT_FINAL: Gold=" << SumGold(pResp->CurrentInventory) << '\n' << std::flush;
+                m_invOracleDone = true;
+                m_invOraclePassed = true;
+            }
             else if (m_mode == "inv-order" && m_assignResponses.size() == 1)
             {
                 const uint32_t sId = pResp->ServerId;
@@ -1212,11 +1255,35 @@ public:
                 std::cout << "[client] MOVEMENT_CELL: Cell=" << std::hex << pSpawn->CellId.BaseId
                           << std::dec << " X=" << pSpawn->Position.x << '\n' << std::flush;
 
+            if (m_mode == "inv-concurrent-looter" && !m_sentStaleOwnership)
+            {
+                m_sentStaleOwnership = true;
+                // Owner sends -3 and looter sends -4 concurrently against 5 gold; unmatched enchanted sword must apply 0.
+                SendInvDelta(pSpawn->ServerId, pSpawn->OwnershipEpoch, -4, 801);
+                RequestInventoryChanges unmatched{};
+                unmatched.OperationId = 802;
+                unmatched.ServerId = pSpawn->ServerId;
+                unmatched.OwnershipEpoch = pSpawn->OwnershipEpoch;
+                unmatched.Item.BaseId = GameId{0, 0x12EB7u};
+                unmatched.Item.Count = -1;
+                unmatched.Item.ExtraEnchantId = GameId{0, 0x9999u};
+                unmatched.UpdateClients = true;
+                SendMsg(unmatched);
+            }
+
             std::cout << "[client] CharacterSpawnRequest: ServerId=" << pSpawn->ServerId
                       << " FormId=" << std::hex << pSpawn->FormId.ModId << ":" << pSpawn->FormId.BaseId << std::dec
                       << " OwnershipEpoch=" << pSpawn->OwnershipEpoch
                       << " IsPlayer=" << (pSpawn->IsPlayer ? 1 : 0)
                       << "\n" << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyPlayerCellChanged && m_mode == "inv-concurrent-owner" && !m_sentStaleOwnership && !m_assignResponses.empty())
+        {
+            m_sentStaleOwnership = true;
+            const auto& actor = m_assignResponses.front();
+            SendInvDelta(actor.serverId, actor.ownershipEpoch, -3, 800);
             return;
         }
 
@@ -1230,10 +1297,31 @@ public:
             return;
         }
 
+        if (opcode == kNotifyPlayerRespawn && m_mode == "inv-respawn-idempotent")
+        {
+            const auto pRespawn = CastUnique<NotifyPlayerRespawn>(std::move(pMessage));
+            std::cout << "[client] RESPAWN_GOLD_LOST: " << pRespawn->GoldLost << '\n' << std::flush;
+            return;
+        }
+
         if (opcode == kNotifyInventoryChanges && m_mode == "inv-applied-observer")
         {
             const auto pNotify = CastUnique<NotifyInventoryChanges>(std::move(pMessage));
             std::cout << "[client] INV_APPLIED: Count=" << pNotify->Item.Count << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyInventoryChanges && (m_mode == "inv-concurrent-owner" || m_mode == "inv-concurrent-looter"))
+        {
+            const auto pNotify = CastUnique<NotifyInventoryChanges>(std::move(pMessage));
+            std::cout << "[client] INV_CONCURRENT_RELAY: Base=" << std::hex << pNotify->Item.BaseId.BaseId
+                      << std::dec << " Count=" << pNotify->Item.Count << '\n' << std::flush;
+            if (m_mode == "inv-concurrent-looter")
+            {
+                auto oracle = MakeNpcAssignRequest(772, 0x55009u, 0x6789u);
+                oracle.WorldSpaceId = {};
+                SendMsg(oracle);
+            }
             return;
         }
 
@@ -1648,7 +1736,7 @@ int main(int argc, char** argv)
             }
         }
 
-        if ((mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds") && client.m_invOracleDone)
+        if ((mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter") && client.m_invOracleDone)
         {
             client.Close();
             break;
@@ -1695,7 +1783,7 @@ int main(int argc, char** argv)
     if (mode == "dup-assign-player")
         return (client.m_gotAuthResponse && client.m_sentDupPlayerAssign && client.m_assignResponses.size() == 1) ? 0 : 1;
 
-    if (mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds")
+    if (mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter")
         return (client.m_gotAuthResponse && client.m_invOracleDone && client.m_invOraclePassed) ? 0 : 1;
 
     if (mode == "inv-disconnect-mid")

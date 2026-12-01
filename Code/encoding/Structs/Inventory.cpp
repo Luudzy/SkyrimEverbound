@@ -97,10 +97,52 @@ bool Inventory::operator!=(const Inventory& acRhs) const noexcept
 
 bool Inventory::MatchesSnapshot(const Inventory& acSnapshot) const noexcept
 {
-    if (CurrentMagicEquipment != acSnapshot.CurrentMagicEquipment || Entries.size() != acSnapshot.Entries.size())
+    if (CurrentMagicEquipment != acSnapshot.CurrentMagicEquipment)
         return false;
 
-    return std::is_permutation(Entries.begin(), Entries.end(), acSnapshot.Entries.begin());
+    struct CoalescedStack
+    {
+        Entry Template{};
+        int64_t Count{};
+
+        bool operator==(const CoalescedStack& acRhs) const noexcept
+        {
+            return Count == acRhs.Count && Template.CanBeMerged(acRhs.Template);
+        }
+    };
+
+    const auto coalesce = [](const Vector<Entry>& acEntries)
+    {
+        Vector<CoalescedStack> stacks;
+        stacks.reserve(acEntries.size());
+        for (const auto& entry : acEntries)
+        {
+            if (entry.Count <= 0)
+                continue;
+
+            auto it = std::find_if(stacks.begin(), stacks.end(), [&entry](const CoalescedStack& aStack) { return aStack.Template.CanBeMerged(entry); });
+            if (it == stacks.end())
+            {
+                CoalescedStack stack{};
+                stack.Template = entry;
+                stack.Template.Count = 0;
+                stack.Count = entry.Count;
+                stacks.push_back(std::move(stack));
+            }
+            else
+            {
+                it->Count += entry.Count;
+            }
+        }
+        return stacks;
+    };
+
+    const auto lhsStacks = coalesce(Entries);
+    const auto rhsStacks = coalesce(acSnapshot.Entries);
+    if (lhsStacks.size() != rhsStacks.size())
+        return false;
+
+    return std::is_permutation(lhsStacks.begin(), lhsStacks.end(), rhsStacks.begin());
 }
 
 bool Inventory::Entry::operator==(const Inventory::Entry& acRhs) const noexcept
@@ -148,11 +190,14 @@ std::optional<Inventory::Entry> Inventory::GetEntryById(GameId& aItemId) const n
 
 int32_t Inventory::GetEntryCountById(GameId& aItemId) const noexcept
 {
-    auto entry = GetEntryById(aItemId);
-    if (!entry)
-        return 0;
+    int64_t total = 0;
+    for (const auto& entry : Entries)
+    {
+        if (entry.BaseId == aItemId && entry.Count > 0)
+            total = std::min<int64_t>(total + entry.Count, std::numeric_limits<int32_t>::max());
+    }
 
-    return entry->Count;
+    return static_cast<int32_t>(total);
 }
 
 // Fold a signed change into the held quantities of a snapshot.

@@ -65,6 +65,7 @@ struct Player
     }
 
     [[nodiscard]] bool TryConsumeInventorySnapshotBudget() noexcept;
+    [[nodiscard]] bool TryConsumePlayerRespawnCooldown() noexcept;
 
     void Send(const ServerMessage& acServerMessage, TiltedPhoques::EPacketFlags aPacketFlags = TiltedPhoques::kReliable) const;
 
@@ -84,6 +85,7 @@ private:
     uint16_t m_level{0};
     uint64_t m_capabilities{0};
     std::chrono::steady_clock::time_point m_nextInventorySnapshotRequest{};
+    std::chrono::steady_clock::time_point m_nextPlayerRespawn{};
     static constexpr size_t kOperationWindow = 1024;
     std::deque<uint64_t> m_recentOperationOrder;
     std::unordered_set<uint64_t> m_recentOperationSet;

@@ -211,3 +211,41 @@ TEST_CASE("Inventory reports the applied delta across split or saturated stacks"
     CHECK(inventory.AddOrRemoveEntry(item) == 0);
     CHECK(inventory.Entries.front().Count == item.Count);
 }
+
+TEST_CASE("Inventory::GetEntryCountById sums split stacks and saturates safely", "[inventory.delta]")
+{
+    Inventory inventory;
+    auto gold = GameId{0, 0xFu};
+    auto plain = MakeEntry(0xFu, 40);
+    auto second = MakeEntry(0xFu, 60);
+    auto zero = MakeEntry(0xFu, 0);
+    auto neg = MakeEntry(0xFu, -5);
+    inventory.Entries = {plain, zero, neg, second, MakeEntry(0x100u, 7)};
+    CHECK(inventory.GetEntryCountById(gold) == 100);
+
+    inventory.Entries.push_back(MakeEntry(0xFu, std::numeric_limits<int32_t>::max()));
+    CHECK(inventory.GetEntryCountById(gold) == std::numeric_limits<int32_t>::max());
+}
+
+TEST_CASE("Inventory::MatchesSnapshot compares coalesced semantic stacks while preserving extras", "[inventory.snapshot]")
+{
+    Inventory server;
+    auto swordA = MakeEntry(0x100, 1);
+    swordA.ExtraHealth = 1.5f;
+    auto swordB = MakeEntry(0x100, 1);
+    swordB.ExtraHealth = 1.25f;
+    server.Entries = {MakeEntry(0xF, 5), swordA, swordB};
+
+    Inventory clientSplit;
+    clientSplit.Entries = {swordB, MakeEntry(0xF, 2), MakeEntry(0xF, 0), swordA, MakeEntry(0xF, 3)};
+    CHECK(clientSplit.MatchesSnapshot(server));
+
+    // Different total count fails even if stack count matches.
+    clientSplit.Entries.back().Count = 4;
+    CHECK_FALSE(clientSplit.MatchesSnapshot(server));
+    clientSplit.Entries.back().Count = 3;
+
+    // Distinct mutable extra data (tempering/charge/enchantment) cannot merge across stacks.
+    clientSplit.Entries[0].ExtraHealth = 1.5f;
+    CHECK_FALSE(clientSplit.MatchesSnapshot(server));
+}

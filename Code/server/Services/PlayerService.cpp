@@ -159,12 +159,18 @@ void PlayerService::HandleInteriorCellEnter(const PacketEvent<EnterInteriorCellR
 
 void PlayerService::OnPlayerRespawnRequest(const PacketEvent<PlayerRespawnRequest>& acMessage) const noexcept
 {
-    const float cConfiguredFactor = fGoldLossFactor.as_float();
-    const double cGoldLossFactor = std::isfinite(cConfiguredFactor) ? std::clamp(cConfiguredFactor, 0.0f, 1.0f) : 0.0;
-
     auto character = acMessage.pPlayer->GetCharacter();
     if (!character)
         return;
+
+    if (!acMessage.pPlayer->TryConsumePlayerRespawnCooldown())
+    {
+        spdlog::debug("Ignored duplicate player respawn request from player {:X} within cooldown window", acMessage.pPlayer->GetId());
+        return;
+    }
+
+    const float cConfiguredFactor = fGoldLossFactor.as_float();
+    const double cGoldLossFactor = std::isfinite(cConfiguredFactor) ? std::clamp(cConfiguredFactor, 0.0f, 1.0f) : 0.0;
 
     auto view = m_world.view<InventoryComponent>();
 

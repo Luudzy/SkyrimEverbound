@@ -29,6 +29,7 @@ Player::Player(Player&& aRhs) noexcept
     , m_cell{std::exchange(aRhs.m_cell, {})}
     , m_capabilities{std::exchange(aRhs.m_capabilities, 0)}
     , m_nextInventorySnapshotRequest{std::exchange(aRhs.m_nextInventorySnapshotRequest, {})}
+    , m_nextPlayerRespawn{std::exchange(aRhs.m_nextPlayerRespawn, {})}
 {
 }
 
@@ -39,6 +40,16 @@ bool Player::TryConsumeInventorySnapshotBudget() noexcept
         return false;
 
     m_nextInventorySnapshotRequest = now + std::chrono::seconds(1);
+    return true;
+}
+
+bool Player::TryConsumePlayerRespawnCooldown() noexcept
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (now < m_nextPlayerRespawn)
+        return false;
+
+    m_nextPlayerRespawn = now + std::chrono::seconds(4);
     return true;
 }
 
