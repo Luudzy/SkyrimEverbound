@@ -63,10 +63,16 @@ class DedicatedServer:
             self.log_path.rename(previous)
         t0 = time.perf_counter()
         # Keep native console handles so libuv can read /quit. Read the server's own logfile.
+        # The console stays alive (console_quit.py injects input into it) but its window is created hidden,
+        # so test runs never flash a cmd window on the user's desktop.
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = subprocess.SW_HIDE
         self.proc = subprocess.Popen(
             [str((self.run_dir / "SkyrimTogetherServer.exe").resolve())],
             cwd=self.run_dir,
             creationflags=subprocess.CREATE_NEW_CONSOLE,
+            startupinfo=startup,
         )
         deadline = t0 + self.startup_timeout
         while time.perf_counter() < deadline:
