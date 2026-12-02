@@ -161,7 +161,15 @@ void InventoryService::OnInventorySnapshot(const NotifyInventorySnapshot& acMess
 
             if (auto* pWaiting = m_world.try_get<WaitingFor3D>(entity))
             {
+                // Authoritative snapshot supersedes earlier queued equipment deltas; drop them so old
+                // deltas cannot replay over the newer snapshot when 3D finishes loading.
                 pWaiting->SpawnRequest.InventoryContent = acMessage.CurrentInventory;
+                pWaiting->DeferredEquipment.clear();
+                pWaiting->DeferredEquipmentOverflowed = false;
+                remote.EquipmentRecoveryEpoch = 0;
+                remote.EquipmentRecoveryCookie = 0;
+                remote.EquipmentRecoveryAttempts = 0;
+                remote.EquipmentRecoveryDeadline = {};
                 remote.LastRecoveredInventoryRevision = acMessage.Revision;
                 return;
             }
@@ -204,8 +212,20 @@ void InventoryService::OnInventorySnapshot(const NotifyInventorySnapshot& acMess
                 return;
 
             if (!pActor->GetActorInventory().MatchesSnapshot(acMessage.CurrentInventory))
+            {
+                // Suppress local EquipHook/UnEquipHook echoes during authoritative snapshot reconciliation,
+                // then revalidate entity and actor before restoring local extension state.
+                pActor->GetExtension()->SetRemote(true);
                 pActor->SetActorInventory(acMessage.CurrentInventory);
 
+                Actor* pPostActor = Cast<Actor>(TESForm::GetById(formId));
+                if (pPostActor && pPostActor->GetExtension() && m_world.valid(entity) && m_world.all_of<LocalComponent>(entity))
+                    pPostActor->GetExtension()->SetRemote(false);
+            }
+
+            constexpr size_t kMaxTrackedConvergenceRevisions = 2048;
+            if (m_lastConvergenceRevisions.size() >= kMaxTrackedConvergenceRevisions)
+                m_lastConvergenceRevisions.clear();
             m_lastConvergenceRevisions[cRevKey] = acMessage.Revision;
             return;
         }
@@ -230,6 +250,9 @@ void InventoryService::OnInventorySnapshot(const NotifyInventorySnapshot& acMess
         else
             pObject->SetInventory(acMessage.CurrentInventory);
     }
+    constexpr size_t kMaxTrackedConvergenceRevisions = 2048;
+    if (m_lastConvergenceRevisions.size() >= kMaxTrackedConvergenceRevisions)
+        m_lastConvergenceRevisions.clear();
     m_lastConvergenceRevisions[cRevKey] = acMessage.Revision;
 }
 

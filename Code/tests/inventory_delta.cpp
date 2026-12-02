@@ -249,3 +249,16 @@ TEST_CASE("Inventory::MatchesSnapshot compares coalesced semantic stacks while p
     clientSplit.Entries[0].ExtraHealth = 1.5f;
     CHECK_FALSE(clientSplit.MatchesSnapshot(server));
 }
+
+TEST_CASE("Inventory::AddOrRemoveEntry saturates additions against aggregate count across split stacks", "[inventory.delta]")
+{
+    Inventory inventory;
+    const int32_t cMax = std::numeric_limits<int32_t>::max();
+    inventory.Entries = {MakeEntry(0xF, cMax - 10), MakeEntry(0xF, 6)};
+
+    // Only 4 more fit across the split stacks before reaching INT32_MAX aggregate.
+    CHECK(inventory.AddOrRemoveEntry(MakeEntry(0xF, 20)) == 4);
+    CHECK(inventory.AddOrRemoveEntry(MakeEntry(0xF, 1)) == 0);
+    GameId gold{0, 0xFu};
+    CHECK(inventory.GetEntryCountById(gold) == cMax);
+}

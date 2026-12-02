@@ -229,16 +229,33 @@ int32_t Inventory::AddOrRemoveEntry(const Entry& acEntry) noexcept
         return static_cast<int32_t>(cRequested + remaining);
     }
 
-    const auto it = std::find_if(Entries.begin(), Entries.end(), [&acEntry](const Entry& entry) { return entry.CanBeMerged(acEntry); });
-    if (it == Entries.end())
+    int64_t totalExisting = 0;
+    auto firstMergeable = Entries.end();
+    for (auto it = Entries.begin(); it != Entries.end(); ++it)
     {
-        Entries.push_back(acEntry);
-        return cRequested;
+        if (!it->CanBeMerged(acEntry))
+            continue;
+        if (firstMergeable == Entries.end())
+            firstMergeable = it;
+        if (it->Count > 0)
+            totalExisting = std::min<int64_t>(totalExisting + it->Count, std::numeric_limits<int32_t>::max());
     }
 
-    const int32_t cPrevious = std::max(it->Count, 0);
-    const int32_t cApplied = std::min(cRequested, std::numeric_limits<int32_t>::max() - cPrevious);
-    it->Count = cPrevious + cApplied;
+    const int32_t cApplied = static_cast<int32_t>(
+        std::min<int64_t>(cRequested, std::numeric_limits<int32_t>::max() - totalExisting));
+    if (cApplied <= 0)
+        return 0;
+
+    if (firstMergeable == Entries.end())
+    {
+        Entry added = acEntry;
+        added.Count = cApplied;
+        Entries.push_back(std::move(added));
+        return cApplied;
+    }
+
+    const int32_t cPrevious = std::max(firstMergeable->Count, 0);
+    firstMergeable->Count = cPrevious + cApplied;
     return cApplied;
 }
 
