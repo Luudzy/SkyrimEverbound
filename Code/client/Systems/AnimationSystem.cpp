@@ -75,7 +75,7 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
                           apActor->actorState.flags1, first.State1, apActor->actorState.flags2, first.State2, first.EventName.c_str(), apActor->position.x, apActor->position.y,
                           apActor->position.z);
 
-        apActor->actorState.flags1 = first.State1;
+        apActor->actorState.flags1 = ActorNativeGuard::MergeRemoteActionFlags1(apActor->actorState.flags1, first.State1);
         apActor->actorState.flags2 = first.State2;
 
         apActor->LoadAnimationVariables(first.Variables);

@@ -311,7 +311,15 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
     const float newHealth = pActor->GetActorValue(ActorValueInfo::kHealth) + acMessage.DeltaHealth;
     if (!std::isfinite(newHealth))
         return;
+
+    // If ForceActorValue(DAMAGE, kHealth, <= 0) invokes KillImpl directly inside the engine on a remote actor,
+    // allow ActionRagdollInstant through HookPerformAction without echoing a network ActionEvent.
+    extern thread_local bool g_forceAnimation;
+    const bool cPrevForceAnimation = g_forceAnimation;
+    if (newHealth <= 0.f && pActor->GetExtension() && pActor->GetExtension()->IsRemote())
+        g_forceAnimation = true;
     pActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, newHealth);
+    g_forceAnimation = cPrevForceAnimation;
 
     // Re-resolve after potentially reentrant ForceActorValue before touching Actor* or killing.
     pActor = Cast<Actor>(TESForm::GetById(cFormId));

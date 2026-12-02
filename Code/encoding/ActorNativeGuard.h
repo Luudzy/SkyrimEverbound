@@ -12,9 +12,13 @@ inline constexpr float kFurnitureDriftRadiusSq = 128.f * 128.f;
 inline constexpr float kFurnitureStaleDriftMinSq = 24.f * 24.f;
 inline constexpr double kFurnitureStaleSeatRecoveryMs = 1500.0;
 inline constexpr double kFurnitureStaleSeatMaxStepMs = 250.0;
+inline constexpr float kRedundantMoveToRadiusSq = 24.f * 24.f;
 inline constexpr float kCorpseRagdollDriftRadiusSq = 256.f * 256.f;
+inline constexpr double kKnockdownStaleRecoveryMs = 1500.0;
 inline constexpr float kGroundTeleportDistance = 1024.f;
 inline constexpr float kDragonFlightTeleportDistance = 4096.f;
+// Engine-managed ActorState::flags1 bitfields (1.7.104.0): sitSleepState (bits 14..17) | knockState (bits 25..27).
+inline constexpr uint32_t kEngineManagedFlags1Mask = 0x0003C000u | 0x0E000000u;
 
 enum class RemoteActionDecision : uint8_t
 {
@@ -186,5 +190,68 @@ enum class MountReadiness : uint8_t
 [[nodiscard]] inline constexpr bool ShouldApplyWeaponDraw(const bool aActorIsDead, const bool aServerIsDead) noexcept
 {
     return !aActorIsDead && !aServerIsDead;
+}
+
+/**
+ * @brief Skips redundant same-cell MoveTo (ID 56626 -> ForceState ID 37313) when an actor with loaded 3D
+ * is already within marker/placement tolerance in the target cell, preventing cell-entry assignment from
+ * detaching ambush actors off ceiling perches (e.g. Bleak Falls Barrow Frostbite Spider 3A1E1) or furniture.
+ */
+[[nodiscard]] inline constexpr bool ShouldSkipRedundantSameCellMoveTo(
+    const bool aSameCell, const bool aHas3D, const uint32_t aSitSleepState, const float aDistanceSq) noexcept
+{
+    if (!aSameCell || !aHas3D)
+        return false;
+    return aDistanceSq <= kRedundantMoveToRadiusSq ||
+           ShouldSkipRemoteMoveToForFurniture(aSitSleepState, aSameCell, aDistanceSq);
+}
+
+/**
+ * @brief Merges remote ActionEvent::State1 into local ActorState::flags1 while preserving engine-managed
+ * sitSleepState (bits 14..17) and knockState (bits 25..27) so stale network action snapshots cannot spoof
+ * Havok ragdoll or furniture occupancy without the matching local controller state.
+ */
+[[nodiscard]] inline constexpr uint32_t MergeRemoteActionFlags1(
+    const uint32_t aLocalFlags1, const uint32_t aRemoteFlags1) noexcept
+{
+    return (aLocalFlags1 & kEngineManagedFlags1Mask) | (aRemoteFlags1 & ~kEngineManagedFlags1Mask);
+}
+
+/**
+ * @brief Detects when a LIVE remote actor (e.g. a player knocked down by a dungeon trap) is stuck in
+ * Havok knockdown (knockState != 0) after the owner has stood up and moved away (>= 24u for >= 1500 ms,
+ * > 256u, or teleported). Never fires on dead corpses.
+ */
+[[nodiscard]] inline constexpr bool ShouldRecoverStuckKnockdownRagdoll(
+    const bool aIsDead, const uint32_t aKnockState, const bool aIsTeleport, const float aDistanceSq,
+    const double aDeltaMs, double& aAccumulatedDriftMs) noexcept
+{
+    if (aIsDead || aKnockState == 0)
+    {
+        aAccumulatedDriftMs = 0.0;
+        return false;
+    }
+
+    if (aIsTeleport || aDistanceSq > kCorpseRagdollDriftRadiusSq)
+    {
+        aAccumulatedDriftMs = 0.0;
+        return true;
+    }
+
+    if (aDistanceSq < kFurnitureStaleDriftMinSq)
+    {
+        aAccumulatedDriftMs = 0.0;
+        return false;
+    }
+
+    const double cClampedDeltaMs = aDeltaMs > 0.0 ? (aDeltaMs < kFurnitureStaleSeatMaxStepMs ? aDeltaMs : kFurnitureStaleSeatMaxStepMs) : 0.0;
+    aAccumulatedDriftMs += cClampedDeltaMs;
+    if (aAccumulatedDriftMs >= kKnockdownStaleRecoveryMs)
+    {
+        aAccumulatedDriftMs = 0.0;
+        return true;
+    }
+
+    return false;
 }
 } // namespace ActorNativeGuard

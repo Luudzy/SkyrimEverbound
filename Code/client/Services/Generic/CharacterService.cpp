@@ -604,7 +604,8 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         m_world.remove<EarlyAnimationBufferComponent>(cEntity);
         InterpolationSystem::Setup(m_world, cEntity);
         AnimationSystem::Setup(m_world, cEntity);
-        AnimationSystem::AddActionsForReplay(m_world.get<RemoteAnimationComponent>(cEntity), acMessage.ActionsToReplay);
+        if (!acMessage.IsDead)
+            AnimationSystem::AddActionsForReplay(m_world.get<RemoteAnimationComponent>(cEntity), acMessage.ActionsToReplay);
 
 #if (!IS_MASTER)
         m_world.emplace_or_replace<ReplayedActionsDebugComponent>(cEntity, acMessage.ActionsToReplay);
@@ -1535,6 +1536,16 @@ bool CharacterService::MoveActor(const Actor* apActor, const GameId& acWorldSpac
     {
         spdlog::error(__FUNCTION__ ": failed to fetch cell to teleport, actor: {:X}, worldspace: {:X}, cell: {:X}, position: {}, {}, {}", apActor->formID, acWorldSpaceId.BaseId, acCellId.BaseId, acPosition.x, acPosition.y, acPosition.z);
         return false;
+    }
+
+    const float cDx = acPosition.x - apActor->position.x;
+    const float cDy = acPosition.y - apActor->position.y;
+    const float cDz = acPosition.z - apActor->position.z;
+    const float cDistSq = cDx * cDx + cDy * cDy + cDz * cDz;
+    if (ActorNativeGuard::ShouldSkipRedundantSameCellMoveTo(
+            apActor->parentCell == pCell, const_cast<Actor*>(apActor)->GetNiNode() != nullptr, apActor->actorState.GetSitSleepState(), cDistSq))
+    {
+        return true;
     }
 
     {

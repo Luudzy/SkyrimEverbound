@@ -397,15 +397,27 @@ void TESObjectREFR::Enable() const noexcept
 }
 
 // Skyrim: MoveTo() can fail, causing the object to be deleted
+extern thread_local bool g_forceAnimation;
+
 void TESObjectREFR::MoveTo(TESObjectCELL* apCell, const NiPoint3& acPosition) const noexcept
 {
     ScopedReferencesOverride recursionGuard;
+
+    // 1.7.104.0 InternalMoveTo (ID 56626) -> ForceState (ID 37313) -> Actor::ExitFurniture (ID 38697)
+    // dispatches furniture-exit TESActionData through ActorMediator::PerformAction (ID 38949).
+    // Scope g_forceAnimation for actors so HookPerformAction does not drop the exit animation on remote
+    // replicas (e.g. sarcophagus Draugrs) while still suppressing any network echo.
+    const bool cPrevForceAnimation = g_forceAnimation;
+    if (formType == Actor::Type)
+        g_forceAnimation = true;
 
     TP_THIS_FUNCTION(TInternalMoveTo, bool, const TESObjectREFR, uint32_t*&, TESObjectCELL*, TESWorldSpace*, const NiPoint3&, const NiPoint3&);
 
     POINTER_SKYRIMSE(TInternalMoveTo, s_internalMoveTo, 56626);
 
     TiltedPhoques::ThisCall(s_internalMoveTo, this, GetNullHandle(), apCell, apCell->worldspace, acPosition, rotation);
+
+    g_forceAnimation = cPrevForceAnimation;
 }
 
 void TESObjectREFR::PayGold(int32_t aAmount) noexcept

@@ -102,15 +102,39 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
 
     const glm::vec3 cPosDelta = aInterpolationComponent.Position - apActor->position;
     const float cPosDistSq = cPosDelta.x * cPosDelta.x + cPosDelta.y * cPosDelta.y + cPosDelta.z * cPosDelta.z;
+    const bool cIsDead = apActor->IsDead();
+    const uint32_t cKnockState = apActor->actorState.GetKnockState();
+
+    // If a LIVE remote actor (e.g. a player knocked down by a dungeon trap) remains stuck in Havok knockdown
+    // after the owner has stood up and moved away, recover via MoveTo (ID 56626 -> ForceState ID 37313)
+    // instead of dragging a half-ragdolled skeleton underground with ForcePosition.
+    if (ActorNativeGuard::ShouldRecoverStuckKnockdownRagdoll(
+            cIsDead, cKnockState, cIsTeleport, cPosDistSq, cDeltaTime, aInterpolationComponent.RagdollDriftMs))
+    {
+        if (apActor->parentCell)
+        {
+            apActor->MoveTo(apActor->parentCell, aInterpolationComponent.Position);
+            apActor->actorState.flags1 &= ~0x0E000000u;
+            return;
+        }
+    }
+
     const bool cSuppressCorpseOrRagdoll = ActorNativeGuard::ShouldSuppressCorpseOrRagdollPose(
-        apActor->IsDead(), apActor->actorState.GetKnockState(), cIsTeleport, cPosDistSq);
+        cIsDead, cKnockState, cIsTeleport, cPosDistSq);
     if (cSuppressCorpseOrRagdoll)
         return;
 
+    const uint32_t cSitSleepState = apActor->actorState.GetSitSleepState();
     if (!ActorNativeGuard::ShouldSuppressFurnitureDriftPositionWithRecovery(
-            apActor->actorState.GetSitSleepState(), cIsTeleport, cPosDistSq, cDeltaTime,
+            cSitSleepState, cIsTeleport, cPosDistSq, cDeltaTime,
             aInterpolationComponent.FurnitureDriftMs))
     {
+        // When a remote actor leaves its furniture/ambush marker (e.g. a waking sarcophagus Draugr),
+        // call Actor::ExitFurniture (ID 38697) before ForcePosition so the behavior graph drops its
+        // seated/crossed-arms sleep pose instead of sliding across the dungeon in furniture posture.
+        if (cSitSleepState != 0)
+            apActor->ExitFurniture(true);
+
         apActor->ForcePosition(aInterpolationComponent.Position);
     }
     apActor->LoadAnimationVariables(second.Variables);

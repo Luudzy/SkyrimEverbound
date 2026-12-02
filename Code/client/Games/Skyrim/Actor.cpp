@@ -856,6 +856,23 @@ bool Actor::InitiateMountPackage(Actor* apMount) noexcept
     return TiltedPhoques::ThisCall(RealInitiateMountPackage, this, apMount);
 }
 
+void Actor::ExitFurniture(bool aInstant) noexcept
+{
+    // Verified 1.7.104.0 Actor::ExitFurniture (ID 38697, VA 0x1406d2a40) dispatches furniture-exit
+    // TESActionData through ActorMediator::PerformAction (ID 38949) and clears occupiedFurniture/sitSleepState.
+    // Scope g_forceAnimation so HookPerformAction allows the exit animation on remote actors (e.g. Draugrs)
+    // without echoing a network ActionEvent.
+    ScopedReferencesOverride recursionGuard;
+    const bool cPrevForceAnimation = g_forceAnimation;
+    g_forceAnimation = true;
+
+    TP_THIS_FUNCTION(TExitFurniture, void, Actor, bool);
+    POINTER_SKYRIMSE(TExitFurniture, s_exitFurniture, 38697);
+    TiltedPhoques::ThisCall(s_exitFurniture, this, aInstant);
+
+    g_forceAnimation = cPrevForceAnimation;
+}
+
 void Actor::GenerateMagicCasters() noexcept
 {
     using CS = MagicSystem::CastingSource;
@@ -1055,7 +1072,16 @@ bool TP_MAKE_THISCALL(HookDamageActor, Actor, float aDamage, Actor* apHitter, bo
         if (pExHitter->IsLocalPlayer())
         {
             World::Get().GetRunner().Trigger(HealthChangeEvent(apThis->formID, -realDamage));
-            return TiltedPhoques::ThisCall(RealDamageActor, apThis, aDamage, apHitter, aKillMove);
+            // 1.7.104.0 RealDamageActor (ID 37335) -> RestoreActorValue -> KillImpl dispatches ActionRagdollInstant
+            // via ActorMediator::PerformAction (ID 38949). If the local player lands a lethal blow on a remote NPC,
+            // allow the death ragdoll action through HookPerformAction without echoing a network ActionEvent.
+            const bool cAllowRemoteKillAnim = pExHittee->IsRemote() && wouldKill;
+            const bool cPrevForceAnimation = g_forceAnimation;
+            if (cAllowRemoteKillAnim)
+                g_forceAnimation = true;
+            const bool cResult = TiltedPhoques::ThisCall(RealDamageActor, apThis, aDamage, apHitter, aKillMove);
+            g_forceAnimation = cPrevForceAnimation;
+            return cResult;
         }
         if (pExHitter->IsRemotePlayer())
         {

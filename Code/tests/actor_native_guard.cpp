@@ -111,3 +111,38 @@ TEST_CASE("ActorNativeGuard suppresses corpse/ragdoll jitter, dead ForceAction r
     CHECK_FALSE(ShouldApplyWeaponDraw(false, true));
     CHECK_FALSE(ShouldApplyWeaponDraw(true, true));
 }
+
+TEST_CASE("ActorNativeGuard skips redundant same-cell MoveTo, preserves engine flags1, and recovers stuck knockdowns", "[actor.native]")
+{
+    // Same-cell 3D actor already at target spot (e.g. ceiling ambush Frostbite Spider 3A1E1) skips MoveTo.
+    CHECK(ShouldSkipRedundantSameCellMoveTo(true, true, 0, 4.f * 4.f));
+    CHECK(ShouldSkipRedundantSameCellMoveTo(true, true, 0, 24.f * 24.f));
+    CHECK_FALSE(ShouldSkipRedundantSameCellMoveTo(true, true, 0, 48.f * 48.f));
+    CHECK(ShouldSkipRedundantSameCellMoveTo(true, true, 3, 96.f * 96.f));
+    CHECK_FALSE(ShouldSkipRedundantSameCellMoveTo(true, true, 3, 200.f * 200.f));
+    // Cross-cell or unloaded-3D actors always run MoveTo.
+    CHECK_FALSE(ShouldSkipRedundantSameCellMoveTo(false, true, 0, 0.f));
+    CHECK_FALSE(ShouldSkipRedundantSameCellMoveTo(true, false, 0, 0.f));
+
+    // Remote action flags1 merge preserves local sitSleepState (bits 14..17) and knockState (bits 25..27)
+    // while still syncing locomotion, flyState, lifeState (bleedout), and meleeAttackState.
+    const uint32_t cLocalFlags = (3u << 14) | (2u << 25) | 0x00000010u;
+    const uint32_t cRemoteFlags = (7u << 14) | (6u << 25) | (8u << 21) | 0x00000080u;
+    const uint32_t cMerged = MergeRemoteActionFlags1(cLocalFlags, cRemoteFlags);
+    CHECK(((cMerged >> 14) & 0xFu) == 3u);
+    CHECK(((cMerged >> 25) & 0x7u) == 2u);
+    CHECK(((cMerged >> 21) & 0xFu) == 8u);
+    CHECK((cMerged & 0xFFu) == 0x80u);
+
+    // Stuck live knockdown ragdoll recovers after >= 1500 ms sustained drift (>= 24u), or immediately on > 256u / teleport.
+    double ragdollDriftMs = 0.0;
+    CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(true, 3, true, 400.f * 400.f, 250.0, ragdollDriftMs));
+    CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(false, 0, true, 400.f * 400.f, 250.0, ragdollDriftMs));
+    CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(false, 2, false, 12.f * 12.f, 250.0, ragdollDriftMs));
+    for (int i = 0; i < 5; ++i)
+        CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(false, 2, false, 64.f * 64.f, 250.0, ragdollDriftMs));
+    CHECK(ShouldRecoverStuckKnockdownRagdoll(false, 2, false, 64.f * 64.f, 250.0, ragdollDriftMs));
+    CHECK(ragdollDriftMs == 0.0);
+    CHECK(ShouldRecoverStuckKnockdownRagdoll(false, 2, false, 300.f * 300.f, 16.0, ragdollDriftMs));
+    CHECK(ShouldRecoverStuckKnockdownRagdoll(false, 2, true, 16.f, 16.0, ragdollDriftMs));
+}
