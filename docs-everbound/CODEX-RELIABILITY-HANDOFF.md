@@ -130,7 +130,7 @@ The isolated branch incorporated published `e829b10da2e4165d6053627a3993ada63618
 | 8 | 4 | 0.39 | 18.63 | 72.48 | 6,366–7,969 | 943–1,598 |
 | 8 | 32 | 0.39 | 19.33 | 72.46 | 27,247–30,223 | 3,937–4,733 |
 
-TX and RX ranges use the minimum and maximum of the sum across peers at each sample. These are the transport's recent byte-rate estimates. RTT was 0 ms and pending reliable bytes were 0 at every sample. The RTT resolution gives no useful latency distribution on this loopback run. The short CPU windows show substantial variation and do not establish a scaling curve. The workloads used a steady owner, one interior and synthetic movement with empty animation variables. Source-to-observer timing follows below. Ownership churn and representative scope under adverse packet conditions still need measurement before evaluating relevance indexing or update budgets.
+TX and RX ranges use the minimum and maximum of the sum across peers at each sample. These are the transport's recent byte-rate estimates. RTT was 0 ms and pending reliable bytes were 0 at every sample. The RTT resolution gives no useful latency distribution on this loopback run. The short CPU windows show substantial variation and do not establish a scaling curve. The workloads used a steady owner, one interior and synthetic movement with empty animation variables. Source-to-observer timing follows below. The sections below measure loopback handoff timing. Representative scope and adverse packet conditions still need measurement before evaluating relevance indexing or update budgets.
 
 The server and headless builds succeeded with `xmake build -j 8 SkyrimServerRunner` and `xmake build -P testlab/headless -j 4 everbound_headless`. They contain the change committed in `9f971f1b` and were built before the commit. The server startup identity was `v1.8.4-139-g4237735e`. SHA-256 values are `7cbcfb26f4fdcda0cdf4f8fd9f114a488e81931c5b05b8fe6a9da6049d782e8b` for `SkyrimTogetherServer.exe`, `107c3850ba1f069e976fb89169e72e045fb30a15cb78eb40c79e43f8d567cdf0` for `STServer.dll`, and `c21b68c1ae49d4a9921f456ab4d2e60ef9bbbb64216bce3546e410605021bb93` for `everbound_headless.exe`.
 
@@ -149,13 +149,37 @@ TestLab correlates the source timestamp immediately before movement serializatio
 | 8 | 32 | 12 | 110 | 770 | 11.898–15.585 | 16.600–17.979 | 26.157 |
 | 8 | 128 | 60 | 548 | 3,836 | 12.163–15.356 | 17.485–18.267 | 27.063 |
 
-Zero missing and duplicate full batches in the four measured windows. The numbers include client and server update scheduling and decoding. They cover TestLab loopback and steady ownership. Game simulation, WAN latency, and the time from ownership release to resumed movement remain unmeasured.
+Zero missing and duplicate full batches in the four measured windows. The numbers include client and server update scheduling and decoding. They cover TestLab loopback and steady ownership. The next section measures ownership release to resumed movement. Game simulation and WAN latency remain unmeasured.
 
 Raw artifacts: `testlab/runs/reliability-relay-latency-final-20261202-002736`. From `testlab`, run `./.venv/Scripts/python.exe scripts/replication_profile.py --clients 8 --actors 128 --seconds 60 --out runs/profile-latency-8x128`. Each observer reports a nearest-rank p95 and counts of missing or duplicate full batches. `tests/test_replication_profile.py` verifies window boundaries, reordered, missing and duplicate batches, the percentile values and rejection of negative elapsed time.
 
 The source builds passed with `xmake build -j 8 SkyrimServerRunner` and `xmake build -P testlab/headless -j 4 everbound_headless`. The server startup identity was `v1.8.4-143-g4baffff3`. SHA-256: `fdbc08a390c758c4bfb3f3a361836ed5732100087aa40b5e406cc84fcd84745c` (runner), `b117627f84230dccfa5cd06a14755f835708030657c8bcfc1c6b3b85be01ea49` (server DLL), `6e72510615dfd2a6bdbeef9f768c44fc88af46c1ce5bf432aa8b689e231f2bd1` (headless).
 
 The headless binary contains the source committed in `fcaa2b7bec4efc668318c036549c73d2a582533d` and was built before the commit. From `testlab`, `./.venv/Scripts/python.exe -m pytest -q -rx tests/test_replication_profile.py tests/test_replication_broadcast.py tests/test_movement_order.py tests/test_health_broadcast.py tests/test_inventory_fixtures.py` reported 26 passed and one expected failure in 96.74 s. The expected failure is the confirmed second origin correction loss.
+
+### Ownership handoff under replication load
+
+The opt-in `--ownership-handoff` phase starts after the steady profile. The current owner sends ordinary reliable `RequestOwnershipTransfer(Relinquish)` messages for each loaded NPC. All peers must decode the same successor and the next epoch for every actor. A successor resumes ordinary movement immediately after processing its grant and continues at the steady cadence. The profile requires the first epoch-two movement for every actor at every other peer, including the former owner. The same Windows performance counter times each release, the successor's decoded grant, and each observer's first decoded movement. The parser tests also reject missing observers and disagreement about the successor.
+
+| Clients | Actors | Run | Release to grant p95 (ms) | Release to observer movement p95 (ms) | First release to all observers (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 4 | 1 | 15.866 | 31.559 | 31.559 |
+| 2 | 32 | 1 | 26.277 | 31.689 | 31.716 |
+| 4 | 4 | 1 | 17.627 | 32.703 | 32.703 |
+| 4 | 32 | 1 | 20.141 | 35.785 | 35.809 |
+| 8 | 4 | 1 | 29.338 | 47.172 | 47.194 |
+| 8 | 32 | 1 | 14.004 | 31.982 | 32.022 |
+| 8 | 128 | 1 | 20.666 | 36.823 | 36.913 |
+| 8 | 128 | 2 | 21.047 | 36.969 | 37.180 |
+| 8 | 128 | 3 | 20.520 | 36.685 | 36.803 |
+
+All nine runs passed, covering 492 individual transfers and 3,084 actor-observer pairs. All clients stayed in the same interior, and the server chose one successor per run. Actor and connected-peer counts remained unchanged in the post-handoff samples. The release timings start as the source submits each request after the control file is observed. The p95 for movement uses actor-observer pairs. The final column measures the whole burst from the first release to the last expected observation. The workload uses simultaneous voluntary transfers of fresh actors with small state in loopback. It leaves WAN conditions, repeated churn in a single long-lived session, and native engine application open.
+
+Artifacts are in `testlab/runs/reliability-ownership-handoff-20261202-003636`. Reproduce one run from `testlab` with `./.venv/Scripts/python.exe scripts/replication_profile.py --clients 8 --actors 128 --seconds 6 --ownership-handoff --out runs/handoff-8x128`. The steady-only CLI also passed with 2 clients and 4 actors.
+
+The headless target built with `xmake build -P testlab/headless -j 4 everbound_headless`. SHA-256 `d50007d65ae9541ffff981bdde28845fd8a216055654849de4d56998c8d6a673`. This phase used the server binaries and startup identity recorded above.
+
+The headless binary contains the source committed in `90870695bf3a454c4726acd0a45bd37e73479dd5` and was built before that commit. From `testlab`, `./.venv/Scripts/python.exe -m pytest -q -rx tests/test_replication_profile.py tests/test_movement_order.py tests/test_replication_broadcast.py tests/test_health_broadcast.py tests/test_inventory_fixtures.py` returned 29 passes and one expected inventory correction failure in 96.72 s.
 
 ## Independent review of ESLoader exclusion
 
