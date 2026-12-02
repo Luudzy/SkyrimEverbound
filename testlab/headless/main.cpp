@@ -41,6 +41,7 @@
 #include <Messages/EnterInteriorCellRequest.h>
 #include <Messages/EnterExteriorCellRequest.h>
 #include <Messages/SendChatMessageRequest.h>
+#include <Messages/NotifyChatMessageBroadcast.h>
 #include <Messages/NotifyRemoveCharacter.h>
 #include <Messages/NotifyActionEvents.h>
 #include <Messages/NotifyHealthChangeBroadcast.h>
@@ -440,7 +441,16 @@ public:
         if (opcode == kNotifyServerShutdown)
         {
             auto pNotice = CastUnique<NotifyServerShutdown>(std::move(pMessage));
+            m_receivedShutdown = true;
             std::cout << "[client] ServerShutdownNotice grace_ms=" << pNotice->GraceMs << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyChatMessageBroadcast && (m_mode == "broadcast-sender" || m_mode == "broadcast-observer"))
+        {
+            auto pChat = CastUnique<NotifyChatMessageBroadcast>(std::move(pMessage));
+            if (pChat->MessageType == kGlobalChat)
+                std::cout << "[client] BroadcastProbe " << pChat->PlayerName << ' ' << pChat->ChatMessage << '\n' << std::flush;
             return;
         }
 
@@ -477,6 +487,9 @@ public:
                       << " ModsCount=" << pResp->UserMods.ModList.size()
                       << " Difficulty=" << pResp->Settings.Difficulty << " ProtagonistMode=" << pResp->Settings.ProtagonistMode
                       << "\n" << std::flush;
+
+            if (m_mode == "broadcast-sender" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted)
+                SendMsg(MakePlayerAssignRequest(901));
 
             if (m_mode == "chat-prespawn" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentBig)
             {
@@ -1021,6 +1034,19 @@ public:
                       << " OwnershipEpoch=" << pResp->OwnershipEpoch
                       << " Owner=" << (pResp->Owner ? 1 : 0)
                       << "\n" << std::flush;
+
+            if (m_mode == "broadcast-sender" && pResp->Cookie == 901 && pResp->Owner)
+            {
+                SendChatMessageRequest chat{};
+                chat.MessageType = kGlobalChat;
+                chat.ChatMessage.assign(768, 'A');
+                SendMsg(chat);
+                chat.ChatMessage = "gap";
+                SendMsg(chat);
+                chat.ChatMessage.assign(768, 'B');
+                SendMsg(chat);
+                return;
+            }
 
             if (m_mode == "action-replay" && pResp->Cookie == 721 && pResp->Owner)
             {
@@ -1759,6 +1785,7 @@ public:
 
     bool m_connected{false};
     bool m_disconnected{false};
+    bool m_receivedShutdown{false};
     bool m_gotAuthResponse{false};
     bool m_sentDupAuth{false};
     bool m_sentAssign{false};
@@ -1864,6 +1891,12 @@ int main(int argc, char** argv)
 
         if (client.m_disconnected)
             break;
+
+        if ((mode == "broadcast-sender" || mode == "broadcast-observer") && client.m_receivedShutdown)
+        {
+            client.Close();
+            break;
+        }
 
         if (mode == "valid" && client.m_gotAuthResponse)
         {
