@@ -6,6 +6,12 @@
 #include <Events/UpdateEvent.h>
 #include <Utils.h>
 
+namespace
+{
+constexpr size_t kMaxTasksPerFrame = 512;
+constexpr uint64_t kFrameBudgetUs = 4000;
+} // namespace
+
 RunnerService::RunnerService(entt::dispatcher& aDispatcher) noexcept
     : m_dispatcher(aDispatcher)
     , m_disconnectedConnection(aDispatcher.sink<DisconnectedEvent>().connect<&RunnerService::OnDisconnected>(this))
@@ -45,5 +51,22 @@ bool RunnerService::QueueForSession(std::function<void()> aFunctor) noexcept
 void RunnerService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
 {
     Utils::NoteUpdateThread();
-    m_runner.Drain();
+    const auto cResult = m_runner.Drain(kMaxTasksPerFrame, kFrameBudgetUs);
+
+    static uint64_t s_lastLoggedDrops = 0;
+    const uint64_t cDrops = m_runner.DroppedOverflow();
+    if (cDrops != s_lastLoggedDrops)
+    {
+        s_lastLoggedDrops = cDrops;
+        spdlog::warn(
+            "RunnerService queue overflow: total_dropped={} capacity={} peak={}",
+            cDrops, m_runner.Capacity(), m_runner.PeakPending());
+    }
+
+    if (cResult.HitBudget && cResult.Deferred > 0)
+    {
+        spdlog::debug(
+            "RunnerService frame budget reached: executed={} deferred={} cancelled={}",
+            cResult.Executed, cResult.Deferred, cResult.Cancelled);
+    }
 }
