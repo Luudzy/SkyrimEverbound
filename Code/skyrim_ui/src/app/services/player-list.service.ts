@@ -23,6 +23,9 @@ export class PlayerListService implements OnDestroy {
   private cellSubscription: Subscription;
   private partyInviteReceivedSubscription: Subscription;
 
+  private readonly inviteRetryDelayMs = 3000;
+  private readonly inviteRetryTimers = new Map<number, number>();
+
   private isConnect = false;
 
   constructor(
@@ -41,10 +44,12 @@ export class PlayerListService implements OnDestroy {
   }
 
   ngOnDestroy() {
+    this.clearInviteRetryTimers();
     this.debugSubscription.unsubscribe();
     this.connectionSubscription.unsubscribe();
     this.playerConnectedSubscription.unsubscribe();
     this.playerDisconnectedSubscription.unsubscribe();
+    this.memberKickedSubscription.unsubscribe();
     this.cellSubscription.unsubscribe();
     this.partyInviteReceivedSubscription.unsubscribe();
   }
@@ -62,6 +67,7 @@ export class PlayerListService implements OnDestroy {
           return;
         }
         this.isConnect = connect;
+        this.clearInviteRetryTimers();
         this.playerList.next(undefined);
 
         this.updatePlayerList();
@@ -85,6 +91,7 @@ export class PlayerListService implements OnDestroy {
     this.playerDisconnectedSubscription =
       this.clientService.playerDisconnectedChange.subscribe(
         (playerDisco: Player) => {
+          this.clearInviteRetryTimer(playerDisco.id);
           const playerList = this.getPlayerList();
 
           if (playerList) {
@@ -101,11 +108,7 @@ export class PlayerListService implements OnDestroy {
   private onMemberKicked() {
     this.memberKickedSubscription =
       this.clientService.memberKickedChange.subscribe((playerId: number) => {
-        const playerList = this.getPlayerList();
-        const players = playerList.players.find(
-          player => player.id !== playerId,
-        );
-        players.hasBeenInvited = false;
+        this.allowInviteRetry(playerId);
       });
   }
 
@@ -169,15 +172,21 @@ export class PlayerListService implements OnDestroy {
   }
 
   public sendPartyInvite(inviteeId: number) {
-    const playerList = this.getPlayerList();
-
-    if (playerList) {
-      this.getPlayerById(inviteeId).hasBeenInvited = true;
-
-      this.updatePlayerList();
-
-      this.clientService.createPartyInvite(inviteeId);
+    const invitee = this.getPlayerById(inviteeId);
+    if (!this.isConnect || !invitee || invitee.hasBeenInvited) {
+      return;
     }
+
+    this.clearInviteRetryTimer(inviteeId);
+    invitee.hasBeenInvited = true;
+    // The server can decline the request without an acknowledgement. Allow a
+    // retry after a short per-player cooldown even if no response arrives.
+    this.inviteRetryTimers.set(
+      inviteeId,
+      window.setTimeout(() => this.allowInviteRetry(inviteeId), this.inviteRetryDelayMs),
+    );
+    this.updatePlayerList();
+    this.clientService.createPartyInvite(inviteeId);
   }
 
   public acceptPartyInvite(inviterId: number) {
@@ -196,8 +205,30 @@ export class PlayerListService implements OnDestroy {
     return this.getPlayerList().players.find(player => player.id === playerId);
   }
 
+  private allowInviteRetry(playerId: number) {
+    this.clearInviteRetryTimer(playerId);
+    const player = this.playerList.getValue()?.players.find(p => p.id === playerId);
+    if (player?.hasBeenInvited) {
+      player.hasBeenInvited = false;
+      this.updatePlayerList();
+    }
+  }
+
+  private clearInviteRetryTimer(playerId: number) {
+    window.clearTimeout(this.inviteRetryTimers.get(playerId));
+    this.inviteRetryTimers.delete(playerId);
+  }
+
+  private clearInviteRetryTimers() {
+    for (const timer of this.inviteRetryTimers.values()) {
+      window.clearTimeout(timer);
+    }
+    this.inviteRetryTimers.clear();
+  }
+
   public resetHasBeenInvitedFlags() {
-    const playerList = this.getPlayerList();
+    this.clearInviteRetryTimers();
+    const playerList = this.playerList.getValue();
 
     if (playerList) {
       for (const player of playerList.players) {
