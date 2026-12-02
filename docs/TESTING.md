@@ -76,7 +76,7 @@ Run from a built tree with `Tools/Scripts/run-unit-tests.ps1` (does not build). 
 | `TPTests` | pass | n/a |
 | `Console_Tests` | pass | n/a |
 | `Resources_Tests` | pass | n/a |
-| `ESLoader_Tests` | **known fail** | needs a Skyrim `Data\` directory plus `loadorder.txt` next to the binary (`Code/components/es_loader/ESLoaderTest.cpp`) |
+| `ESLoader_Tests` | **known fail** | needs Skyrim `Data\` + `loadorder.txt` AND upstream `Code/components/es_loader/ESLoader.cpp:49-54` commented out `LoadFiles()` returning an empty collection (null-guarded with `ASSERT_NE` so it fails cleanly instead of SEH crashing) |
 | `TiltedReverse_Tests` | **known fail** | loads `DLL.dll`/`DLL_r.dll`, which is not built, and calls `GetProcAddress` without a null check (access violation) |
 
 The script never hides a state change: a known-fail test that starts passing exits with code 2. Known failures are not fixed; do not describe them as passing. No workflow result from GitHub-hosted CI exists yet.

@@ -5,6 +5,10 @@
 
 #include <TiltedCore/MimallocAllocator.hpp>
 #include <mimalloc.h>
+#include <type_traits>
+
+static_assert(std::is_trivially_destructible_v<ActorExtension>, "ActorExtension must stay trivially destructible (no destructor hook 37175)");
+static_assert(alignof(ExActor) <= 16 && alignof(ExPlayerCharacter) <= 16, "ExActor/ExPlayerCharacter alignment must remain within GameHeap guarantees");
 
 #pragma optimize("", off)
 
@@ -66,9 +70,10 @@ void* TP_MAKE_THISCALL(HookFormAllocate, GameHeap, size_t aSize, size_t aAlignme
     if (pExtension)
     {
         new (pExtension) ActorExtension;
-        // EVB-ENG-01: provenance record. Only allocations originally sized as Actor/PlayerCharacter receive an
-        // ActorExtension, and ActorExtension is trivially destructible so skipping destructor hook 37175 leaks 0 bytes.
-        spdlog::debug("actor_extension event=constructed object={} size={} thread={}", pPointer, aSize, GetCurrentThreadId());
+        // EVB-ENG-01 / N16: only allocations originally sized as Actor/PlayerCharacter receive an ActorExtension.
+        // Avoid hot-path spdlog locking inside GameHeap::Allocate unless trace logging is explicitly enabled.
+        if (spdlog::should_log(spdlog::level::trace))
+            spdlog::trace("actor_extension event=constructed object={} size={} thread={}", pPointer, aSize, GetCurrentThreadId());
     }
 
     return pPointer;
@@ -86,8 +91,14 @@ void Memory::Free(void* apData) noexcept
 
 static bool IsFormAllocateReplacedByEF(TFormAllocate** appOutEngineFixesAlloc) noexcept
 {
+    HMODULE hEngineFixes = GetModuleHandleW(L"EngineFixes.dll");
+    if (!hEngineFixes)
+        return false;
+
     POINTER_SKYRIMSE(TFormAllocate, s_formAllocate, 68115);
     TFormAllocate* pFormAllocate = s_formAllocate.Get();
+    if (!pFormAllocate || !*pFormAllocate)
+        return false;
 
     auto opcodeBytes = reinterpret_cast<uint16_t*>(*pFormAllocate);
     uint8_t shift = 0;
@@ -96,13 +107,15 @@ static bool IsFormAllocateReplacedByEF(TFormAllocate** appOutEngineFixesAlloc) n
         shift = 6;
     else if (*opcodeBytes == 0xB848) // 'mov' opcode '48 B8' comes before the virtual address we're after
         shift = 2;
+    else
+        return false;
 
     auto possibleEfAllocAddress = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uint8_t*>(*pFormAllocate) + shift);
 
-    MEMORY_BASIC_INFORMATION mbi;
+    MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery((void*)possibleEfAllocAddress, &mbi, sizeof(mbi)) != 0)
     {
-        if (mbi.AllocationBase == GetModuleHandleW(L"EngineFixes.dll"))
+        if (mbi.AllocationBase == hEngineFixes)
         {
             *appOutEngineFixesAlloc = reinterpret_cast<TFormAllocate*>(possibleEfAllocAddress);
             return true;
