@@ -8,6 +8,8 @@
 
 Um fork independente de Skyrim Together Reborn que busca manter missões, NPCs e inventários sincronizados em sessões multiplayer longas.
 
+[![Status pré-alpha](https://img.shields.io/badge/Status-pr%C3%A9--alpha-765d3d?style=flat-square)](docs-everbound/EVB-CANDIDATE-MANIFEST.md) [![Skyrim SE 1.7.104.0](https://img.shields.io/badge/Skyrim%20SE-1.7.104.0-354b60?style=flat-square)](docs/COMPATIBILITY.md) [![Licença GPL-3.0-or-later](https://img.shields.io/badge/Licen%C3%A7a-GPL--3.0--or--later-354b60?style=flat-square)](LICENSE)
+
 [English](README.md) · [Roadmap](ROADMAP.md) · [Compatibilidade](docs/COMPATIBILITY.md) · [Como contribuir](CONTRIBUTING.md)
 
 </div>
@@ -17,19 +19,36 @@ Um fork independente de Skyrim Together Reborn que busca manter missões, NPCs e
 >
 > Os testes automatizados passaram, e os testes com dois clientes no Skyrim já começaram. A validação da campanha completa segue pendente. [Candidato de QA](docs-everbound/EVB-CANDIDATE-MANIFEST.md) · [Status das versões](https://github.com/Luudzy/SkyrimEverbound/releases)
 
-## Um grupo, uma história
+## A experiência cooperativa
 
-O **Modo Protagonista** é uma opção experimental do servidor. O líder do grupo avança a história compartilhada, enquanto os companheiros podem explorar, lutar e negociar. A simulação dos NPCs pode passar de um cliente para outro à medida que os jogadores entram ou saem de uma área.
+<table>
+  <tr>
+    <td><img src="branding/readme-protagonist.jpg" alt="Dois viajantes estudam um mapa à luz de uma lamparina" width="208"></td>
+    <td><strong>Modo Protagonista</strong><br>Uma opção experimental do servidor em que o líder avança as missões compartilhadas, enquanto os companheiros podem explorar, lutar e negociar.<br><a href="docs-everbound/REQ-PROTAGONISTA-E-SYNC.md">Como o modo funciona</a></td>
+  </tr>
+  <tr>
+    <td><img src="branding/readme-quest-npcs.jpg" alt="Um guarda solitário sob um arco de pedra coberto de neve" width="208"></td>
+    <td><strong>NPCs de missão</strong><br>Um piloto em <em>Dragon Rising</em> dá a cada soldado criado pela missão uma identidade compartilhada, para que os dois clientes reconheçam o mesmo NPC.<br><a href="docs-everbound/EVB-QER-MQ104.md">Registro de entidades de missão</a></td>
+  </tr>
+  <tr>
+    <td><img src="branding/readme-inventory.jpg" alt="Um baú aberto guarda um manto dobrado e luvas de couro" width="208"></td>
+    <td><strong>Inventário e equipamento</strong><br>O servidor reconhece operações de inventário repetidas, e o cliente reconcilia o equipamento quando os atores são carregados.<br><a href="docs-everbound/EVB-INV-transacao-inventario.md">Projeto de inventário</a></td>
+  </tr>
+</table>
 
-Ative no servidor com `Gameplay:bProtagonistMode=true`. [Como o modo funciona e o que foi testado](docs-everbound/REQ-PROTAGONISTA-E-SYNC.md)
+## Como o progresso é compartilhado
 
-## O que o Everbound está melhorando
+```mermaid
+flowchart LR
+    Leader["Líder do grupo"] -->|"Avança a missão"| Server["Servidor dedicado"]
+    Server -->|"Repassa o progresso"| Companions["Companheiros"]
+    classDef protagonist fill:#4a3928,stroke:#ab8959,color:#fff4e5
+    classDef participant fill:#25374a,stroke:#718299,color:#eef3f8
+    class Leader protagonist
+    class Server,Companions participant
+```
 
-| Área | O que muda no cooperativo |
-| --- | --- |
-| **NPCs de missão** | Um piloto em *Dragon Rising* dá aos NPCs criados pela missão uma identidade compartilhada, para que os clientes reconheçam o mesmo soldado. [Registro de entidades de missão](docs-everbound/EVB-QER-MQ104.md) |
-| **Inventário e equipamento** | O servidor reconhece operações de inventário repetidas, e o cliente reconcilia o equipamento quando os atores são carregados. [Projeto de inventário](docs-everbound/EVB-INV-transacao-inventario.md) |
-| **Simulação dos atores** | O protocolo registra quem simula cada ator e rejeita atualizações antigas após a troca de responsável. [Protocolo de rede](docs/NETWORK.md) |
+Ative o Modo Protagonista com `Gameplay:bProtagonistMode=true`. A simulação dos NPCs pode passar de um cliente para outro à medida que os jogadores entram ou saem de uma área. O protocolo pode descartar ações atrasadas do cliente que antes simulava o ator. [Protocolo de rede](docs/NETWORK.md)
 
 ## Alvo atual de testes
 
