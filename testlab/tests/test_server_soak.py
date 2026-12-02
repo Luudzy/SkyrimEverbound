@@ -11,7 +11,7 @@ if str(TESTLAB_ROOT) not in sys.path:
     sys.path.insert(0, str(TESTLAB_ROOT))
 
 from lab.server import DedicatedServer  # noqa: E402
-from scripts.server_soak import HEADLESS, run_soak, sample_entity_counts  # noqa: E402
+from scripts.server_soak import HEADLESS, run_soak, sample_replication_stats  # noqa: E402
 
 
 @pytest.mark.server
@@ -146,7 +146,8 @@ def test_replication_entity_samples_follow_object_registration_and_disconnect(en
         pytest.skip("BLOCKED: server and headless builds are required")
 
     with DedicatedServer(run_dir / "server-entity-samples") as server:
-        baseline = sample_entity_counts(server)
+        baseline, baseline_peers = sample_replication_stats(server)
+        assert baseline_peers == []
         path = server.run_dir / "client.log"
         with path.open("wb") as log:
             client = subprocess.Popen(
@@ -161,7 +162,11 @@ def test_replication_entity_samples_follow_object_registration_and_disconnect(en
                     pytest.fail(path.read_text("utf-8", "replace"))
                 time.sleep(0.05)
 
-            loaded = sample_entity_counts(server)
+            loaded, loaded_peers = sample_replication_stats(server)
+            assert len(loaded_peers) == 1, loaded_peers
+            peer = loaded_peers[0]
+            assert peer["rtt_ms"] is not None and peer["rtt_ms"] >= 0, peer
+            assert peer["tx_bytes_per_s"] >= 0 and peer["rx_bytes_per_s"] >= 0, peer
             assert loaded["players"] == 1, loaded
             assert loaded["actors"] == baseline["actors"] + 1, loaded
             assert loaded["objects"] == baseline["objects"] + 2, loaded
@@ -169,10 +174,11 @@ def test_replication_entity_samples_follow_object_registration_and_disconnect(en
 
             assert client.wait(timeout=10) == 0, path.read_text("utf-8", "replace")
             deadline = time.monotonic() + 5
-            after = sample_entity_counts(server)
+            after, remaining_peers = sample_replication_stats(server)
             while after["players"] != 0 and time.monotonic() < deadline:
                 time.sleep(0.05)
-                after = sample_entity_counts(server)
+                after, remaining_peers = sample_replication_stats(server)
+            assert remaining_peers == []
             for field in ("players", "live", "actors", "objects", "inventories"):
                 assert after[field] == baseline[field], (baseline, loaded, after)
             assert after["slots"] >= loaded["live"], (baseline, loaded, after)

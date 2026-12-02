@@ -41,9 +41,13 @@ REPLICATION_STATS = re.compile(
     r"\[ReplicationStats\] sample=(\d+) players=(\d+) live=(\d+) slots=(\d+) actors=(\d+) objects=(\d+) inventories=(\d+)"
 )
 ENTITY_FIELDS = ("players", "live", "slots", "actors", "objects", "inventories")
+REPLICATION_PEER = re.compile(
+    r"\[ReplicationPeer\] sample=(\d+) player=(\d+) rtt_ms=(-?\d+) "
+    r"tx_bps=(\d+\.\d+) rx_bps=(\d+\.\d+) pending_reliable=(\d+)"
+)
 
 
-def sample_entity_counts(server: DedicatedServer) -> dict[str, int]:
+def sample_replication_stats(server: DedicatedServer) -> tuple[dict[str, int], list[dict]]:
     sample_id = str(time.monotonic_ns())
     helper = TESTLAB_ROOT / "lab" / "console_quit.py"
     subprocess.run(
@@ -52,9 +56,17 @@ def sample_entity_counts(server: DedicatedServer) -> dict[str, int]:
     )
     deadline = time.monotonic() + 4
     while time.monotonic() < deadline:
-        for request, *values in REPLICATION_STATS.findall(server.log_text()):
+        log = server.log_text()
+        for request, *values in REPLICATION_STATS.findall(log):
             if request == sample_id:
-                return dict(zip(ENTITY_FIELDS, map(int, values)))
+                peers = [
+                    {"player": int(player), "rtt_ms": int(rtt) if int(rtt) >= 0 else None,
+                     "tx_bytes_per_s": float(tx), "rx_bytes_per_s": float(rx),
+                     "pending_reliable_bytes": int(pending)}
+                    for token, player, rtt, tx, rx, pending in REPLICATION_PEER.findall(log)
+                    if token == sample_id
+                ]
+                return dict(zip(ENTITY_FIELDS, map(int, values))), peers
         time.sleep(0.05)
     raise TimeoutError("server did not log an entity sample")
 
@@ -174,11 +186,12 @@ def run_soak(
     hold_results: list[dict] = []
     churn_workers_finished = True
     entity_samples = {}
+    transport_samples = {}
     entity_errors = []
 
     def sample_phase(phase: str) -> None:
         try:
-            entity_samples[phase] = sample_entity_counts(srv)
+            entity_samples[phase], transport_samples[phase] = sample_replication_stats(srv)
         except (OSError, subprocess.SubprocessError) as exc:
             entity_errors.append(f"{phase}: {exc}")
 
@@ -412,6 +425,7 @@ def run_soak(
             "actual_duration_s": actual_duration_s,
             "after_churn": after_churn,
             "entities": entity_samples,
+            "transport_peers": transport_samples,
         },
         "failures": failures,
     }
@@ -454,7 +468,7 @@ def main() -> int:
     ap.add_argument(
         "--entity-samples",
         action="store_true",
-        help="Record dedicated server entity counts at baseline, mid-workload and after churn.",
+        help="Record server entity counts and per-peer transport status at baseline, mid-workload and after churn.",
     )
     ap.add_argument(
         "--interval",

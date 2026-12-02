@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -6,6 +7,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
 
 #include <EncodingPch.h>
 #include <BuildInfo.h>
@@ -157,7 +159,7 @@ public:
     {
     }
 
-    bool SendMsg(const ClientMessage& acMessage)
+    bool SendMsg(const ClientMessage& acMessage, EPacketFlags aFlags = kReliable)
     {
         static thread_local ScratchAllocator s_allocator(1 << 18);
         struct ScopedReset { ~ScopedReset() { s_allocator.Reset(); } } guard;
@@ -172,8 +174,22 @@ public:
         acMessage.Serialize(writer);
 
         PacketView packet(reinterpret_cast<char*>(buffer.GetWriteData()), writer.Size());
-        Client::Send(&packet, kReliable);
+        Client::Send(&packet, aFlags);
         return true;
+    }
+
+    void SendProfileMovement()
+    {
+        ClientReferencesMoveRequest request;
+        request.Tick = GetClock().GetCurrentTick();
+        for (const auto& actor : m_assignResponses)
+        {
+            auto& movement = request.Updates[actor.serverId];
+            movement.CellId = {0, 0x9644u};
+            movement.Position = glm::vec3(static_cast<float>(request.Tick % 500), static_cast<float>(actor.cookie), 0.f);
+            request.OwnershipEpochs[actor.serverId] = actor.ownershipEpoch;
+        }
+        SendMsg(request, kUnreliableNoNagle);
     }
 
     // EVB_CLIENT_VERSION overrides the announced version (lets the same client talk to a saved v1.8.4 baseline server).
@@ -446,6 +462,22 @@ public:
             return;
         }
 
+        if (opcode == kServerReferencesMoveRequest && m_mode == "replication-observer")
+        {
+            const auto pSnapshot = CastUnique<ServerReferencesMoveRequest>(std::move(pMessage));
+            if (!m_profileReady)
+            {
+                for (const auto& [id, movement] : pSnapshot->Updates)
+                    m_profileSeen.insert(id);
+                if (m_profileSeen.size() >= static_cast<size_t>(m_claimId))
+                {
+                    m_profileReady = true;
+                    std::cout << "[client] PROFILE_OBSERVED actors=" << m_profileSeen.size() << '\n' << std::flush;
+                }
+            }
+            return;
+        }
+
         if (opcode == kNotifyChatMessageBroadcast && (m_mode == "broadcast-sender" || m_mode == "broadcast-observer"))
         {
             auto pChat = CastUnique<NotifyChatMessageBroadcast>(std::move(pMessage));
@@ -487,6 +519,23 @@ public:
                       << " ModsCount=" << pResp->UserMods.ModList.size()
                       << " Difficulty=" << pResp->Settings.Difficulty << " ProtagonistMode=" << pResp->Settings.ProtagonistMode
                       << "\n" << std::flush;
+
+            if ((m_mode == "replication-source" || m_mode == "replication-observer") &&
+                pResp->Type == AuthenticationResponse::ResponseType::kAccepted)
+            {
+                EnterInteriorCellRequest enter{};
+                enter.CellId = {0, 0x9644u};
+                SendMsg(enter);
+                if (m_mode == "replication-source")
+                {
+                    for (uint32_t index = 0; index < static_cast<uint32_t>(m_claimId); ++index)
+                    {
+                        auto request = MakeNpcAssignRequest(1001 + index, 0x56000u + index, 0x6789u);
+                        request.WorldSpaceId = {};
+                        SendMsg(request);
+                    }
+                }
+            }
 
             if (m_mode == "broadcast-sender" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted)
                 SendMsg(MakePlayerAssignRequest(901));
@@ -1159,6 +1208,13 @@ public:
         {
             auto pResp = CastUnique<AssignCharacterResponse>(std::move(pMessage));
             m_assignResponses.push_back({pResp->Cookie, pResp->ServerId, pResp->OwnershipEpoch, pResp->Owner});
+            if (m_mode == "replication-source" && m_assignResponses.size() == static_cast<size_t>(m_claimId))
+            {
+                m_profileReady = std::all_of(m_assignResponses.begin(), m_assignResponses.end(),
+                    [](const AssignRecord& acRecord) { return acRecord.owner && acRecord.ownershipEpoch != 0; });
+                if (m_profileReady)
+                    std::cout << "[client] PROFILE_SOURCE actors=" << m_assignResponses.size() << '\n' << std::flush;
+            }
             std::cout << "[client] AssignCharacterResponse: Cookie=" << pResp->Cookie
                       << " ServerId=" << pResp->ServerId
                       << " OwnershipEpoch=" << pResp->OwnershipEpoch
@@ -2021,6 +2077,8 @@ public:
     bool m_connected{false};
     bool m_disconnected{false};
     bool m_receivedShutdown{false};
+    bool m_profileReady{false};
+    std::unordered_set<uint32_t> m_profileSeen;
     bool m_gotAuthResponse{false};
     bool m_sentDupAuth{false};
     bool m_sentAssign{false};
@@ -2106,6 +2164,13 @@ int main(int argc, char** argv)
         return 2;
     }
 
+    const bool cReplicationProfile = mode == "replication-source" || mode == "replication-observer";
+    if (cReplicationProfile && (claimId < 1 || claimId > 128))
+    {
+        std::cerr << "[client] The replication profile requires an actor count between 1 and 128 in --claim-id.\n";
+        return 2;
+    }
+
     const std::string endpoint = host + ":" + std::to_string(port);
     std::cout << "[client] Mode=" << mode << " Endpoint=" << endpoint << "\n" << std::flush;
 
@@ -2120,6 +2185,7 @@ int main(int argc, char** argv)
     }
 
     const auto start = std::chrono::steady_clock::now();
+    auto nextMovement = start;
     while (true)
     {
         client.Update();
@@ -2137,7 +2203,13 @@ int main(int argc, char** argv)
             break;
         }
 
-        if ((mode == "broadcast-sender" || mode == "broadcast-observer") && client.m_receivedShutdown)
+        if (mode == "replication-source" && client.m_profileReady && now >= nextMovement)
+        {
+            client.SendProfileMovement();
+            nextMovement = now + std::chrono::milliseconds(100);
+        }
+
+        if ((cReplicationProfile || mode == "broadcast-sender" || mode == "broadcast-observer") && client.m_receivedShutdown)
         {
             client.Close();
             break;
@@ -2349,6 +2421,9 @@ int main(int argc, char** argv)
 
     if (mode == "inv-disconnect-mid" || mode == "fault-stateful-storm")
         return (client.m_gotAuthResponse && client.m_invDisconnectMidDone) ? 0 : 1;
+
+    if (cReplicationProfile)
+        return client.m_profileReady && client.m_receivedShutdown ? 0 : 1;
 
     return client.m_gotAuthResponse ? 0 : 1;
 }
