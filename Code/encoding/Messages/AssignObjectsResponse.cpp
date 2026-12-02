@@ -1,12 +1,15 @@
 #include <Messages/AssignObjectsResponse.h>
 
+#include <algorithm>
+
 void AssignObjectsResponse::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
-    aWriter.WriteBits(Objects.size() & 0xFF, 8);
+    const size_t count = std::min<size_t>(Objects.size(), 0xFFu);
+    aWriter.WriteBits(count & 0xFF, 8);
 
-    for (const auto& object : Objects)
+    for (size_t i = 0; i < count; ++i)
     {
-        object.Serialize(aWriter);
+        Objects[i].Serialize(aWriter);
     }
 }
 

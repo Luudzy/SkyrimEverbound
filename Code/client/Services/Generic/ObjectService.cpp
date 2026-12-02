@@ -155,6 +155,7 @@ void ObjectService::OnCellChange(const CellChangeEvent& acEvent) noexcept
     // Door seemed to be at the wrong form id (29, now 32), verify this.
     Vector<TESObjectREFR*> objects = pCell->GetRefsByFormTypes(formTypes);
 
+    constexpr size_t kMaxAssignObjectsPerMessage = 255;
     AssignObjectsRequest request{};
 
     const Set<const TESObjectREFR*> playerStashContainers = GetPlayerStashContainers();
@@ -184,13 +185,19 @@ void ObjectService::OnCellChange(const CellChangeEvent& acEvent) noexcept
             objectData.CurrentLockData.LockLevel = pLock->lockLevel;
         }
 
-        if (pObject->baseForm->formType == FormType::Container)
+        if (pObject->baseForm && pObject->baseForm->formType == FormType::Container)
             objectData.CurrentInventory = pObject->GetInventory();
 
         request.Objects.push_back(objectData);
+        if (request.Objects.size() >= kMaxAssignObjectsPerMessage)
+        {
+            m_transport.Send(request);
+            request.Objects.clear();
+        }
     }
 
-    m_transport.Send(request);
+    if (!request.Objects.empty())
+        m_transport.Send(request);
 }
 
 void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& acMessage) noexcept
