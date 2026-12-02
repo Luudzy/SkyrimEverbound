@@ -289,27 +289,14 @@ const AnimationGraphDescriptor* BehaviorVar::ConstructModdedDescriptor(
     std::set<uint32_t> floatVarSorted(floatVar.begin(), floatVar.end());
     std::set<uint32_t> intVarSorted(intVar.begin(), intVar.end());
 
-    // Reshape the (sorted, unique) sets to vectors
-    TiltedPhoques::Vector<uint32_t> boolVector(boolVarSorted.begin(), boolVarSorted.end());
-    TiltedPhoques::Vector<uint32_t> floatVector(floatVarSorted.begin(), floatVarSorted.end());
-    TiltedPhoques::Vector<uint32_t> intVector(intVarSorted.begin(), intVarSorted.end());
+    AnimationGraphDescriptor descriptor;
+    descriptor.BooleanLookUpTable.assign(boolVarSorted.begin(), boolVarSorted.end());
+    descriptor.FloatLookupTable.assign(floatVarSorted.begin(), floatVarSorted.end());
+    descriptor.IntegerLookupTable.assign(intVarSorted.begin(), intVarSorted.end());
 
-    // Construct a new descriptor
-    auto panimGraphDescriptor = new AnimationGraphDescriptor();
-
-    // This is a bit grubby, but it IS a struct with public members.
-    // Maybe the devs will help us out by agreeing to an additional constructor.
-    panimGraphDescriptor->BooleanLookUpTable = boolVector;
-    panimGraphDescriptor->FloatLookupTable = floatVector;
-    panimGraphDescriptor->IntegerLookupTable = intVector;
-
-    // Add the new graph to the known behavior graphs
-    // TODO: doesn't handle case of the acNewHash already existing.
-    // That has to be addressed before we can support just adding
-    // more pre-existing vars to sync. For now, only get here
-    // when mods have changed the hash.
-    new AnimationGraphDescriptorManager::Builder(AnimationGraphDescriptorManager::Get(), acNewHash, *panimGraphDescriptor);
-    return AnimationGraphDescriptorManager::Get().GetDescriptor(acNewHash);
+    auto& manager = AnimationGraphDescriptorManager::Get();
+    AnimationGraphDescriptorManager::Builder{manager, acNewHash, std::move(descriptor)};
+    return manager.GetDescriptor(acNewHash);
 }
 
 const AnimationGraphDescriptor* BehaviorVar::Patch(BSAnimationGraphManager* apManager, Actor* apActor)
