@@ -99,7 +99,10 @@ void QuestService::OnUpdate(const UpdateEvent&) noexcept
         if (HeldStages* pHeld = GetHeldStages(questFormId, pQuest))
         {
             ReleaseStagesForWaitingPhases(pQuest, *pHeld);
-            ReleaseUncheckedStages(pQuest, *pHeld);
+            // Re-resolve quest and HeldStages after potentially reentrant ScriptSetStage calls.
+            pQuest = Cast<TESQuest>(TESForm::GetById(questFormId));
+            if (HeldStages* pPostHeld = GetHeldStages(questFormId, pQuest))
+                ReleaseUncheckedStages(pQuest, *pPostHeld);
         }
     }
 }
@@ -126,7 +129,15 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
     if (!m_world.Get().GetPartyService().IsInParty())
     {
         if (apEvent->started)
-            NotifyOverlayOfQuestUpdate(apEvent->formId);
+        {
+            m_world.GetRunner().QueueForSession(
+                [this, alive = m_alive, formId = apEvent->formId]()
+                {
+                    if (!alive->load(std::memory_order_acquire))
+                        return;
+                    NotifyOverlayOfQuestUpdate(formId);
+                });
+        }
         return BSTEventResult::kOk;
     }
 
@@ -136,24 +147,10 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
     {
         if (IsNonSyncableQuest(pQuest))
             return BSTEventResult::kOk;
-     
-        if (pQuest->type == TESQuest::Type::None || pQuest->type == TESQuest::Type::Miscellaneous)
-        {
-            // Perhaps redundant, but necessary. We need the logging and
-            // the lambda coming up is queued and runs later
-            GameId Id;
-            auto& modSys = m_world.GetModSystem();
-            if (modSys.GetServerModId(pQuest->formID, Id))
-            {
-                spdlog::info(__FUNCTION__ ": queuing type none/misc quest gameId {:X} questStage {} questStatus {} questType {} formId {:X} name {}",
-                             Id.LogFormat(),  pQuest->currentStage, pQuest->IsStopped() ? RequestQuestUpdate::Stopped : RequestQuestUpdate::Started,
-                             static_cast<std::underlying_type_t<TESQuest::Type>>(pQuest->type), 
-                             pQuest->formID, pQuest->fullName.value.AsAscii());
-            }
-        }
-        
+
+        const String questName = pQuest->fullName.value.AsAscii();
         m_world.GetRunner().QueueForSession(
-            [this, alive = m_alive, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = pQuest->IsStopped(), type = pQuest->type]()
+            [this, alive = m_alive, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = pQuest->IsStopped(), type = pQuest->type, questName]()
             {
                 if (!alive->load(std::memory_order_acquire))
                     return;
@@ -161,11 +158,17 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
                 auto& modSys = m_world.GetModSystem();
                 if (modSys.GetServerModId(formId, Id))
                 {
+                    if (type == TESQuest::Type::None || type == TESQuest::Type::Miscellaneous)
+                    {
+                        spdlog::info(__FUNCTION__ ": queuing type none/misc quest gameId {:X} questStage {} questStatus {} questType {} formId {:X} name {}",
+                                     Id.LogFormat(), stageId, stopped ? RequestQuestUpdate::Stopped : RequestQuestUpdate::Started,
+                                     static_cast<std::underlying_type_t<TESQuest::Type>>(type), formId, questName);
+                    }
                     RequestQuestUpdate update;
                     update.Id = Id;
                     update.Stage = stageId;
                     update.Status = stopped ? RequestQuestUpdate::Stopped : RequestQuestUpdate::Started;
-                    update.ClientQuestType = static_cast<std::underlying_type_t<TESQuest::Type>>(type); 
+                    update.ClientQuestType = static_cast<std::underlying_type_t<TESQuest::Type>>(type);
 
                     m_world.GetTransport().Send(update);
                 }
@@ -182,7 +185,13 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
 
     if (!m_world.Get().GetPartyService().IsInParty())
     {
-        NotifyOverlayOfQuestUpdate(apEvent->formId);
+        m_world.GetRunner().QueueForSession(
+            [this, alive = m_alive, formId = apEvent->formId]()
+            {
+                if (!alive->load(std::memory_order_acquire))
+                    return;
+                NotifyOverlayOfQuestUpdate(formId);
+            });
         return BSTEventResult::kOk;
     }
 
@@ -194,24 +203,9 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
         if (IsNonSyncableQuest(pQuest))
             return BSTEventResult::kOk;
 
-        if (pQuest->type == TESQuest::Type::None || pQuest->type == TESQuest::Type::Miscellaneous)
-        {
-            // Perhaps redundant, but necessary. We need the logging and
-            // the lambda coming up is queued and runs later
-            GameId Id;
-            auto& modSys = m_world.GetModSystem();
-            if (modSys.GetServerModId(pQuest->formID, Id))
-            {
-                spdlog::info(__FUNCTION__ ": queuing type none/misc quest gameId {:X} questStage {} questStatus {} questType {} formId {:X} name {}",
-                             Id.LogFormat(), pQuest->currentStage,
-                             RequestQuestUpdate::StageUpdate,
-                             static_cast<std::underlying_type_t<TESQuest::Type>>(pQuest->type),
-                             pQuest->formID, pQuest->fullName.value.AsAscii());
-            }
-        }
-
+        const String questName = pQuest->fullName.value.AsAscii();
         m_world.GetRunner().QueueForSession(
-            [this, alive = m_alive, formId = apEvent->formId, stageId = apEvent->stageId, type = pQuest->type]()
+            [this, alive = m_alive, formId = apEvent->formId, stageId = apEvent->stageId, type = pQuest->type, questName]()
             {
                 if (!alive->load(std::memory_order_acquire))
                     return;
@@ -219,6 +213,12 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
                 auto& modSys = m_world.GetModSystem();
                 if (modSys.GetServerModId(formId, Id))
                 {
+                    if (type == TESQuest::Type::None || type == TESQuest::Type::Miscellaneous)
+                    {
+                        spdlog::info(__FUNCTION__ ": queuing type none/misc quest gameId {:X} questStage {} questStatus {} questType {} formId {:X} name {}",
+                                     Id.LogFormat(), stageId, RequestQuestUpdate::StageUpdate,
+                                     static_cast<std::underlying_type_t<TESQuest::Type>>(type), formId, questName);
+                    }
                     RequestQuestUpdate update;
                     update.Id = Id;
                     update.Stage = stageId;
@@ -550,6 +550,9 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     {
         spdlog::info("Applying {} held member quest stages for {:X} before it stops", pHeld->Stages.size(), formId);
         ApplyHeldStages(pQuest, *pHeld, pHeld->Stages.size());
+        pQuest = Cast<TESQuest>(TESForm::GetById(formId));
+        if (!pQuest)
+            return;
     }
 
     if (pQuest->type == TESQuest::Type::None || pQuest->type == TESQuest::Type::Miscellaneous)
@@ -607,7 +610,8 @@ void QuestService::NotifyOverlayOfQuestUpdate(uint32_t aFormId) noexcept
     if (pQuest->type == TESQuest::Type::None || pQuest->type == TESQuest::Type::Miscellaneous)
         return;
 
-    m_world.GetOverlayService().GetOverlayApp()->ExecuteAsync("questUpdated");
+    if (auto* pOverlayApp = m_world.GetOverlayService().GetOverlayApp())
+        pOverlayApp->ExecuteAsync("questUpdated");
 }
 
 bool QuestService::StopQuest(uint32_t aformId)
@@ -633,6 +637,9 @@ static constexpr std::array kNonSyncableQuestIds = std::to_array<uint32_t>({
 
 bool QuestService::IsNonSyncableQuest(TESQuest* apQuest)
 {
+    if (!apQuest)
+        return true;
+
     // Quests with no quest stages are never synced. Most TESQues::Type:: quests should
     // be synced, including Type::None and Type::Miscellaneous, but there are a few
     // known exceptions that should be excluded that are in the table.
