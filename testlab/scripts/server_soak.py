@@ -85,6 +85,7 @@ def run_soak(
     pause_ms: int = 50,
     churn_modes: tuple[str, ...] = ("valid",),
     run_dir: Path | None = None,
+    recovery_s: float = 0.0,
 ) -> dict:
     if not HEADLESS.exists():
         raise FileNotFoundError(f"headless client not found at {HEADLESS}")
@@ -94,6 +95,8 @@ def run_soak(
 
     if clients < 1:
         raise ValueError("--clients must be >= 1")
+    if recovery_s < 0:
+        raise ValueError("--recovery must be >= 0")
     n_hold = hold_clients if hold_clients is not None else max(1, clients // 2)
     n_hold = max(0, min(n_hold, clients))
     n_churn = clients - n_hold
@@ -145,9 +148,10 @@ def run_soak(
     quit_exit_code: int | None = None
     hold_procs: list[subprocess.Popen] = []
     hold_results: list[dict] = []
+    churn_workers_finished = True
 
     try:
-        hold_timeout_ms = int((duration + 5.0) * 1000)
+        hold_timeout_ms = int((duration + recovery_s + 5.0) * 1000)
         with ResourceMonitor(srv.proc.pid, interval) as mon:
             for _ in range(n_hold):
                 hold_procs.append(
@@ -178,8 +182,15 @@ def run_soak(
             stop_event.set()
             for t in threads:
                 t.join(timeout=max(10.0, client_timeout_ms / 1000.0 + 5.0))
+            churn_workers_finished = all(not t.is_alive() for t in threads)
+            actual_duration_s = round(time.monotonic() - soak_t0, 3)
 
-        actual_duration_s = round(time.monotonic() - soak_t0, 3)
+            if recovery_s > 0 and churn_workers_finished and srv.proc.poll() is None:
+                mon.phase = "after_churn"
+                recovery_deadline = time.monotonic() + recovery_s
+                while srv.proc.poll() is None and time.monotonic() < recovery_deadline:
+                    time.sleep(min(0.5, max(0.0, recovery_deadline - time.monotonic())))
+
         alive_after_soak = srv.proc.poll() is None
         if alive_after_soak:
             quit_exit_code = srv.quit_graceful()
@@ -210,6 +221,7 @@ def run_soak(
     parse_errors = log_text.count("Couldn't parse")
     samples = mon.samples
     mon_summary = mon.summary()
+    after_churn = mon.summary("after_churn")
 
     rss_start_mib = round(samples[0]["rss"] / MIB, 3) if samples else None
     rss_end_mib = round(samples[-1]["rss"] / MIB, 3) if samples else None
@@ -260,6 +272,10 @@ def run_soak(
     )
 
     failures: list[str] = []
+    if not churn_workers_finished:
+        failures.append("churn workers did not terminate before shutdown")
+    if recovery_s > 0 and after_churn["n"] < 2:
+        failures.append("insufficient resource samples after churn")
     if not alive_during_soak:
         failures.append(f"server died during soak (exit_code={quit_exit_code})")
     if quit_exit_code != 0:
@@ -301,6 +317,7 @@ def run_soak(
             "hold_clients": n_hold,
             "churn_clients": n_churn,
             "duration_s": duration,
+            "recovery_s": recovery_s,
             "interval_s": interval,
             "max_rss_growth_mib": max_rss_growth_mib,
             "max_threads": max_threads,
@@ -348,6 +365,7 @@ def run_soak(
             "handles_end": handles_end,
             "handles_growth": handles_growth,
             "actual_duration_s": actual_duration_s,
+            "after_churn": after_churn,
         },
         "failures": failures,
     }
@@ -380,6 +398,12 @@ def main() -> int:
         type=float,
         default=60.0,
         help="Soak duration in seconds (default: 60).",
+    )
+    ap.add_argument(
+        "--recovery",
+        type=float,
+        default=0.0,
+        help="Seconds to sample after churn workers finish, with hold clients still connected.",
     )
     ap.add_argument(
         "--interval",
@@ -444,6 +468,7 @@ def main() -> int:
             pause_ms=args.pause_ms,
             churn_modes=tuple(args.churn_modes.split(",")),
             run_dir=args.out,
+            recovery_s=args.recovery,
         )
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
