@@ -56,9 +56,12 @@ def _client_cmd(port: int, password: str, mode: str, timeout_ms: int) -> list[st
 
 
 def _run_client_cycle(
-    port: int, password: str, timeout_ms: int, mode: str = "valid"
+    port: int, password: str, timeout_ms: int, mode: str, worker_idx: int
 ) -> tuple[bool, int | None, str]:
     cmd = _client_cmd(port, password, mode, timeout_ms)
+    if mode == "inv-origin-converge":
+        # This oracle uses the assignment epoch for three requests. Separate its actors and cells across workers.
+        cmd.extend(("--claim-id", str(worker_idx)))
     proc_timeout = max(10.0, timeout_ms / 1000.0 + 5.0)
     try:
         res = subprocess.run(
@@ -127,7 +130,7 @@ def run_soak(
             mode = modes[(worker_idx + step) % len(modes)]
             step += 1
             ok, rc, tail = _run_client_cycle(
-                srv.port, srv.password, client_timeout_ms, mode=mode
+                srv.port, srv.password, client_timeout_ms, mode, worker_idx
             )
             with lock:
                 stats["cycles_total"] += 1

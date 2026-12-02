@@ -805,17 +805,23 @@ public:
                 }
             }
 
-            if (m_mode == "inv-origin-converge" &&
+            if ((m_mode == "inv-origin-converge" || m_mode == "inv-handoff-owner" || m_mode == "inv-handoff-receiver") &&
                 pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
                 m_sentAssign = true;
+                const bool cIsolatedFixture = m_mode == "inv-origin-converge" && m_claimId >= 0 && m_claimId <= 0xFFFF;
+                const uint32_t cFixtureIndex = cIsolatedFixture ? static_cast<uint32_t>(m_claimId) : 0;
                 EnterInteriorCellRequest enter{};
-                enter.CellId = {0, 0x9644u};
+                enter.CellId = {0, cIsolatedFixture ? 0x70000u + cFixtureIndex : 0x9644u};
                 SendMsg(enter);
-                auto req = MakeNpcAssignRequest(791, 0x55010u, 0x6789u);
-                req.WorldSpaceId = {};
-                req.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
-                SendMsg(req);
+                if (m_mode != "inv-handoff-receiver")
+                {
+                    auto req = MakeNpcAssignRequest(791, cIsolatedFixture ? 0x60000u + cFixtureIndex : 0x55010u, 0x6789u);
+                    req.CellId = enter.CellId;
+                    req.WorldSpaceId = {};
+                    req.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
+                    SendMsg(req);
+                }
             }
 
             if ((m_mode == "inv-concurrent-owner" || m_mode == "inv-concurrent-looter") &&
@@ -1681,6 +1687,21 @@ public:
             return;
         }
 
+        if (opcode == kNotifyInventorySnapshot && m_mode == "inv-handoff-receiver")
+        {
+            const auto pSnap = CastUnique<NotifyInventorySnapshot>(std::move(pMessage));
+            const int32_t cGold = SumGold(pSnap->CurrentInventory);
+            std::cout << "[client] INV_HANDOFF_SNAPSHOT: Cookie=" << pSnap->Cookie
+                      << " ServerId=" << pSnap->ServerId << " Epoch=" << pSnap->OwnershipEpoch
+                      << " Gold=" << cGold << '\n' << std::flush;
+            if (pSnap->Cookie == 901)
+            {
+                m_invOracleDone = true;
+                m_invOraclePassed = cGold == 5;
+            }
+            return;
+        }
+
         if (opcode == kNotifyInventorySnapshot && m_mode == "inv-origin-converge")
         {
             const auto pSnap = CastUnique<NotifyInventorySnapshot>(std::move(pMessage));
@@ -1856,6 +1877,14 @@ public:
             return;
         }
 
+        if (opcode == kNotifyPlayerCellChanged && m_mode == "inv-handoff-owner" && !m_assignResponses.empty())
+        {
+            // The peer has entered the actor's cell. Close after Update to trigger the real disconnect handoff.
+            m_invOracleDone = true;
+            m_invOraclePassed = m_assignResponses.front().owner;
+            return;
+        }
+
         if (opcode == kNotifyPlayerCellChanged && m_mode == "movement-handoff-a" && !m_sentStaleOwnership && !m_assignResponses.empty())
         {
             m_sentStaleOwnership = true;
@@ -1889,7 +1918,19 @@ public:
         {
             auto pTransfer = CastUnique<NotifyOwnershipTransfer>(std::move(pMessage));
             ++m_ownershipTransferCount;
-            if (m_mode == "movement-handoff-b" && pTransfer->OwnershipEpoch == 2)
+            if (m_mode == "inv-handoff-receiver" && pTransfer->OwnershipEpoch > 1)
+            {
+                // Reliable delivery places the expired request before the current request.
+                RequestInventorySnapshot request{};
+                request.ServerId = pTransfer->ServerId;
+                request.OwnershipEpoch = pTransfer->OwnershipEpoch - 1;
+                request.Cookie = 900;
+                SendMsg(request);
+                request.OwnershipEpoch = pTransfer->OwnershipEpoch;
+                request.Cookie = 901;
+                SendMsg(request);
+            }
+            else if (m_mode == "movement-handoff-b" && pTransfer->OwnershipEpoch == 2)
             {
                 SendMovement(pTransfer->ServerId, 10, 10.f, 2u);
                 ReleaseMovementActor(pTransfer->ServerId, 2u);
@@ -2040,6 +2081,12 @@ int main(int argc, char** argv)
 
         if (client.m_disconnected)
             break;
+
+        if ((mode == "inv-handoff-owner" || mode == "inv-handoff-receiver") && client.m_invOracleDone)
+        {
+            client.Close();
+            break;
+        }
 
         if ((mode == "broadcast-sender" || mode == "broadcast-observer") && client.m_receivedShutdown)
         {
@@ -2239,6 +2286,9 @@ int main(int argc, char** argv)
         return (client.m_gotAuthResponse && client.m_sentDupPlayerAssign && client.m_assignResponses.size() == 1) ? 0 : 1;
 
     if (mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter" || mode == "inv-origin-converge" || mode == "dormancy-reenter" || mode == "forge-oversize-obj" || mode == "fault-stateful-verify")
+        return (client.m_gotAuthResponse && client.m_invOracleDone && client.m_invOraclePassed) ? 0 : 1;
+
+    if (mode == "inv-handoff-owner" || mode == "inv-handoff-receiver")
         return (client.m_gotAuthResponse && client.m_invOracleDone && client.m_invOraclePassed) ? 0 : 1;
 
     if (mode == "inv-disconnect-mid" || mode == "fault-stateful-storm")

@@ -309,3 +309,47 @@ def test_originating_client_converges_via_bounded_snapshot_on_clamp_and_unmatche
         "Originating client receives bounded canonical snapshot on clamp, unmatched removal, and valid solicited recovery",
     )
     assert passed, r.stdout + r.stderr
+
+@pytest.mark.server
+def test_inventory_snapshot_rejects_previous_epoch_after_owner_disconnect(inv_server):
+    root = inv_server.run_dir
+
+    def launch(mode):
+        path = root / f"{mode}.log"
+        with path.open("wb") as stream:
+            proc = subprocess.Popen(
+                [str(HEADLESS), "--host", "127.0.0.1", "--port", str(inv_server.port),
+                 "--password", inv_server.password, "--mode", mode, "--timeout-ms", "20000"],
+                stdout=stream, stderr=subprocess.STDOUT,
+            )
+        return proc, path
+
+    owner, owner_log = launch("inv-handoff-owner")
+    clients = [owner]
+    try:
+        deadline = time.monotonic() + 8
+        while True:
+            out = owner_log.read_text("utf-8", "replace")
+            ready = re.search(r"AssignCharacterResponse: Cookie=791 ServerId=(\d+) OwnershipEpoch=1 Owner=1", out)
+            if ready:
+                break
+            if owner.poll() is not None or time.monotonic() >= deadline:
+                pytest.fail(out)
+            time.sleep(0.025)
+
+        receiver, receiver_log = launch("inv-handoff-receiver")
+        clients.append(receiver)
+        owner_status = owner.wait(timeout=25)
+        receiver_status = receiver.wait(timeout=25)
+        receiver_output = receiver_log.read_text("utf-8", "replace")
+        assert (owner_status, receiver_status) == (0, 0), owner_log.read_text("utf-8", "replace") + receiver_output
+        server_id = ready.group(1)
+        transfers = re.findall(r"NotifyOwnershipTransfer: ServerId=(\d+) OwnerPlayerId=\d+ OwnershipEpoch=(\d+)", receiver_output)
+        replies = re.findall(r"INV_HANDOFF_SNAPSHOT: Cookie=(\d+) ServerId=(\d+) Epoch=(\d+) Gold=(-?\d+)", receiver_output)
+        assert transfers == [(server_id, "2")], receiver_output
+        assert replies == [("901", server_id, "2", "5")], receiver_output
+    finally:
+        for proc in clients:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
