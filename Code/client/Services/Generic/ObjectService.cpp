@@ -110,7 +110,15 @@ bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectRE
 
 void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
-    // TODO(cosideci): clear object components
+    // Clear stale server object bindings so reconnecting to a new session cannot route container deltas
+    // to an unrelated FormId when ServerIds are reused.
+    const auto view = m_world.view<ObjectComponent>();
+    const Vector<entt::entity> entities(view.begin(), view.end());
+    for (const auto entity : entities)
+    {
+        if (m_world.valid(entity))
+            m_world.destroy(entity);
+    }
 }
 
 void ObjectService::OnCellChange(const CellChangeEvent& acEvent) noexcept
@@ -218,14 +226,16 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& acMessa
             pObject->LockChange();
         }
 
-        if (pObject->baseForm->formType == FormType::Container)
+        if (pObject->baseForm && pObject->baseForm->formType == FormType::Container)
         {
             Inventory currentInventory = pObject->GetInventory();
-
-            if (currentInventory.ContainsQuestItems())
-                pObject->SetInventoryRetainingQuestItems(currentInventory, objectData.CurrentInventory);
-            else
-                pObject->SetInventory(objectData.CurrentInventory);
+            if (!currentInventory.MatchesSnapshot(objectData.CurrentInventory))
+            {
+                if (currentInventory.ContainsQuestItems())
+                    pObject->SetInventoryRetainingQuestItems(currentInventory, objectData.CurrentInventory);
+                else
+                    pObject->SetInventory(objectData.CurrentInventory);
+            }
         }
     }
 }
@@ -234,10 +244,29 @@ entt::entity ObjectService::CreateObjectEntity(const uint32_t acFormId, const ui
 {
     const auto view = m_world.view<FormIdComponent, ObjectComponent>();
 
-    auto it = std::find_if(view.begin(), view.end(), [acServerId, view](entt::entity entity) { return view.get<ObjectComponent>(entity).Id == acServerId; });
+    entt::entity byServer = entt::null;
+    entt::entity byForm = entt::null;
+    for (const auto entity : view)
+    {
+        if (view.get<ObjectComponent>(entity).Id == acServerId)
+            byServer = entity;
+        if (view.get<FormIdComponent>(entity).Id == acFormId)
+            byForm = entity;
+    }
 
-    if (it != view.end())
-        return *it;
+    if (byServer != entt::null)
+    {
+        if (byForm != entt::null && byForm != byServer)
+            m_world.destroy(byForm);
+        m_world.get<FormIdComponent>(byServer).Id = acFormId;
+        return byServer;
+    }
+
+    if (byForm != entt::null)
+    {
+        m_world.get<ObjectComponent>(byForm).Id = acServerId;
+        return byForm;
+    }
 
     entt::entity entity = m_world.create();
     spdlog::info("Created object entity, server id: {:X}, form id {:X}", acServerId, acFormId);
@@ -327,7 +356,7 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
         return;
     }
 
-    if (pObject->baseForm->formType == FormType::Door)
+    if (pObject->baseForm && pObject->baseForm->formType == FormType::Door)
     {
         auto remotePreActivationState = static_cast<TESObjectREFR::OpenState>(acMessage.PreActivationOpenState);
         TESObjectREFR::OpenState localState = pObject->GetOpenState();

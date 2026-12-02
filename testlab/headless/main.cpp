@@ -59,6 +59,12 @@
 #include <Messages/PlayerRespawnRequest.h>
 #include <Messages/NotifyPlayerRespawn.h>
 #include <Messages/RequestDeathStateChange.h>
+#include <Messages/ActivateRequest.h>
+#include <Messages/NotifyActivate.h>
+#include <Messages/LockChangeRequest.h>
+#include <Messages/NotifyLockChange.h>
+#include <Messages/ScriptAnimationRequest.h>
+#include <Messages/NotifyScriptAnimation.h>
 #include <vector>
 #include <TiltedCore/Serialization.hpp>
 #include <Messages/ServerMessageFactory.h>
@@ -689,6 +695,19 @@ public:
                 SendMsg(req);
             }
 
+            if ((m_mode == "obj-host" || m_mode == "obj-guest" || m_mode == "obj-intruder") &&
+                pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                EnterInteriorCellRequest enter{};
+                enter.CellId = {0, m_mode == "obj-intruder" ? 0x9645u : 0x9644u};
+                SendMsg(enter);
+                auto playerReq = MakePlayerAssignRequest(911);
+                playerReq.WorldSpaceId = {};
+                playerReq.CellId = enter.CellId;
+                SendMsg(playerReq);
+            }
+
             if (m_mode == "inv-origin-converge" &&
                 pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
@@ -875,7 +894,47 @@ public:
                 std::cout << "[client] Object Id=0:" << std::hex << obj.Id.BaseId << std::dec
                           << " ServerId=" << obj.ServerId
                           << " First=" << (obj.IsSenderFirst ? 1 : 0)
+                          << " Locked=" << (obj.CurrentLockData.IsLocked ? 1 : 0)
+                          << " Level=" << int(obj.CurrentLockData.LockLevel)
                           << " Gold=" << gold << "\n" << std::flush;
+            }
+
+            if (m_mode == "obj-guest" && m_assignObjResponses == 1)
+            {
+                // 1) Try activating locked door 0x66001 with own activator -> must be rejected while locked.
+                ActivateRequest lockedAct{};
+                lockedAct.Id = {0, 0x66001u};
+                lockedAct.CellId = {0, 0x9644u};
+                lockedAct.ActivatorId = m_objPlayerServerId;
+                SendMsg(lockedAct);
+
+                // 2) Unlock door 0x66001 -> must relay to host in same cell.
+                LockChangeRequest unlock{};
+                unlock.Id = {0, 0x66001u};
+                unlock.CellId = {0, 0x9644u};
+                unlock.IsLocked = false;
+                unlock.LockLevel = 50;
+                SendMsg(unlock);
+
+                // 3) Try activating unlocked door with spoofed/unowned activator (host player id if known, else invalid 999999) -> must be rejected.
+                ActivateRequest spoofAct{};
+                spoofAct.Id = {0, 0x66001u};
+                spoofAct.CellId = {0, 0x9644u};
+                spoofAct.ActivatorId = m_objOtherPlayerServerId ? m_objOtherPlayerServerId : 999999u;
+                SendMsg(spoofAct);
+
+                // 4) Valid activation with own activator -> must relay to host.
+                ActivateRequest validAct{};
+                validAct.Id = {0, 0x66001u};
+                validAct.CellId = {0, 0x9644u};
+                validAct.ActivatorId = m_objPlayerServerId;
+                SendMsg(validAct);
+
+                // 5) Script animation in same cell -> must relay to host, never echo back to guest.
+                ScriptAnimationRequest anim{};
+                anim.FormID = 0x66001u;
+                anim.EventName = "doorOpen";
+                SendMsg(anim);
             }
 
             if (m_mode == "inv-delta-bounds" && pResp->Objects.size() == 1)
@@ -1276,6 +1335,72 @@ public:
                 SendMsg(PlayerRespawnRequest{});
                 m_actionTime = std::chrono::steady_clock::now();
             }
+            else if ((m_mode == "obj-host" || m_mode == "obj-guest" || m_mode == "obj-intruder") && pResp->Cookie == 911)
+            {
+                m_objPlayerServerId = pResp->ServerId;
+                std::cout << "[client] OBJ_PLAYER: ServerId=" << pResp->ServerId << '\n' << std::flush;
+                if (m_mode == "obj-host")
+                {
+                    AssignObjectsRequest req{};
+                    ObjectData door{};
+                    door.Id = {0, 0x66001u};
+                    door.CellId = {0, 0x9644u};
+                    door.CurrentLockData.IsLocked = true;
+                    door.CurrentLockData.LockLevel = 50;
+                    req.Objects.push_back(door);
+
+                    ObjectData chest = MakeTestObject(0x66002u, 10);
+                    chest.CellId = {0, 0x9644u};
+                    chest.WorldSpaceId = {};
+                    req.Objects.push_back(chest);
+                    SendMsg(req);
+                }
+                else if (m_mode == "obj-intruder")
+                {
+                    // Foreign-cell object assign (0x9644 while in 0x9645) -> must be ignored.
+                    AssignObjectsRequest foreign{};
+                    ObjectData fobj = MakeTestObject(0x66003u, 5);
+                    fobj.CellId = {0, 0x9644u};
+                    fobj.WorldSpaceId = {};
+                    foreign.Objects.push_back(fobj);
+                    SendMsg(foreign);
+
+                    // Foreign-cell lock tamper -> must be rejected.
+                    LockChangeRequest unlock{};
+                    unlock.Id = {0, 0x66001u};
+                    unlock.CellId = {0, 0x9644u};
+                    unlock.IsLocked = false;
+                    unlock.LockLevel = 50;
+                    SendMsg(unlock);
+
+                    // Foreign-cell activation -> must be rejected.
+                    ActivateRequest act{};
+                    act.Id = {0, 0x66001u};
+                    act.CellId = {0, 0x9644u};
+                    act.ActivatorId = m_objPlayerServerId;
+                    SendMsg(act);
+
+                    // Cross-cell script animation -> must not reach host or echo back.
+                    ScriptAnimationRequest anim{};
+                    anim.FormID = 0x66001u;
+                    anim.EventName = "open";
+                    SendMsg(anim);
+                    m_actionTime = std::chrono::steady_clock::now();
+                }
+                else if (m_mode == "obj-guest")
+                {
+                    AssignObjectsRequest req{};
+                    ObjectData door{};
+                    door.Id = {0, 0x66001u};
+                    door.CellId = {0, 0x9644u};
+                    req.Objects.push_back(door);
+                    ObjectData chest = MakeTestObject(0x66002u, 99);
+                    chest.CellId = {0, 0x9644u};
+                    chest.WorldSpaceId = {};
+                    req.Objects.push_back(chest);
+                    SendMsg(req);
+                }
+            }
             else if (m_mode == "inv-origin-converge" && pResp->Cookie == 791)
             {
                 // Phase 0: request -9 against 5 gold (clamped to -5, canonical = 0) -> server pushes Cookie=0 convergence snapshot.
@@ -1313,6 +1438,9 @@ public:
         {
             auto pSpawn = CastUnique<CharacterSpawnRequest>(std::move(pMessage));
             ++m_spawnCount;
+            if (m_mode == "obj-guest" && pSpawn->IsPlayer && m_objOtherPlayerServerId == 0)
+                m_objOtherPlayerServerId = pSpawn->ServerId;
+
             if (m_mode.starts_with("movement-cell-observer") && pSpawn->IsPlayer)
                 std::cout << "[client] MOVEMENT_CELL: Cell=" << std::hex << pSpawn->CellId.BaseId
                           << std::dec << " X=" << pSpawn->Position.x << '\n' << std::flush;
@@ -1363,6 +1491,30 @@ public:
         {
             const auto pRespawn = CastUnique<NotifyPlayerRespawn>(std::move(pMessage));
             std::cout << "[client] RESPAWN_GOLD_LOST: " << pRespawn->GoldLost << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyLockChange && (m_mode == "obj-host" || m_mode == "obj-guest" || m_mode == "obj-intruder"))
+        {
+            const auto pLock = CastUnique<NotifyLockChange>(std::move(pMessage));
+            std::cout << "[client] OBJ_LOCK: Base=" << std::hex << pLock->Id.BaseId << std::dec
+                      << " Locked=" << (pLock->IsLocked ? 1 : 0) << " Level=" << int(pLock->LockLevel) << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyActivate && (m_mode == "obj-host" || m_mode == "obj-guest" || m_mode == "obj-intruder"))
+        {
+            const auto pAct = CastUnique<NotifyActivate>(std::move(pMessage));
+            std::cout << "[client] OBJ_ACTIVATE: Base=" << std::hex << pAct->Id.BaseId << std::dec
+                      << " Activator=" << pAct->ActivatorId << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyScriptAnimation && (m_mode == "obj-host" || m_mode == "obj-guest" || m_mode == "obj-intruder"))
+        {
+            const auto pAnim = CastUnique<NotifyScriptAnimation>(std::move(pMessage));
+            std::cout << "[client] OBJ_ANIM: FormId=" << std::hex << pAnim->FormID << std::dec
+                      << " Event=" << pAnim->EventName << '\n' << std::flush;
             return;
         }
 
@@ -1617,6 +1769,8 @@ public:
     bool m_invOraclePassed{false};
     int m_originConvergeStage{0};
     int m_originSnapshotsReceived{0};
+    uint32_t m_objPlayerServerId{0};
+    uint32_t m_objOtherPlayerServerId{0};
     bool m_invDisconnectMidDone{false};
     size_t m_forgeOffset{0};
     size_t m_spawnCount{0};

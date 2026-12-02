@@ -6,14 +6,15 @@
 
 #include <Structs/LockData.h>
 #include <Game/Player.h>
+#include <cstdint>
 
 struct ObjectComponent
 {
-    ObjectComponent(Player* apLastSender)
-        : pLastSender(apLastSender)
+    explicit ObjectComponent(const uint32_t aLastSenderId = 0) noexcept
+        : LastSenderId(aLastSenderId)
     {
     }
 
-    Player* pLastSender;
+    uint32_t LastSenderId{0};
     LockData CurrentLockData{};
 };

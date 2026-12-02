@@ -15,6 +15,34 @@
 #include <Messages/ScriptAnimationRequest.h>
 #include <Messages/NotifyScriptAnimation.h>
 
+#include <algorithm>
+
+namespace
+{
+constexpr size_t kMaxObjectsPerAssignRequest = 1024;
+
+bool IsPlayerInObjectScope(const Player& acPlayer, const GameId& acRequestCellId, const CellIdComponent* apObjectCell) noexcept
+{
+    const auto& playerCell = acPlayer.GetCellComponent();
+    if (!playerCell)
+        return true; // Headless/pre-cell-entry compatibility: no cell announced yet.
+
+    if (apObjectCell && *apObjectCell && apObjectCell->IsInRange(playerCell, false))
+        return true;
+
+    return acRequestCellId != GameId{} && playerCell.Cell == acRequestCellId;
+}
+
+bool IsRecipientInObjectScope(const Player& acRecipient, const GameId& acRequestCellId, const CellIdComponent* apObjectCell) noexcept
+{
+    const auto& recipientCell = acRecipient.GetCellComponent();
+    if (apObjectCell && *apObjectCell && recipientCell)
+        return apObjectCell->IsInRange(recipientCell, false);
+
+    return acRequestCellId != GameId{} && recipientCell.Cell == acRequestCellId;
+}
+} // namespace
+
 ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher)
     : m_world(aWorld)
 {
@@ -25,16 +53,10 @@ ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher)
     m_scriptAnimationConnection = aDispatcher.sink<PacketEvent<ScriptAnimationRequest>>().connect<&ObjectService::OnScriptAnimationRequest>(this);
 }
 
-// TODO(cosideci): the cell handling of objects need to be revamped.
-// We already store the location and worldspace of the mod through CellIdComponent.
-// Clients need a message saying the entity was destroyed.
 void ObjectService::OnPlayerLeaveCellEvent(const PlayerLeaveCellEvent& acEvent) noexcept
 {
-    for (Player* pPlayer : m_world.GetPlayerManager())
-    {
-        if (pPlayer->GetCellComponent().Cell == acEvent.OldCell)
-            return;
-    }
+    if (!acEvent.OldCell)
+        return;
 
     auto objectView = m_world.view<ObjectComponent, CellIdComponent>();
     Vector<entt::entity> toDestroy;
@@ -42,29 +64,64 @@ void ObjectService::OnPlayerLeaveCellEvent(const PlayerLeaveCellEvent& acEvent) 
     for (auto entity : objectView)
     {
         const auto& cellIdComponent = objectView.get<CellIdComponent>(entity);
-
         if (cellIdComponent.Cell != acEvent.OldCell)
             continue;
 
-        toDestroy.push_back(entity);
+        bool stillInUse = false;
+        for (Player* pPlayer : m_world.GetPlayerManager())
+        {
+            const auto& playerCell = pPlayer->GetCellComponent();
+            if (playerCell.Cell == acEvent.OldCell ||
+                (cellIdComponent.WorldSpaceId && playerCell && cellIdComponent.IsInRange(playerCell, false)))
+            {
+                stillInUse = true;
+                break;
+            }
+        }
+
+        if (!stillInUse)
+            toDestroy.push_back(entity);
     }
 
-    for (auto& entity : toDestroy)
+    for (auto entity : toDestroy)
     {
         m_world.destroy(entity);
     }
 }
 
-// NOTE: this whole system kinda relies on all objects in a cell being static.
-// This is fine for containers and doors, but if this system is expanded, think of temporaries.
+// NOTE: this whole system relies on interactive objects in a cell being static (containers, doors, activators).
 void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsRequest>& acMessage) noexcept
 {
+    if (!acMessage.pPlayer)
+        return;
+
     auto view = m_world.view<FormIdComponent, ObjectComponent, InventoryComponent>();
+    const auto& senderCell = acMessage.pPlayer->GetCellComponent();
 
     AssignObjectsResponse response;
-
-    for (const ObjectData& object : acMessage.Packet.Objects)
+    const size_t cLimit = std::min(acMessage.Packet.Objects.size(), kMaxObjectsPerAssignRequest);
+    if (acMessage.Packet.Objects.size() > kMaxObjectsPerAssignRequest)
     {
+        spdlog::warn(
+            "Clamped oversized AssignObjectsRequest from player {:X} ({} -> {})",
+            acMessage.pPlayer->GetId(), acMessage.Packet.Objects.size(), kMaxObjectsPerAssignRequest);
+    }
+
+    for (size_t i = 0; i < cLimit; ++i)
+    {
+        const ObjectData& object = acMessage.Packet.Objects[i];
+        if (object.Id == GameId{})
+            continue;
+
+        const CellIdComponent cObjectCell{object.CellId, object.WorldSpaceId, object.CurrentCoords};
+        if (senderCell && cObjectCell && !cObjectCell.IsInRange(senderCell, false))
+        {
+            spdlog::debug(
+                "Rejected out-of-range AssignObjectsRequest for object {:x}:{:x} from player {:X}",
+                object.Id.ModId, object.Id.BaseId, acMessage.pPlayer->GetId());
+            continue;
+        }
+
         const auto iter = std::find_if(
             std::begin(view), std::end(view),
             [view, id = object.Id](auto entity)
@@ -97,7 +154,7 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
 
             m_world.emplace<FormIdComponent>(cEntity, object.Id);
 
-            auto& objectComponent = m_world.emplace<ObjectComponent>(cEntity, acMessage.pPlayer);
+            auto& objectComponent = m_world.emplace<ObjectComponent>(cEntity, acMessage.pPlayer->GetId());
             objectComponent.CurrentLockData = object.CurrentLockData;
 
             m_world.emplace<CellIdComponent>(cEntity, object.CellId, object.WorldSpaceId, object.CurrentCoords);
@@ -119,6 +176,60 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
 
 void ObjectService::OnActivate(const PacketEvent<ActivateRequest>& acMessage) const noexcept
 {
+    if (!acMessage.pPlayer || acMessage.Packet.Id == GameId{} || acMessage.Packet.CellId == GameId{})
+        return;
+
+    // Validate activator ownership: must be the sender's player character or an actor currently owned by the sender.
+    const auto cActivatorEntity = static_cast<entt::entity>(acMessage.Packet.ActivatorId);
+    if (!m_world.valid(cActivatorEntity) || !m_world.all_of<CharacterComponent>(cActivatorEntity))
+    {
+        spdlog::debug(
+            "Rejected ActivateRequest from player {:X} with invalid activator {:X}",
+            acMessage.pPlayer->GetId(), acMessage.Packet.ActivatorId);
+        return;
+    }
+
+    const auto* pOwner = m_world.try_get<OwnerComponent>(cActivatorEntity);
+    const bool cOwnsActivator = (acMessage.pPlayer->GetCharacter() == cActivatorEntity) ||
+        (pOwner && pOwner->GetOwner() == acMessage.pPlayer);
+    if (!cOwnsActivator)
+    {
+        spdlog::debug(
+            "Rejected ActivateRequest from player {:X} for unowned activator {:X}",
+            acMessage.pPlayer->GetId(), acMessage.Packet.ActivatorId);
+        return;
+    }
+
+    const CellIdComponent* pObjectCell = nullptr;
+    auto objectView = m_world.view<FormIdComponent, ObjectComponent>();
+    const auto iter = std::find_if(
+        std::begin(objectView), std::end(objectView),
+        [objectView, id = acMessage.Packet.Id](auto entity)
+        {
+            return objectView.get<FormIdComponent>(entity).Id == id;
+        });
+
+    if (iter != std::end(objectView))
+    {
+        const auto& objectComponent = objectView.get<ObjectComponent>(*iter);
+        if (objectComponent.CurrentLockData.IsLocked)
+        {
+            spdlog::debug(
+                "Rejected ActivateRequest from player {:X} on locked object {:x}:{:x}",
+                acMessage.pPlayer->GetId(), acMessage.Packet.Id.ModId, acMessage.Packet.Id.BaseId);
+            return;
+        }
+        pObjectCell = m_world.try_get<CellIdComponent>(*iter);
+    }
+
+    if (!IsPlayerInObjectScope(*acMessage.pPlayer, acMessage.Packet.CellId, pObjectCell))
+    {
+        spdlog::debug(
+            "Rejected out-of-cell ActivateRequest from player {:X} for object {:x}:{:x}",
+            acMessage.pPlayer->GetId(), acMessage.Packet.Id.ModId, acMessage.Packet.Id.BaseId);
+        return;
+    }
+
     NotifyActivate notifyActivate;
     notifyActivate.Id = acMessage.Packet.Id;
     notifyActivate.ActivatorId = acMessage.Packet.ActivatorId;
@@ -126,7 +237,7 @@ void ObjectService::OnActivate(const PacketEvent<ActivateRequest>& acMessage) co
 
     for (auto pPlayer : m_world.GetPlayerManager())
     {
-        if (pPlayer != acMessage.pPlayer && pPlayer->GetCellComponent().Cell == acMessage.Packet.CellId)
+        if (pPlayer != acMessage.pPlayer && IsRecipientInObjectScope(*pPlayer, acMessage.Packet.CellId, pObjectCell))
         {
             pPlayer->Send(notifyActivate);
         }
@@ -135,13 +246,10 @@ void ObjectService::OnActivate(const PacketEvent<ActivateRequest>& acMessage) co
 
 void ObjectService::OnLockChange(const PacketEvent<LockChangeRequest>& acMessage) const noexcept
 {
-    NotifyLockChange notifyLockChange;
-    notifyLockChange.Id = acMessage.Packet.Id;
-    notifyLockChange.IsLocked = acMessage.Packet.IsLocked;
-    notifyLockChange.LockLevel = acMessage.Packet.LockLevel;
+    if (!acMessage.pPlayer || acMessage.Packet.Id == GameId{} || acMessage.Packet.CellId == GameId{})
+        return;
 
     auto objectView = m_world.view<FormIdComponent, ObjectComponent>();
-
     const auto iter = std::find_if(
         std::begin(objectView), std::end(objectView),
         [objectView, id = acMessage.Packet.Id](auto entity)
@@ -150,34 +258,58 @@ void ObjectService::OnLockChange(const PacketEvent<LockChangeRequest>& acMessage
             return formIdComponent.Id == id;
         });
 
+    const CellIdComponent* pObjectCell = iter != std::end(objectView) ? m_world.try_get<CellIdComponent>(*iter) : nullptr;
+    if (!IsPlayerInObjectScope(*acMessage.pPlayer, acMessage.Packet.CellId, pObjectCell))
+    {
+        spdlog::debug(
+            "Rejected out-of-cell LockChangeRequest from player {:X} for object {:x}:{:x}",
+            acMessage.pPlayer->GetId(), acMessage.Packet.Id.ModId, acMessage.Packet.Id.BaseId);
+        return;
+    }
+
     if (iter != std::end(objectView))
     {
         auto& objectComponent = objectView.get<ObjectComponent>(*iter);
+        objectComponent.LastSenderId = acMessage.pPlayer->GetId();
         objectComponent.CurrentLockData.IsLocked = acMessage.Packet.IsLocked;
         objectComponent.CurrentLockData.LockLevel = acMessage.Packet.LockLevel;
     }
+
+    NotifyLockChange notifyLockChange;
+    notifyLockChange.Id = acMessage.Packet.Id;
+    notifyLockChange.IsLocked = acMessage.Packet.IsLocked;
+    notifyLockChange.LockLevel = acMessage.Packet.LockLevel;
 
     for (Player* pPlayer : m_world.GetPlayerManager())
     {
         if (pPlayer == acMessage.pPlayer)
             continue;
 
-        if (pPlayer->GetCellComponent().Cell == acMessage.Packet.CellId)
+        if (IsRecipientInObjectScope(*pPlayer, acMessage.Packet.CellId, pObjectCell))
             pPlayer->Send(notifyLockChange);
     }
 }
 
 void ObjectService::OnScriptAnimationRequest(const PacketEvent<ScriptAnimationRequest>& acMessage) noexcept
 {
-    auto& packet = acMessage.Packet;
+    const auto& packet = acMessage.Packet;
+    if (!acMessage.pPlayer || packet.FormID == 0 || packet.EventName.empty())
+        return;
 
     NotifyScriptAnimation message{};
     message.FormID = packet.FormID;
     message.Animation = packet.Animation;
     message.EventName = packet.EventName;
 
+    const auto& senderCell = acMessage.pPlayer->GetCellComponent();
     for (Player* pPlayer : m_world.GetPlayerManager())
     {
+        if (pPlayer == acMessage.pPlayer)
+            continue;
+
+        if (senderCell && (!pPlayer->GetCellComponent() || !senderCell.IsInRange(pPlayer->GetCellComponent(), false)))
+            continue;
+
         pPlayer->Send(message);
     }
 }
