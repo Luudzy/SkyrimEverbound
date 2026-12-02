@@ -202,33 +202,49 @@ void CharacterService::ReconcileActorData(
         apActor->GetNiNode() != nullptr, apActor->parentCell ? apActor->parentCell->formID : 0u, static_cast<int>(apActor->GetExtension()->Reconciliation),
         m_world.try_get<WaitingFor3D>(aEntity) != nullptr, acActorData.InitialInventory.Entries.size());
 
+    const uint32_t cActorFormId = apActor->formID;
+    const auto cDeathOrder = ActorNativeGuard::GetDeathReconcileOrder(apActor->IsDead(), acActorData.IsDead, aIsLocalOwner);
+
+    if (cDeathOrder == ActorNativeGuard::DeathReconcileOrder::RespawnFirst)
+    {
+        // Respawn() calls Resurrect()+Reset(), which wipes inventory and equipment: always run it BEFORE SetActorInventory.
+        LogActorLifecycle("respawn_to_match", cActorFormId, kLifecycleUnknown, aOwnershipEpoch, 0u);
+        spdlog::info("Respawning actor {:X} to match server state", cActorFormId);
+        apActor->Respawn();
+        apActor = Cast<Actor>(TESForm::GetById(cActorFormId));
+        if (!apActor)
+            return;
+    }
+    else if (apActor->IsDead() && !acActorData.IsDead && aIsLocalOwner)
+    {
+        // Respawn resets the reference, which re-rolls leveled actors and reloads their 3D. The owner would
+        // rediscover it as a new actor, so keep the local death and let the death state sync report it.
+        spdlog::warn("Keeping actor {:X} dead although the server has it alive", cActorFormId);
+    }
+
     apActor->SetActorValues(acActorData.InitialActorValues);
 
     if (aApplyInventory)
     {
         const Inventory currentInventory = apActor->GetActorInventory();
-        if (currentInventory.Entries != acActorData.InitialInventory.Entries || currentInventory.CurrentMagicEquipment != acActorData.InitialInventory.CurrentMagicEquipment)
+        if (!currentInventory.MatchesSnapshot(acActorData.InitialInventory) ||
+            currentInventory.CurrentMagicEquipment != acActorData.InitialInventory.CurrentMagicEquipment)
+        {
             apActor->SetActorInventory(acActorData.InitialInventory);
+            apActor = Cast<Actor>(TESForm::GetById(cActorFormId));
+            if (!apActor)
+                return;
+        }
     }
 
-    if (apActor->IsDead() != acActorData.IsDead)
+    if (cDeathOrder == ActorNativeGuard::DeathReconcileOrder::KillAfter && !apActor->IsDead())
     {
-        if (acActorData.IsDead)
-        {
-            LogActorLifecycle("kill_to_match", apActor->formID, kLifecycleUnknown, aOwnershipEpoch, aIsLocalOwner ? 1u : 0u);
-            spdlog::info("Killing actor {:X} to match server state, local owner: {}", apActor->formID, aIsLocalOwner);
-            apActor->Kill();
-        }
-        // Respawn resets the reference, which re-rolls leveled actors and reloads their 3D. The owner would
-        // rediscover it as a new actor, so keep the local death and let the death state sync report it.
-        else if (aIsLocalOwner)
-            spdlog::warn("Keeping actor {:X} dead although the server has it alive", apActor->formID);
-        else
-        {
-            LogActorLifecycle("respawn_to_match", apActor->formID, kLifecycleUnknown, aOwnershipEpoch, 0u);
-            spdlog::info("Respawning actor {:X} to match server state", apActor->formID);
-            apActor->Respawn();
-        }
+        LogActorLifecycle("kill_to_match", cActorFormId, kLifecycleUnknown, aOwnershipEpoch, aIsLocalOwner ? 1u : 0u);
+        spdlog::info("Killing actor {:X} to match server state, local owner: {}", cActorFormId, aIsLocalOwner);
+        apActor->Kill();
+        apActor = Cast<Actor>(TESForm::GetById(cActorFormId));
+        if (!apActor)
+            return;
     }
 
     if (aIsLocalOwner)
@@ -1687,7 +1703,7 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     message.CurrentActorData = BuildActorData(pActor);
 
     message.FactionsContent = pActor->GetFactions();
-    message.IsDragon = pActor->IsDragon();
+    message.IsDragon = ActorNativeGuard::UseExtendedDragonGrid(pActor->IsDragon(), pActor->actorState.GetFlyState());
     message.IsMount = pActor->IsMount();
     message.IsPlayerSummon = pActor->GetCommandingActor() && pActor->GetCommandingActor()->formID == 0x14;
 
@@ -2204,7 +2220,27 @@ void CharacterService::RunRemoteUpdates() noexcept
             bindingGen = m_world.GetActorBindings().GetGeneration(serverId);
         }
 
-        // By now, the actor has materialized in the world and is ready for further setup
+        // By now, the actor has materialized in the world and is ready for further setup.
+        // If reviving a locally dead remote actor, Respawn() must run BEFORE SetActorInventory because
+        // Respawn() invokes Reset() and would wipe synced equipment; Kill() runs AFTER so corpses keep loot.
+        const auto cDeathOrder = ActorNativeGuard::GetDeathReconcileOrder(pActor->IsDead(), cSpawnRequest.IsDead, false);
+        if (cDeathOrder == ActorNativeGuard::DeathReconcileOrder::RespawnFirst)
+        {
+            if (serverId != kLifecycleUnknown && epoch != kLifecycleUnknown && epoch != 0)
+            {
+                m_world.GetActorBindings().ExecuteRemoteDeathState(
+                    serverId, epoch, false, [](Actor* apActor) { apActor->Respawn(); });
+            }
+            else
+            {
+                pActor->Respawn();
+            }
+
+            pActor = Cast<Actor>(TESForm::GetById(cFormId));
+            if (!pActor || !m_world.valid(entity))
+                continue;
+        }
+
         {
             Lifecycle::NativeScope scope(Lifecycle::Operation::SetInventory, serverId, cFormId, epoch, bindingGen);
             pActor->SetActorInventory(cSpawnRequest.InventoryContent);
@@ -2224,20 +2260,16 @@ void CharacterService::RunRemoteUpdates() noexcept
 
         m_weaponDrawUpdates[cFormId] = {cSpawnRequest.IsWeaponDrawn};
 
-        if (pActor->IsDead() != cSpawnRequest.IsDead)
+        if (cDeathOrder == ActorNativeGuard::DeathReconcileOrder::KillAfter && !pActor->IsDead())
         {
             if (serverId != kLifecycleUnknown && epoch != kLifecycleUnknown && epoch != 0)
             {
                 m_world.GetActorBindings().ExecuteRemoteDeathState(
-                    serverId, epoch, cSpawnRequest.IsDead,
-                    [isDead = cSpawnRequest.IsDead](Actor* apActor)
-                    {
-                        isDead ? apActor->Kill() : apActor->Respawn();
-                    });
+                    serverId, epoch, true, [](Actor* apActor) { apActor->Kill(); });
             }
             else
             {
-                cSpawnRequest.IsDead ? pActor->Kill() : pActor->Respawn();
+                pActor->Kill();
             }
         }
 

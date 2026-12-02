@@ -48,7 +48,10 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
     const auto& second = *(++movements.begin());
 
     const auto tickDelta = static_cast<double>(second.Tick - first.Tick);
-    const bool cIsTeleport = glm::distance(first.Position, second.Position) > cTeleportDistance;
+    const float cActorTeleportDist = apActor
+        ? ActorNativeGuard::TeleportDistanceForActor(apActor->IsDragon(), apActor->actorState.GetFlyState())
+        : cTeleportDistance;
+    const bool cIsTeleport = glm::distance(first.Position, second.Position) > cActorTeleportDist;
 
     glm::vec3 position{};
     auto delta = 1.f;
@@ -99,6 +102,11 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
 
     const glm::vec3 cPosDelta = aInterpolationComponent.Position - apActor->position;
     const float cPosDistSq = cPosDelta.x * cPosDelta.x + cPosDelta.y * cPosDelta.y + cPosDelta.z * cPosDelta.z;
+    const bool cSuppressCorpseOrRagdoll = ActorNativeGuard::ShouldSuppressCorpseOrRagdollPose(
+        apActor->IsDead(), apActor->actorState.GetKnockState(), cIsTeleport, cPosDistSq);
+    if (cSuppressCorpseOrRagdoll)
+        return;
+
     if (!ActorNativeGuard::ShouldSuppressFurnitureDriftPosition(
             apActor->actorState.GetSitSleepState(), cIsTeleport, cPosDistSq))
     {

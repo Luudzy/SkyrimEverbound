@@ -9,6 +9,23 @@ namespace ActorNativeGuard
 // - ActorState::flags1 flyState (bits 18..20, ID 54925)
 // - ActorState::flags1 knockState (bits 25..27, ID 39895)
 inline constexpr float kFurnitureDriftRadiusSq = 128.f * 128.f;
+inline constexpr float kCorpseRagdollDriftRadiusSq = 256.f * 256.f;
+inline constexpr float kGroundTeleportDistance = 1024.f;
+inline constexpr float kDragonFlightTeleportDistance = 4096.f;
+
+enum class RemoteActionDecision : uint8_t
+{
+    Apply = 0,
+    Defer,
+    DiscardDead
+};
+
+enum class DeathReconcileOrder : uint8_t
+{
+    None = 0,
+    RespawnFirst,
+    KillAfter
+};
 
 enum class MountReadiness : uint8_t
 {
@@ -66,5 +83,53 @@ enum class MountReadiness : uint8_t
 [[nodiscard]] inline constexpr bool UseExtendedDragonGrid(const bool aIsDragonBehavior, const uint32_t aFlyState) noexcept
 {
     return aIsDragonBehavior || aFlyState != 0;
+}
+
+/**
+ * @brief Returns the snapshot teleport cutoff distance for interpolation: airborne dragons traverse larger
+ * distances between snapshots than grounded actors and should interpolate rather than freeze-and-snap.
+ */
+[[nodiscard]] inline constexpr float TeleportDistanceForActor(const bool aIsDragonBehavior, const uint32_t aFlyState) noexcept
+{
+    return (aIsDragonBehavior && aFlyState != 0) ? kDragonFlightTeleportDistance : kGroundTeleportDistance;
+}
+
+/**
+ * @brief Suppresses per-frame ForcePosition/SetRotation jitter on settled corpses (STAB-026/027) and actively
+ * knocked/ragdolled actors (1.7.104.0 knockState, ID 39895) unless a large displacement or teleport occurred.
+ */
+[[nodiscard]] inline constexpr bool ShouldSuppressCorpseOrRagdollPose(
+    const bool aIsDead, const uint32_t aKnockState, const bool aIsTeleport, const float aDistanceSq) noexcept
+{
+    return (aIsDead || aKnockState != 0) && !aIsTeleport && aDistanceSq <= kCorpseRagdollDriftRadiusSq;
+}
+
+/**
+ * @brief Gates remote ForceAction replay against confirmed death (prevents overwriting lifeState/forcing
+ * animations on corpses) and 3D/animation-graph readiness.
+ */
+[[nodiscard]] inline constexpr RemoteActionDecision CheckRemoteActionReadiness(
+    const bool aIsDead, const bool aHas3D, const bool aGraphReady) noexcept
+{
+    if (aIsDead)
+        return RemoteActionDecision::DiscardDead;
+    if (!aHas3D || !aGraphReady)
+        return RemoteActionDecision::Defer;
+    return RemoteActionDecision::Apply;
+}
+
+/**
+ * @brief Orders death-state reconciliation relative to SetActorInventory: Respawn() calls Resurrect()+Reset(),
+ * which wipes equipment if executed after SetActorInventory, whereas Kill() must follow inventory application
+ * so corpses retain their synced loot/worn gear.
+ */
+[[nodiscard]] inline constexpr DeathReconcileOrder GetDeathReconcileOrder(
+    const bool aLocalDead, const bool aServerDead, const bool aIsLocalOwner) noexcept
+{
+    if (aLocalDead == aServerDead)
+        return DeathReconcileOrder::None;
+    if (aServerDead)
+        return DeathReconcileOrder::KillAfter;
+    return aIsLocalOwner ? DeathReconcileOrder::None : DeathReconcileOrder::RespawnFirst;
 }
 } // namespace ActorNativeGuard
