@@ -8,6 +8,11 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
+
+#ifdef _WIN32
+#include <Windows.h>
+#endif
 
 #include <EncodingPch.h>
 #include <BuildInfo.h>
@@ -150,6 +155,17 @@ struct ForgedActionEvents final : ClientMessage
     void DeserializeRaw(Buffer::Reader&) noexcept override {}
 };
 
+static int64_t ReadProfileCounter() noexcept
+{
+#ifdef _WIN32
+    LARGE_INTEGER counter{};
+    QueryPerformanceCounter(&counter);
+    return counter.QuadPart;
+#else
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
+}
+
 class HeadlessClient final : public Client
 {
 public:
@@ -178,8 +194,22 @@ public:
         return true;
     }
 
+    static constexpr size_t kProfileTraceCapacity = 4096;
+
+    void RecordProfileBatch(uint64_t aTick, int64_t aCounter)
+    {
+        if (m_profileTrace.size() == kProfileTraceCapacity)
+        {
+            m_profileTraceOverflow = true;
+            return;
+        }
+        m_profileTrace.emplace_back(aTick, aCounter);
+    }
+
     void SendProfileMovement()
     {
+        if (!GetClock().IsSynchronized())
+            return;
         ClientReferencesMoveRequest request;
         request.Tick = GetClock().GetCurrentTick();
         for (const auto& actor : m_assignResponses)
@@ -189,7 +219,9 @@ public:
             movement.Position = glm::vec3(static_cast<float>(request.Tick % 500), static_cast<float>(actor.cookie), 0.f);
             request.OwnershipEpochs[actor.serverId] = actor.ownershipEpoch;
         }
-        SendMsg(request, kUnreliableNoNagle);
+        const int64_t cCounter = ReadProfileCounter();
+        if (SendMsg(request, kUnreliableNoNagle))
+            RecordProfileBatch(request.Tick, cCounter);
     }
 
     // EVB_CLIENT_VERSION overrides the announced version (lets the same client talk to a saved v1.8.4 baseline server).
@@ -452,19 +484,12 @@ public:
         }
 
         const auto opcode = pMessage->GetOpcode();
-        std::cout << "[client] OnConsume: ServerOpcode=" << static_cast<int>(opcode) << " (" << aSize << " bytes)\n" << std::flush;
-
-        if (opcode == kNotifyServerShutdown)
-        {
-            auto pNotice = CastUnique<NotifyServerShutdown>(std::move(pMessage));
-            m_receivedShutdown = true;
-            std::cout << "[client] ServerShutdownNotice grace_ms=" << pNotice->GraceMs << '\n' << std::flush;
-            return;
-        }
-
         if (opcode == kServerReferencesMoveRequest && m_mode == "replication-observer")
         {
+            const int64_t cDecodedAt = ReadProfileCounter();
             const auto pSnapshot = CastUnique<ServerReferencesMoveRequest>(std::move(pMessage));
+            if (pSnapshot->Updates.size() == static_cast<size_t>(m_claimId))
+                RecordProfileBatch(pSnapshot->Tick, cDecodedAt);
             if (!m_profileReady)
             {
                 for (const auto& [id, movement] : pSnapshot->Updates)
@@ -475,6 +500,16 @@ public:
                     std::cout << "[client] PROFILE_OBSERVED actors=" << m_profileSeen.size() << '\n' << std::flush;
                 }
             }
+            return;
+        }
+
+        std::cout << "[client] OnConsume: ServerOpcode=" << static_cast<int>(opcode) << " (" << aSize << " bytes)\n" << std::flush;
+
+        if (opcode == kNotifyServerShutdown)
+        {
+            auto pNotice = CastUnique<NotifyServerShutdown>(std::move(pMessage));
+            m_receivedShutdown = true;
+            std::cout << "[client] ServerShutdownNotice grace_ms=" << pNotice->GraceMs << '\n' << std::flush;
             return;
         }
 
@@ -593,10 +628,10 @@ public:
                 const auto second = m_mode.find(':', first + 1);
                 // Players only occupy an exterior cell after EnterExteriorCellRequest; auth alone leaves them in no cell.
                 ShiftGridCellRequest enter{};
-                const bool far = m_mode.rfind("health-far:", 0) == 0;
-                enter.WorldSpaceId = GameId{0, far ? 0x3Du : 0x3Cu};
-                enter.PlayerCell = GameId{0, far ? 0x1234u : 0x9644u};
-                enter.CenterCoords = far ? GridCellCoords(50, 50) : GridCellCoords(0, 0);
+                const bool cFar = m_mode.rfind("health-far:", 0) == 0;
+                enter.WorldSpaceId = GameId{0, cFar ? 0x3Du : 0x3Cu};
+                enter.PlayerCell = GameId{0, cFar ? 0x1234u : 0x9644u};
+                enter.CenterCoords = cFar ? GridCellCoords(50, 50) : GridCellCoords(0, 0);
                 SendMsg(enter);
                 RequestHealthChangeBroadcast req{};
                 req.Id = static_cast<uint32_t>(std::stoul(m_mode.substr(first + 1, second - first - 1)));
@@ -2078,6 +2113,8 @@ public:
     bool m_disconnected{false};
     bool m_receivedShutdown{false};
     bool m_profileReady{false};
+    bool m_profileTraceOverflow{false};
+    std::vector<std::pair<uint64_t, int64_t>> m_profileTrace;
     std::unordered_set<uint32_t> m_profileSeen;
     bool m_gotAuthResponse{false};
     bool m_sentDupAuth{false};
@@ -2186,6 +2223,8 @@ int main(int argc, char** argv)
 
     const auto start = std::chrono::steady_clock::now();
     auto nextMovement = start;
+    if (cReplicationProfile)
+        client.m_profileTrace.reserve(HeadlessClient::kProfileTraceCapacity);
     while (true)
     {
         client.Update();
@@ -2423,7 +2462,13 @@ int main(int argc, char** argv)
         return (client.m_gotAuthResponse && client.m_invDisconnectMidDone) ? 0 : 1;
 
     if (cReplicationProfile)
-        return client.m_profileReady && client.m_receivedShutdown ? 0 : 1;
+    {
+        if (client.m_profileTraceOverflow)
+            std::cerr << "[client] replication profile trace reached capacity\n";
+        for (const auto& [tick, counter] : client.m_profileTrace)
+            std::cout << "[client] PROFILE_BATCH tick=" << tick << " counter=" << counter << '\n';
+        return client.m_profileReady && client.m_receivedShutdown && !client.m_profileTraceOverflow ? 0 : 1;
+    }
 
     return client.m_gotAuthResponse ? 0 : 1;
 }
