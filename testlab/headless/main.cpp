@@ -1,11 +1,20 @@
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
+#include <utility>
+
+#ifdef _WIN32
+#include <Windows.h>
+#endif
 
 #include <EncodingPch.h>
 #include <BuildInfo.h>
@@ -41,6 +50,7 @@
 #include <Messages/EnterInteriorCellRequest.h>
 #include <Messages/EnterExteriorCellRequest.h>
 #include <Messages/SendChatMessageRequest.h>
+#include <Messages/NotifyChatMessageBroadcast.h>
 #include <Messages/NotifyRemoveCharacter.h>
 #include <Messages/NotifyActionEvents.h>
 #include <Messages/NotifyHealthChangeBroadcast.h>
@@ -147,6 +157,17 @@ struct ForgedActionEvents final : ClientMessage
     void DeserializeRaw(Buffer::Reader&) noexcept override {}
 };
 
+static int64_t ReadProfileCounter() noexcept
+{
+#ifdef _WIN32
+    LARGE_INTEGER counter{};
+    QueryPerformanceCounter(&counter);
+    return counter.QuadPart;
+#else
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
+}
+
 class HeadlessClient final : public Client
 {
 public:
@@ -156,7 +177,7 @@ public:
     {
     }
 
-    bool SendMsg(const ClientMessage& acMessage)
+    bool SendMsg(const ClientMessage& acMessage, EPacketFlags aFlags = kReliable)
     {
         static thread_local ScratchAllocator s_allocator(1 << 18);
         struct ScopedReset { ~ScopedReset() { s_allocator.Reset(); } } guard;
@@ -171,8 +192,57 @@ public:
         acMessage.Serialize(writer);
 
         PacketView packet(reinterpret_cast<char*>(buffer.GetWriteData()), writer.Size());
-        Client::Send(&packet, kReliable);
+        Client::Send(&packet, aFlags);
         return true;
+    }
+
+    static constexpr size_t kProfileTraceCapacity = 4096;
+
+    void RecordProfileBatch(uint64_t aTick, int64_t aCounter)
+    {
+        if (m_profileTrace.size() == kProfileTraceCapacity)
+        {
+            m_profileTraceOverflow = true;
+            return;
+        }
+        m_profileTrace.emplace_back(aTick, aCounter);
+    }
+
+    struct ProfileOwnershipSample
+    {
+        uint32_t actorId;
+        uint32_t epoch;
+        int64_t counter;
+        uint32_t ownerId = 0;
+    };
+
+    void ReleaseProfileActors()
+    {
+        m_profileReleased = true;
+        for (const auto& actor : m_assignResponses)
+        {
+            const int64_t cCounter = ReadProfileCounter();
+            ReleaseMovementActor(actor.serverId, actor.ownershipEpoch);
+            m_profileReleases.push_back({actor.serverId, actor.ownershipEpoch, cCounter});
+        }
+    }
+
+    void SendProfileMovement()
+    {
+        if (m_profileReleased || !GetClock().IsSynchronized())
+            return;
+        ClientReferencesMoveRequest request;
+        request.Tick = GetClock().GetCurrentTick();
+        for (const auto& actor : m_assignResponses)
+        {
+            auto& movement = request.Updates[actor.serverId];
+            movement.CellId = {0, 0x9644u};
+            movement.Position = glm::vec3(static_cast<float>(request.Tick % 500), static_cast<float>(actor.cookie), 0.f);
+            request.OwnershipEpochs[actor.serverId] = actor.ownershipEpoch;
+        }
+        const int64_t cCounter = ReadProfileCounter();
+        if (SendMsg(request, kUnreliableNoNagle) && m_mode == "replication-source")
+            RecordProfileBatch(request.Tick, cCounter);
     }
 
     // EVB_CLIENT_VERSION overrides the announced version (lets the same client talk to a saved v1.8.4 baseline server).
@@ -435,12 +505,74 @@ public:
         }
 
         const auto opcode = pMessage->GetOpcode();
+        if (opcode == kNotifyOwnershipTransfer && !m_profileReleaseFile.empty())
+        {
+            const int64_t cCounter = ReadProfileCounter();
+            const auto pGrant = CastUnique<NotifyOwnershipTransfer>(std::move(pMessage));
+            if (m_profileGrants.size() >= static_cast<size_t>(m_claimId))
+            {
+                m_profileTraceOverflow = true;
+                return;
+            }
+            m_profileGrants.push_back({pGrant->ServerId, pGrant->OwnershipEpoch, cCounter, pGrant->OwnerPlayerId});
+            if (pGrant->OwnerPlayerId == m_profilePlayerId)
+            {
+                m_assignResponses.push_back({pGrant->ServerId, pGrant->ServerId, pGrant->OwnershipEpoch, true});
+                m_profileGrantedThisUpdate = true;
+            }
+            return;
+        }
+
+        if (opcode == kServerReferencesMoveRequest && (m_mode == "replication-observer" || m_profileReleased))
+        {
+            const int64_t cDecodedAt = ReadProfileCounter();
+            const auto pSnapshot = CastUnique<ServerReferencesMoveRequest>(std::move(pMessage));
+            if (!m_profileReleased && pSnapshot->Updates.size() == static_cast<size_t>(m_claimId))
+                RecordProfileBatch(pSnapshot->Tick, cDecodedAt);
+            if (!m_profileReleaseFile.empty())
+            {
+                for (const auto& [id, epoch] : pSnapshot->OwnershipEpochs)
+                {
+                    // The profile registers new actors at epoch one, then asks for one transfer per actor.
+                    if (epoch <= 1)
+                        continue;
+                    if (m_profileFirstMoves.size() == kProfileTraceCapacity)
+                    {
+                        m_profileTraceOverflow = true;
+                        break;
+                    }
+                    m_profileFirstMoves.try_emplace(std::make_pair(id, epoch), cDecodedAt);
+                }
+            }
+            if (!m_profileReady)
+            {
+                for (const auto& [id, movement] : pSnapshot->Updates)
+                    m_profileSeen.insert(id);
+                if (m_profileSeen.size() >= static_cast<size_t>(m_claimId))
+                {
+                    m_profileReady = true;
+                    std::cout << "[client] PROFILE_OBSERVED actors=" << m_profileSeen.size() << '\n' << std::flush;
+                }
+            }
+            return;
+        }
+
         std::cout << "[client] OnConsume: ServerOpcode=" << static_cast<int>(opcode) << " (" << aSize << " bytes)\n" << std::flush;
 
         if (opcode == kNotifyServerShutdown)
         {
             auto pNotice = CastUnique<NotifyServerShutdown>(std::move(pMessage));
+            m_receivedShutdown = true;
+            m_profileShutdownUntil = std::chrono::steady_clock::now() + m_profileShutdownHold;
             std::cout << "[client] ServerShutdownNotice grace_ms=" << pNotice->GraceMs << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyChatMessageBroadcast && (m_mode == "broadcast-sender" || m_mode == "broadcast-observer"))
+        {
+            auto pChat = CastUnique<NotifyChatMessageBroadcast>(std::move(pMessage));
+            if (pChat->MessageType == kGlobalChat)
+                std::cout << "[client] BroadcastProbe " << pChat->PlayerName << ' ' << pChat->ChatMessage << '\n' << std::flush;
             return;
         }
 
@@ -477,6 +609,27 @@ public:
                       << " ModsCount=" << pResp->UserMods.ModList.size()
                       << " Difficulty=" << pResp->Settings.Difficulty << " ProtagonistMode=" << pResp->Settings.ProtagonistMode
                       << "\n" << std::flush;
+
+            if ((m_mode == "replication-source" || m_mode == "replication-observer") &&
+                pResp->Type == AuthenticationResponse::ResponseType::kAccepted)
+            {
+                EnterInteriorCellRequest enter{};
+                enter.CellId = {0, 0x9644u};
+                SendMsg(enter);
+                m_profilePlayerId = pResp->PlayerId;
+                if (m_mode == "replication-source")
+                {
+                    for (uint32_t index = 0; index < static_cast<uint32_t>(m_claimId); ++index)
+                    {
+                        auto request = MakeNpcAssignRequest(1001 + index, 0x56000u + index, 0x6789u);
+                        request.WorldSpaceId = {};
+                        SendMsg(request);
+                    }
+                }
+            }
+
+            if (m_mode == "broadcast-sender" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted)
+                SendMsg(MakePlayerAssignRequest(901));
 
             if (m_mode == "chat-prespawn" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentBig)
             {
@@ -531,10 +684,10 @@ public:
                 const auto second = m_mode.find(':', first + 1);
                 // Players only occupy an exterior cell after EnterExteriorCellRequest; auth alone leaves them in no cell.
                 ShiftGridCellRequest enter{};
-                const bool far = m_mode.rfind("health-far:", 0) == 0;
-                enter.WorldSpaceId = GameId{0, far ? 0x3Du : 0x3Cu};
-                enter.PlayerCell = GameId{0, far ? 0x1234u : 0x9644u};
-                enter.CenterCoords = far ? GridCellCoords(50, 50) : GridCellCoords(0, 0);
+                const bool cFar = m_mode.rfind("health-far:", 0) == 0;
+                enter.WorldSpaceId = GameId{0, cFar ? 0x3Du : 0x3Cu};
+                enter.PlayerCell = GameId{0, cFar ? 0x1234u : 0x9644u};
+                enter.CenterCoords = cFar ? GridCellCoords(50, 50) : GridCellCoords(0, 0);
                 SendMsg(enter);
                 RequestHealthChangeBroadcast req{};
                 req.Id = static_cast<uint32_t>(std::stoul(m_mode.substr(first + 1, second - first - 1)));
@@ -792,17 +945,38 @@ public:
                 }
             }
 
-            if (m_mode == "inv-origin-converge" &&
-                pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            if (m_mode == "inv-origin-burst" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
                 m_sentAssign = true;
                 EnterInteriorCellRequest enter{};
                 enter.CellId = {0, 0x9644u};
                 SendMsg(enter);
-                auto req = MakeNpcAssignRequest(791, 0x55010u, 0x6789u);
-                req.WorldSpaceId = {};
-                req.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
-                SendMsg(req);
+                for (const uint32_t cookie : {791u, 792u})
+                {
+                    auto request = MakeNpcAssignRequest(cookie, 0x55030u + cookie - 791u, 0x6789u);
+                    request.WorldSpaceId = {};
+                    request.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
+                    SendMsg(request);
+                }
+            }
+
+            if ((m_mode == "inv-origin-converge" || m_mode == "inv-handoff-owner" || m_mode == "inv-handoff-receiver") &&
+                pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                const bool cIsolatedFixture = m_mode == "inv-origin-converge" && m_claimId >= 0 && m_claimId <= 0xFFFF;
+                const uint32_t cFixtureIndex = cIsolatedFixture ? static_cast<uint32_t>(m_claimId) : 0;
+                EnterInteriorCellRequest enter{};
+                enter.CellId = {0, cIsolatedFixture ? 0x70000u + cFixtureIndex : 0x9644u};
+                SendMsg(enter);
+                if (m_mode != "inv-handoff-receiver")
+                {
+                    auto req = MakeNpcAssignRequest(791, cIsolatedFixture ? 0x60000u + cFixtureIndex : 0x55010u, 0x6789u);
+                    req.CellId = enter.CellId;
+                    req.WorldSpaceId = {};
+                    req.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
+                    SendMsg(req);
+                }
             }
 
             if ((m_mode == "inv-concurrent-owner" || m_mode == "inv-concurrent-looter") &&
@@ -1125,11 +1299,31 @@ public:
         {
             auto pResp = CastUnique<AssignCharacterResponse>(std::move(pMessage));
             m_assignResponses.push_back({pResp->Cookie, pResp->ServerId, pResp->OwnershipEpoch, pResp->Owner});
+            if (m_mode == "replication-source" && m_assignResponses.size() == static_cast<size_t>(m_claimId))
+            {
+                m_profileReady = std::all_of(m_assignResponses.begin(), m_assignResponses.end(),
+                    [](const AssignRecord& acRecord) { return acRecord.owner && acRecord.ownershipEpoch != 0; });
+                if (m_profileReady)
+                    std::cout << "[client] PROFILE_SOURCE actors=" << m_assignResponses.size() << '\n' << std::flush;
+            }
             std::cout << "[client] AssignCharacterResponse: Cookie=" << pResp->Cookie
                       << " ServerId=" << pResp->ServerId
                       << " OwnershipEpoch=" << pResp->OwnershipEpoch
                       << " Owner=" << (pResp->Owner ? 1 : 0)
                       << "\n" << std::flush;
+
+            if (m_mode == "broadcast-sender" && pResp->Cookie == 901 && pResp->Owner)
+            {
+                SendChatMessageRequest chat{};
+                chat.MessageType = kGlobalChat;
+                chat.ChatMessage.assign(768, 'A');
+                SendMsg(chat);
+                chat.ChatMessage = "gap";
+                SendMsg(chat);
+                chat.ChatMessage.assign(768, 'B');
+                SendMsg(chat);
+                return;
+            }
 
             if (m_mode == "action-replay" && pResp->Cookie == 721 && pResp->Owner)
             {
@@ -1510,6 +1704,31 @@ public:
                     SendMsg(req);
                 }
             }
+            else if (m_mode == "inv-origin-burst")
+            {
+                if (pResp->Cookie == 792 && m_assignResponses.size() == 2 &&
+                    m_assignResponses.front().owner && pResp->Owner)
+                {
+                    // The same session sends both ordinary removals in reliable order before any recovery delay.
+                    const auto& first = m_assignResponses.front();
+                    SendInvDelta(first.serverId, first.ownershipEpoch, -9, 891);
+                    SendInvDelta(pResp->ServerId, pResp->OwnershipEpoch, -9, 892);
+                    for (const uint32_t cookie : {793u, 794u})
+                    {
+                        auto request = MakeNpcAssignRequest(cookie, 0x55030u + cookie - 793u, 0x6789u);
+                        request.WorldSpaceId = {};
+                        SendMsg(request);
+                    }
+                }
+                if (pResp->Cookie == 793 || pResp->Cookie == 794)
+                {
+                    std::cout << "[client] INV_BURST_CANONICAL: Cookie=" << pResp->Cookie
+                              << " ServerId=" << pResp->ServerId << " Gold=" << SumGold(pResp->CurrentInventory)
+                              << '\n' << std::flush;
+                    if (pResp->Cookie == 794)
+                        m_actionTime = std::chrono::steady_clock::now();
+                }
+            }
             else if (m_mode == "inv-origin-converge" && pResp->Cookie == 791)
             {
                 // Phase 0: request -9 against 5 gold (clamped to -5, canonical = 0) -> server pushes Cookie=0 convergence snapshot.
@@ -1652,6 +1871,30 @@ public:
             const auto pAnim = CastUnique<NotifyScriptAnimation>(std::move(pMessage));
             std::cout << "[client] OBJ_ANIM: FormId=" << std::hex << pAnim->FormID << std::dec
                       << " Event=" << pAnim->EventName << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyInventorySnapshot && m_mode == "inv-origin-burst")
+        {
+            const auto pSnap = CastUnique<NotifyInventorySnapshot>(std::move(pMessage));
+            std::cout << "[client] INV_BURST_SNAPSHOT: Cookie=" << pSnap->Cookie
+                      << " ServerId=" << pSnap->ServerId << " Epoch=" << pSnap->OwnershipEpoch
+                      << " Gold=" << SumGold(pSnap->CurrentInventory) << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyInventorySnapshot && m_mode == "inv-handoff-receiver")
+        {
+            const auto pSnap = CastUnique<NotifyInventorySnapshot>(std::move(pMessage));
+            const int32_t cGold = SumGold(pSnap->CurrentInventory);
+            std::cout << "[client] INV_HANDOFF_SNAPSHOT: Cookie=" << pSnap->Cookie
+                      << " ServerId=" << pSnap->ServerId << " Epoch=" << pSnap->OwnershipEpoch
+                      << " Gold=" << cGold << '\n' << std::flush;
+            if (pSnap->Cookie == 901)
+            {
+                m_invOracleDone = true;
+                m_invOraclePassed = cGold == 5;
+            }
             return;
         }
 
@@ -1830,6 +2073,14 @@ public:
             return;
         }
 
+        if (opcode == kNotifyPlayerCellChanged && m_mode == "inv-handoff-owner" && !m_assignResponses.empty())
+        {
+            // The peer has entered the actor's cell. Close after Update to trigger the real disconnect handoff.
+            m_invOracleDone = true;
+            m_invOraclePassed = m_assignResponses.front().owner;
+            return;
+        }
+
         if (opcode == kNotifyPlayerCellChanged && m_mode == "movement-handoff-a" && !m_sentStaleOwnership && !m_assignResponses.empty())
         {
             m_sentStaleOwnership = true;
@@ -1863,7 +2114,19 @@ public:
         {
             auto pTransfer = CastUnique<NotifyOwnershipTransfer>(std::move(pMessage));
             ++m_ownershipTransferCount;
-            if (m_mode == "movement-handoff-b" && pTransfer->OwnershipEpoch == 2)
+            if (m_mode == "inv-handoff-receiver" && pTransfer->OwnershipEpoch > 1)
+            {
+                // Reliable delivery places the expired request before the current request.
+                RequestInventorySnapshot request{};
+                request.ServerId = pTransfer->ServerId;
+                request.OwnershipEpoch = pTransfer->OwnershipEpoch - 1;
+                request.Cookie = 900;
+                SendMsg(request);
+                request.OwnershipEpoch = pTransfer->OwnershipEpoch;
+                request.Cookie = 901;
+                SendMsg(request);
+            }
+            else if (m_mode == "movement-handoff-b" && pTransfer->OwnershipEpoch == 2)
             {
                 SendMovement(pTransfer->ServerId, 10, 10.f, 2u);
                 ReleaseMovementActor(pTransfer->ServerId, 2u);
@@ -1904,6 +2167,20 @@ public:
 
     bool m_connected{false};
     bool m_disconnected{false};
+    bool m_receivedShutdown{false};
+    bool m_profileReady{false};
+    bool m_profileTraceOverflow{false};
+    bool m_profileReleased{false};
+    std::chrono::milliseconds m_profileShutdownHold{};
+    std::chrono::steady_clock::time_point m_profileShutdownUntil{};
+    bool m_profileGrantedThisUpdate{false};
+    uint32_t m_profilePlayerId{0};
+    std::filesystem::path m_profileReleaseFile;
+    std::vector<ProfileOwnershipSample> m_profileReleases;
+    std::vector<ProfileOwnershipSample> m_profileGrants;
+    std::map<std::pair<uint32_t, uint32_t>, int64_t> m_profileFirstMoves;
+    std::vector<std::pair<uint64_t, int64_t>> m_profileTrace;
+    std::unordered_set<uint32_t> m_profileSeen;
     bool m_gotAuthResponse{false};
     bool m_sentDupAuth{false};
     bool m_sentAssign{false};
@@ -1968,6 +2245,8 @@ int main(int argc, char** argv)
     long long claimId = -1;
     unsigned long long opId = 0;
     size_t forgeOffset = 0;
+    std::filesystem::path profileReleaseFile;
+    int profileShutdownHoldMs = 0;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -1978,6 +2257,8 @@ int main(int argc, char** argv)
         else if (arg == "--mode" && i + 1 < argc) mode = argv[++i];
         else if (arg == "--claim-id" && i + 1 < argc) claimId = std::stoll(argv[++i]);
         else if (arg == "--op-id" && i + 1 < argc) opId = std::stoull(argv[++i]);
+        else if (arg == "--profile-release-file" && i + 1 < argc) profileReleaseFile = argv[++i];
+        else if (arg == "--profile-shutdown-hold-ms" && i + 1 < argc) profileShutdownHoldMs = std::stoi(argv[++i]);
         else if (arg == "--forge-offset" && i + 1 < argc) forgeOffset = std::stoul(argv[++i]);
         else if (arg == "--timeout-ms" && i + 1 < argc) timeoutMs = std::stoi(argv[++i]);
     }
@@ -1989,6 +2270,13 @@ int main(int argc, char** argv)
         return 2;
     }
 
+    const bool cReplicationProfile = mode == "replication-source" || mode == "replication-observer";
+    if (cReplicationProfile && (claimId < 1 || claimId > 128))
+    {
+        std::cerr << "[client] The replication profile requires an actor count between 1 and 128 in --claim-id.\n";
+        return 2;
+    }
+
     const std::string endpoint = host + ":" + std::to_string(port);
     std::cout << "[client] Mode=" << mode << " Endpoint=" << endpoint << "\n" << std::flush;
 
@@ -1996,6 +2284,11 @@ int main(int argc, char** argv)
     client.m_forgeOffset = forgeOffset;
     client.m_claimId = claimId;
     client.m_dupOpId = opId;
+    if (cReplicationProfile)
+    {
+        client.m_profileReleaseFile = std::move(profileReleaseFile);
+        client.m_profileShutdownHold = std::chrono::milliseconds(profileShutdownHoldMs);
+    }
     if (!client.ConnectByIp(endpoint))
     {
         std::cerr << "[client] ConnectByIp failed for " << endpoint << "\n";
@@ -2003,9 +2296,18 @@ int main(int argc, char** argv)
     }
 
     const auto start = std::chrono::steady_clock::now();
+    auto nextMovement = start;
+    if (cReplicationProfile)
+        client.m_profileTrace.reserve(HeadlessClient::kProfileTraceCapacity);
     while (true)
     {
         client.Update();
+        if (client.m_profileGrantedThisUpdate && !client.m_receivedShutdown)
+        {
+            client.m_profileGrantedThisUpdate = false;
+            client.SendProfileMovement();
+            nextMovement = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
 
         const auto now = std::chrono::steady_clock::now();
@@ -2013,6 +2315,31 @@ int main(int argc, char** argv)
 
         if (client.m_disconnected)
             break;
+
+        if ((mode == "inv-handoff-owner" || mode == "inv-handoff-receiver") && client.m_invOracleDone)
+        {
+            client.Close();
+            break;
+        }
+
+        if (cReplicationProfile && client.m_profileReady && !client.m_receivedShutdown && !client.m_profileReleased &&
+            !client.m_assignResponses.empty() && now >= nextMovement)
+        {
+            std::error_code error;
+            if (mode == "replication-source" && !client.m_profileReleaseFile.empty() &&
+                std::filesystem::exists(client.m_profileReleaseFile, error))
+                client.ReleaseProfileActors();
+            else
+                client.SendProfileMovement();
+            nextMovement = now + std::chrono::milliseconds(100);
+        }
+
+        if ((cReplicationProfile || mode == "broadcast-sender" || mode == "broadcast-observer") &&
+            client.m_receivedShutdown && now >= client.m_profileShutdownUntil)
+        {
+            client.Close();
+            break;
+        }
 
         if (mode == "valid" && client.m_gotAuthResponse)
         {
@@ -2128,6 +2455,13 @@ int main(int argc, char** argv)
             }
         }
 
+        if (mode == "inv-origin-burst" && client.m_assignResponses.size() == 4 &&
+            now - client.m_actionTime >= std::chrono::milliseconds(2200))
+        {
+            client.Close();
+            break;
+        }
+
         if (mode == "inv-origin-converge" && !client.m_assignResponses.empty())
         {
             const auto sinceAction = std::chrono::duration_cast<std::chrono::milliseconds>(now - client.m_actionTime).count();
@@ -2208,8 +2542,27 @@ int main(int argc, char** argv)
     if (mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter" || mode == "inv-origin-converge" || mode == "dormancy-reenter" || mode == "forge-oversize-obj" || mode == "fault-stateful-verify")
         return (client.m_gotAuthResponse && client.m_invOracleDone && client.m_invOraclePassed) ? 0 : 1;
 
+    if (mode == "inv-handoff-owner" || mode == "inv-handoff-receiver")
+        return (client.m_gotAuthResponse && client.m_invOracleDone && client.m_invOraclePassed) ? 0 : 1;
+
     if (mode == "inv-disconnect-mid" || mode == "fault-stateful-storm")
         return (client.m_gotAuthResponse && client.m_invDisconnectMidDone) ? 0 : 1;
+
+    if (cReplicationProfile)
+    {
+        if (client.m_profileTraceOverflow)
+            std::cerr << "[client] replication profile trace reached capacity\n";
+        for (const auto& [tick, counter] : client.m_profileTrace)
+            std::cout << "[client] PROFILE_BATCH tick=" << tick << " counter=" << counter << '\n';
+        for (const auto& sample : client.m_profileReleases)
+            std::cout << "[client] PROFILE_RELEASE actor=" << sample.actorId << " epoch=" << sample.epoch << " counter=" << sample.counter << '\n';
+        for (const auto& sample : client.m_profileGrants)
+            std::cout << "[client] PROFILE_GRANT actor=" << sample.actorId << " epoch=" << sample.epoch << " owner=" << sample.ownerId
+                      << " counter=" << sample.counter << '\n';
+        for (const auto& [identity, counter] : client.m_profileFirstMoves)
+            std::cout << "[client] PROFILE_RESUMED actor=" << identity.first << " epoch=" << identity.second << " counter=" << counter << '\n';
+        return client.m_profileReady && client.m_receivedShutdown && !client.m_profileTraceOverflow ? 0 : 1;
+    }
 
     return client.m_gotAuthResponse ? 0 : 1;
 }

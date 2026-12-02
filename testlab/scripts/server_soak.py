@@ -37,6 +37,38 @@ HEADLESS = (
     / "everbound_headless.exe"
 )
 MIB = 1024 * 1024
+REPLICATION_STATS = re.compile(
+    r"\[ReplicationStats\] sample=(\d+) players=(\d+) live=(\d+) slots=(\d+) actors=(\d+) objects=(\d+) inventories=(\d+)"
+)
+ENTITY_FIELDS = ("players", "live", "slots", "actors", "objects", "inventories")
+REPLICATION_PEER = re.compile(
+    r"\[ReplicationPeer\] sample=(\d+) player=(\d+) rtt_ms=(-?\d+) "
+    r"tx_bps=(\d+\.\d+) rx_bps=(\d+\.\d+) pending_reliable=(\d+)"
+)
+
+
+def sample_replication_stats(server: DedicatedServer) -> tuple[dict[str, int], list[dict]]:
+    sample_id = str(time.monotonic_ns())
+    helper = TESTLAB_ROOT / "lab" / "console_quit.py"
+    subprocess.run(
+        [sys.executable, str(helper), str(server.proc.pid), f"/replicationstats {sample_id}"],
+        check=True, capture_output=True, text=True, timeout=3,
+    )
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        log = server.log_text()
+        for request, *values in REPLICATION_STATS.findall(log):
+            if request == sample_id:
+                peers = [
+                    {"player": int(player), "rtt_ms": int(rtt) if int(rtt) >= 0 else None,
+                     "tx_bytes_per_s": float(tx), "rx_bytes_per_s": float(rx),
+                     "pending_reliable_bytes": int(pending)}
+                    for token, player, rtt, tx, rx, pending in REPLICATION_PEER.findall(log)
+                    if token == sample_id
+                ]
+                return dict(zip(ENTITY_FIELDS, map(int, values))), peers
+        time.sleep(0.05)
+    raise TimeoutError("server did not log an entity sample")
 
 
 def _client_cmd(port: int, password: str, mode: str, timeout_ms: int) -> list[str]:
@@ -56,9 +88,12 @@ def _client_cmd(port: int, password: str, mode: str, timeout_ms: int) -> list[st
 
 
 def _run_client_cycle(
-    port: int, password: str, timeout_ms: int, mode: str = "valid"
+    port: int, password: str, timeout_ms: int, mode: str, worker_idx: int
 ) -> tuple[bool, int | None, str]:
     cmd = _client_cmd(port, password, mode, timeout_ms)
+    if mode == "inv-origin-converge":
+        # This oracle uses the assignment epoch for three requests. Separate its actors and cells across workers.
+        cmd.extend(("--claim-id", str(worker_idx)))
     proc_timeout = max(10.0, timeout_ms / 1000.0 + 5.0)
     try:
         res = subprocess.run(
@@ -85,6 +120,8 @@ def run_soak(
     pause_ms: int = 50,
     churn_modes: tuple[str, ...] = ("valid",),
     run_dir: Path | None = None,
+    recovery_s: float = 0.0,
+    sample_entities: bool = False,
 ) -> dict:
     if not HEADLESS.exists():
         raise FileNotFoundError(f"headless client not found at {HEADLESS}")
@@ -94,6 +131,8 @@ def run_soak(
 
     if clients < 1:
         raise ValueError("--clients must be >= 1")
+    if recovery_s < 0:
+        raise ValueError("--recovery must be >= 0")
     n_hold = hold_clients if hold_clients is not None else max(1, clients // 2)
     n_hold = max(0, min(n_hold, clients))
     n_churn = clients - n_hold
@@ -124,7 +163,7 @@ def run_soak(
             mode = modes[(worker_idx + step) % len(modes)]
             step += 1
             ok, rc, tail = _run_client_cycle(
-                srv.port, srv.password, client_timeout_ms, mode=mode
+                srv.port, srv.password, client_timeout_ms, mode, worker_idx
             )
             with lock:
                 stats["cycles_total"] += 1
@@ -145,9 +184,23 @@ def run_soak(
     quit_exit_code: int | None = None
     hold_procs: list[subprocess.Popen] = []
     hold_results: list[dict] = []
+    churn_workers_finished = True
+    entity_samples = {}
+    transport_samples = {}
+    entity_errors = []
+
+    def sample_phase(phase: str) -> None:
+        try:
+            entity_samples[phase], transport_samples[phase] = sample_replication_stats(srv)
+        except (OSError, subprocess.SubprocessError) as exc:
+            entity_errors.append(f"{phase}: {exc}")
 
     try:
-        hold_timeout_ms = int((duration + 5.0) * 1000)
+        if sample_entities:
+            sample_phase("baseline")
+            soak_t0 = time.monotonic()
+            deadline = soak_t0 + duration
+        hold_timeout_ms = int((duration + recovery_s + 5.0) * 1000)
         with ResourceMonitor(srv.proc.pid, interval) as mon:
             for _ in range(n_hold):
                 hold_procs.append(
@@ -168,7 +221,11 @@ def run_soak(
             for t in threads:
                 t.start()
 
+            workload_sample_due = sample_entities
             while time.monotonic() < deadline:
+                if workload_sample_due and time.monotonic() >= soak_t0 + duration / 2:
+                    sample_phase("workload")
+                    workload_sample_due = False
                 if srv.proc.poll() is not None:
                     alive_during_soak = False
                     stop_event.set()
@@ -178,8 +235,18 @@ def run_soak(
             stop_event.set()
             for t in threads:
                 t.join(timeout=max(10.0, client_timeout_ms / 1000.0 + 5.0))
+            churn_workers_finished = all(not t.is_alive() for t in threads)
+            actual_duration_s = round(time.monotonic() - soak_t0, 3)
 
-        actual_duration_s = round(time.monotonic() - soak_t0, 3)
+            if recovery_s > 0 and churn_workers_finished and srv.proc.poll() is None:
+                mon.phase = "after_churn"
+                recovery_deadline = time.monotonic() + recovery_s
+                while srv.proc.poll() is None and time.monotonic() < recovery_deadline:
+                    time.sleep(min(0.5, max(0.0, recovery_deadline - time.monotonic())))
+
+            if sample_entities and churn_workers_finished and srv.proc.poll() is None:
+                sample_phase("after_churn")
+
         alive_after_soak = srv.proc.poll() is None
         if alive_after_soak:
             quit_exit_code = srv.quit_graceful()
@@ -210,6 +277,7 @@ def run_soak(
     parse_errors = log_text.count("Couldn't parse")
     samples = mon.samples
     mon_summary = mon.summary()
+    after_churn = mon.summary("after_churn")
 
     rss_start_mib = round(samples[0]["rss"] / MIB, 3) if samples else None
     rss_end_mib = round(samples[-1]["rss"] / MIB, 3) if samples else None
@@ -259,7 +327,13 @@ def run_soak(
         1 for h in hold_results if h["shutdown_grace_ms"] == 500 and h["returncode"] == 0
     )
 
-    failures: list[str] = []
+    failures: list[str] = list(entity_errors)
+    if sample_entities and len(entity_samples) != 3:
+        failures.append("expected baseline, workload and after-churn entity samples")
+    if not churn_workers_finished:
+        failures.append("churn workers did not terminate before shutdown")
+    if recovery_s > 0 and after_churn["n"] < 2:
+        failures.append("insufficient resource samples after churn")
     if not alive_during_soak:
         failures.append(f"server died during soak (exit_code={quit_exit_code})")
     if quit_exit_code != 0:
@@ -301,6 +375,7 @@ def run_soak(
             "hold_clients": n_hold,
             "churn_clients": n_churn,
             "duration_s": duration,
+            "recovery_s": recovery_s,
             "interval_s": interval,
             "max_rss_growth_mib": max_rss_growth_mib,
             "max_threads": max_threads,
@@ -348,6 +423,9 @@ def run_soak(
             "handles_end": handles_end,
             "handles_growth": handles_growth,
             "actual_duration_s": actual_duration_s,
+            "after_churn": after_churn,
+            "entities": entity_samples,
+            "transport_peers": transport_samples,
         },
         "failures": failures,
     }
@@ -380,6 +458,17 @@ def main() -> int:
         type=float,
         default=60.0,
         help="Soak duration in seconds (default: 60).",
+    )
+    ap.add_argument(
+        "--recovery",
+        type=float,
+        default=0.0,
+        help="Seconds to sample after churn workers finish, with hold clients still connected.",
+    )
+    ap.add_argument(
+        "--entity-samples",
+        action="store_true",
+        help="Record server entity counts and per-peer transport status at baseline, mid-workload and after churn.",
     )
     ap.add_argument(
         "--interval",
@@ -444,6 +533,8 @@ def main() -> int:
             pause_ms=args.pause_ms,
             churn_modes=tuple(args.churn_modes.split(",")),
             run_dir=args.out,
+            recovery_s=args.recovery,
+            sample_entities=args.entity_samples,
         )
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

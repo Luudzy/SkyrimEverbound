@@ -47,11 +47,17 @@ struct RunnerService
      * @brief Queues a session-scoped lambda that is cancelled on disconnect or shutdown.
      */
     bool QueueForSession(std::function<void()> aFunctor) noexcept;
+    [[nodiscard]] uint64_t CaptureSession() const noexcept { return m_runner.GetSessionGeneration(); }
+    bool QueueForSession(uint64_t aSession, std::function<void()> aFunctor) noexcept
+    {
+        return m_runner.EnqueueForSession(aSession, std::move(aFunctor));
+    }
 
 private:
     void OnDisconnected(const DisconnectedEvent& acEvent) noexcept;
 
     entt::dispatcher& m_dispatcher;
     DeferredTaskQueue m_runner;
+    std::atomic<uint64_t> m_lastLoggedDrops{0};
     entt::scoped_connection m_disconnectedConnection;
 };

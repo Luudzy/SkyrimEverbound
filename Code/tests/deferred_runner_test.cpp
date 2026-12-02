@@ -3,8 +3,11 @@
 #include <catch2/catch.hpp>
 
 #include <DeferredTaskQueue.h>
+#include "../client/EngineBridge/EquipmentDispatchState.h"
 
 #include <atomic>
+#include <latch>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -170,6 +173,9 @@ TEST_CASE("DeferredTaskQueue count-budgeted and time-budgeted drains preserve st
     const auto td1 = timedQueue.Drain(0, 1000);
     CHECK(td1.Executed == 1);
     CHECK(td1.HitBudget);
+    CHECK(td1.ElapsedUs >= 1000);
+    CHECK(td1.Pending == 3);
+    CHECK(td1.ShallowPendingBytes >= td1.Pending * sizeof(std::function<void()>));
     CHECK(td1.Deferred == 3); // [2, 3] carried over ahead of reentrantly enqueued [99]
 
     // CancelSession before next drain cancels deferred session-scoped task 3 while keeping 2 and 99 in FIFO order.
@@ -177,4 +183,161 @@ TEST_CASE("DeferredTaskQueue count-budgeted and time-budgeted drains preserve st
     const auto td2 = timedQueue.Drain();
     CHECK(td2.Executed == 2);
     CHECK(timedOrder == std::vector<int>{1, 2, 99});
+}
+
+TEST_CASE("DeferredTaskQueue retains all in-flight slots and prevents competing drains", "[runner.queue]")
+{
+    DeferredTaskQueue queue(2);
+    std::latch started(1);
+    std::latch release(1);
+    std::atomic<int> executions{0};
+    std::atomic<int> accepted{0};
+    size_t nestedExecutions = 0;
+    DeferredTaskQueue::DrainResult result;
+
+    REQUIRE(queue.Enqueue([&]() {
+        started.count_down();
+        release.wait();
+        nestedExecutions = queue.Drain().Executed;
+        ++executions;
+    }));
+    REQUIRE(queue.Enqueue([&]() { ++executions; }));
+    std::jthread consumer([&]() { result = queue.Drain(); });
+    started.wait();
+
+    const size_t pendingWhileRunning = queue.PendingSize();
+    constexpr int kProducers = 4;
+    std::vector<std::jthread> producers;
+    for (int i = 0; i < kProducers; ++i)
+    {
+        producers.emplace_back([&]() {
+            if (queue.Enqueue([&]() { ++executions; }))
+                ++accepted;
+        });
+    }
+    producers.clear();
+    const auto competing = queue.Drain();
+    release.count_down();
+    consumer.join();
+
+    CHECK(pendingWhileRunning == 2);
+    CHECK(accepted.load() == 0);
+    CHECK(queue.DroppedOverflow() == kProducers);
+    CHECK(queue.PeakPending() == 2);
+    CHECK(competing.Executed == 0);
+    CHECK(nestedExecutions == 0);
+    CHECK(result.Executed == 2);
+    CHECK(executions.load() == 2);
+    CHECK(queue.PendingSize() == 0);
+}
+
+TEST_CASE("DeferredTaskQueue shutdown keeps the claimed callback and cancels the rest", "[runner.queue]")
+{
+    DeferredTaskQueue queue(2);
+    std::latch started(1);
+    std::latch release(1);
+    bool secondRan = false;
+    DeferredTaskQueue::DrainResult result;
+    REQUIRE(queue.Enqueue([&]() {
+        started.count_down();
+        release.wait();
+    }));
+    REQUIRE(queue.Enqueue([&]() { secondRan = true; }));
+
+    std::jthread consumer([&]() { result = queue.Drain(); });
+    started.wait();
+    queue.Shutdown();
+    const bool accepted = queue.Enqueue([]() {});
+    const size_t pendingWhileClosing = queue.PendingSize();
+    release.count_down();
+    consumer.join();
+
+    CHECK_FALSE(accepted);
+    CHECK_FALSE(secondRan);
+    CHECK(pendingWhileClosing == 2);
+    CHECK(result.Executed == 1);
+    CHECK(result.Cancelled == 1);
+    CHECK(queue.PendingSize() == 0);
+}
+
+TEST_CASE("DeferredTaskQueue accounts for cancelled captures until their destruction completes", "[runner.queue]")
+{
+    DeferredTaskQueue queue(1);
+    std::latch destroying(1);
+    std::latch release(1);
+    auto capture = std::shared_ptr<int>(new int(0), [&](int* apValue) {
+        destroying.count_down();
+        release.wait();
+        delete apValue;
+    });
+    REQUIRE(queue.Enqueue([capture]() {}, true));
+    capture.reset();
+    std::jthread canceller([&]() { queue.CancelSession(); });
+    destroying.wait();
+
+    const size_t pendingDuringDestruction = queue.PendingSize();
+    const bool acceptedDuringDestruction = queue.Enqueue([]() {});
+    release.count_down();
+    canceller.join();
+
+    CHECK(pendingDuringDestruction == 1);
+    CHECK_FALSE(acceptedDuringDestruction);
+    CHECK(queue.PendingSize() == 0);
+    CHECK(queue.Enqueue([]() {}));
+}
+
+
+TEST_CASE("DeferredTaskQueue rejects a producer's old session before checking capacity", "[runner.queue]")
+{
+    DeferredTaskQueue queue(1);
+    std::latch captured(1);
+    std::latch submit(1);
+    bool accepted = true;
+    int executed = 0;
+    std::jthread oldProducer([&]() {
+        const uint64_t cOldSession = queue.GetSessionGeneration();
+        captured.count_down();
+        submit.wait();
+        accepted = queue.EnqueueForSession(cOldSession, [&]() { executed += 100; });
+    });
+    captured.wait();
+
+    const uint64_t cNewSession = queue.CancelSession();
+    const bool validAccepted = queue.EnqueueForSession(cNewSession, [&]() { ++executed; });
+    submit.count_down();
+    oldProducer.join();
+
+    CHECK(validAccepted);
+    CHECK_FALSE(accepted);
+    CHECK(queue.DroppedOverflow() == 0);
+    CHECK(queue.Drain().Executed == 1);
+    CHECK(executed == 1);
+}
+
+TEST_CASE("Equipment dispatch releases reservations when deferred callbacks are discarded", "[runner.queue]")
+{
+    auto state = std::make_shared<EngineBridge::EquipmentDispatchState>();
+    DeferredTaskQueue queue(1);
+    const auto enqueue = [&]() {
+        auto slot = EngineBridge::EquipmentDispatchState::TryReserve(state, 1);
+        if (!slot)
+            return false;
+        return queue.EnqueueForSession(queue.GetSessionGeneration(), [slot = std::move(slot)] {});
+    };
+
+    REQUIRE(enqueue());
+    CHECK_FALSE(enqueue());
+    queue.CancelSession();
+
+    REQUIRE(queue.Enqueue([] {}));
+    CHECK_FALSE(enqueue()); // A rejected queue submission must release its equipment slot.
+    CHECK(queue.Drain().Executed == 1);
+    REQUIRE(enqueue());
+    CHECK(queue.Drain().Executed == 1);
+    REQUIRE(enqueue());
+
+    state->Close();
+    CHECK_FALSE(state->IsAlive());
+    queue.Shutdown();
+    CHECK(EngineBridge::EquipmentDispatchState::TryReserve(state, 1));
 }

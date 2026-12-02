@@ -265,13 +265,18 @@ entt::entity ObjectService::CreateObjectEntity(const uint32_t acFormId, const ui
     {
         if (byForm != entt::null && byForm != byServer)
             m_world.destroy(byForm);
-        m_world.get<FormIdComponent>(byServer).Id = acFormId;
+        auto& form = m_world.get<FormIdComponent>(byServer);
+        if (form.Id != acFormId)
+        {
+            form.Id = acFormId;
+            m_world.get<ObjectComponent>(byServer) = ObjectComponent(acServerId);
+        }
         return byServer;
     }
 
     if (byForm != entt::null)
     {
-        m_world.get<ObjectComponent>(byForm).Id = acServerId;
+        m_world.get<ObjectComponent>(byForm) = ObjectComponent(acServerId);
         return byForm;
     }
 

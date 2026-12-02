@@ -4,6 +4,8 @@
 #error Include Components.h instead
 #endif
 
+#include "InventorySnapshotRevision.h"
+
 struct ObjectComponent
 {
     ObjectComponent(const uint32_t acId)
@@ -12,4 +14,5 @@ struct ObjectComponent
     }
 
     uint32_t Id;
+    InventorySnapshotRevision ConvergenceRevision;
 };
