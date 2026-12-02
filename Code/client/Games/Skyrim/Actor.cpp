@@ -300,6 +300,9 @@ extern thread_local bool g_forceAnimation;
 
 void Actor::SetWeaponDrawnEx(bool aDraw) noexcept
 {
+    if (IsDead())
+        return;
+
     spdlog::debug("Setting weapon drawn: {:X}:{}, current state: {}", formID, aDraw, actorState.IsWeaponDrawn());
 
     if (actorState.IsWeaponDrawn() == aDraw)
@@ -886,8 +889,13 @@ void Actor::Kill() noexcept
 
     LogWeaponEntries("kill-to-match", formID, GetActorInventory());
 
-    // TODO: these args are kind of bogus of course
+    // 1.7.104.0 Actor::KillImpl (vtable 0x10E, 0x1406a9e50) dispatches internal TESActionData through
+    // ActorMediator::PerformAction; enable g_forceAnimation so HookPerformAction allows it on remote actors
+    // without echoing a network ActionEvent.
+    const bool cPrevForceAnimation = g_forceAnimation;
+    g_forceAnimation = true;
     KillImpl(nullptr, 100.f, true, true);
+    g_forceAnimation = cPrevForceAnimation;
 
     // Papyrus kill will not go through if it is queued by a kill move
     /*

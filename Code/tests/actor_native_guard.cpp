@@ -102,4 +102,12 @@ TEST_CASE("ActorNativeGuard suppresses corpse/ragdoll jitter, dead ForceAction r
     CHECK(GetDeathReconcileOrder(false, true, true) == DeathReconcileOrder::KillAfter);
     CHECK(GetDeathReconcileOrder(true, false, false) == DeathReconcileOrder::RespawnFirst);
     CHECK(GetDeathReconcileOrder(true, false, true) == DeathReconcileOrder::None);
+
+    // 1.7.104.0 Actor::KillImpl skips Havok ragdoll if Get3D() == nullptr; never draw weapons on corpses.
+    CHECK(ShouldDeferKillUntil3D(false));
+    CHECK_FALSE(ShouldDeferKillUntil3D(true));
+    CHECK(ShouldApplyWeaponDraw(false, false));
+    CHECK_FALSE(ShouldApplyWeaponDraw(true, false));
+    CHECK_FALSE(ShouldApplyWeaponDraw(false, true));
+    CHECK_FALSE(ShouldApplyWeaponDraw(true, true));
 }

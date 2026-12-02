@@ -247,6 +247,12 @@ void CharacterService::ReconcileActorData(
             return;
     }
 
+    if (!ActorNativeGuard::ShouldApplyWeaponDraw(apActor->IsDead(), acActorData.IsDead))
+    {
+        m_weaponDrawUpdates.erase(apActor->formID);
+        return;
+    }
+
     if (aIsLocalOwner)
     {
         // A remote draw correction may still be queued when an ownership grant arrives.
@@ -744,8 +750,10 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         m_world.emplace_or_replace<PlayerComponent>(*entity, acMessage.PlayerId);
     }
 
-    if (pActor->IsDead() != acMessage.IsDead)
-        acMessage.IsDead ? pActor->Kill() : pActor->Respawn();
+    // Defer Kill()/Respawn() to WaitingFor3D: 1.7.104.0 Actor::KillImpl skips Havok ragdoll if Get3D() == nullptr,
+    // which would leave dead remote actors standing upright with "[E] Search".
+    if (!acMessage.IsDead && pActor->IsDead() && !ActorNativeGuard::ShouldDeferKillUntil3D(pActor->GetNiNode() != nullptr))
+        pActor->Respawn();
 
     spdlog::info("Spawn Request Is summon {}", acMessage.IsPlayerSummon);
 
@@ -770,7 +778,8 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
     auto& remoteAnimationComponent = m_world.get<RemoteAnimationComponent>(*entity);
 
-    AnimationSystem::AddActionsForReplay(remoteAnimationComponent, acMessage.ActionsToReplay);
+    if (!acMessage.IsDead)
+        AnimationSystem::AddActionsForReplay(remoteAnimationComponent, acMessage.ActionsToReplay);
 
 #if (!IS_MASTER)
     m_world.emplace_or_replace<ReplayedActionsDebugComponent>(*entity, acMessage.ActionsToReplay);
@@ -1892,8 +1901,10 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
             m_world.emplace_or_replace<PlayerComponent>(aEntity, acMessage.PlayerId);
     }
 
-    if (pActor->IsDead() != acMessage.IsDead)
-        acMessage.IsDead ? pActor->Kill() : pActor->Respawn();
+    // Defer Kill()/Respawn() to WaitingFor3D: 1.7.104.0 Actor::KillImpl skips Havok ragdoll if Get3D() == nullptr,
+    // which would leave dead remote actors standing upright with "[E] Search".
+    if (!acMessage.IsDead && pActor->IsDead() && !ActorNativeGuard::ShouldDeferKillUntil3D(pActor->GetNiNode() != nullptr))
+        pActor->Respawn();
 
     spdlog::info("Spawned character for entity, server id: {:X}", cRemoteServerId);
 
@@ -2253,12 +2264,19 @@ void CharacterService::RunRemoteUpdates() noexcept
 
         pActor->SetFactions(cSpawnRequest.FactionsContent);
 
-        if (!cSpawnRequest.ActionsToReplay.Actions.empty())
+        if (ActorNativeGuard::ShouldApplyWeaponDraw(pActor->IsDead(), cSpawnRequest.IsDead))
         {
-            pActor->LoadAnimationVariables(cSpawnRequest.ActionsToReplay.Actions[0].Variables);
-        }
+            if (!cSpawnRequest.ActionsToReplay.Actions.empty())
+            {
+                pActor->LoadAnimationVariables(cSpawnRequest.ActionsToReplay.Actions[0].Variables);
+            }
 
-        m_weaponDrawUpdates[cFormId] = {cSpawnRequest.IsWeaponDrawn};
+            m_weaponDrawUpdates[cFormId] = {cSpawnRequest.IsWeaponDrawn};
+        }
+        else
+        {
+            m_weaponDrawUpdates.erase(cFormId);
+        }
 
         if (cDeathOrder == ActorNativeGuard::DeathReconcileOrder::KillAfter && !pActor->IsDead())
         {
@@ -2466,7 +2484,7 @@ void CharacterService::ApplyCachedWeaponDraws(const UpdateEvent& acUpdateEvent) 
             continue;
 
         Actor* pActor = Cast<Actor>(TESForm::GetById(cId));
-        if (!pActor || !pActor->GetExtension()->IsRemote())
+        if (!pActor || pActor->IsDead() || !pActor->GetExtension()->IsRemote())
         {
             toRemove.push_back(cId);
             continue;

@@ -329,6 +329,7 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
         if (pExtension->IsRemote())
         {
             uint32_t epoch = 0;
+            entt::entity matchedEntity = entt::null;
             auto view = m_world.view<RemoteComponent>();
             for (const auto entity : view)
             {
@@ -336,7 +337,16 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
                 if (remote.Id == acMessage.Id)
                 {
                     epoch = remote.OwnershipEpoch;
+                    matchedEntity = entity;
                     break;
+                }
+            }
+            if (matchedEntity != entt::null)
+            {
+                if (WaitingFor3D* pWaiting = m_world.try_get<WaitingFor3D>(matchedEntity))
+                {
+                    pWaiting->SpawnRequest.IsDead = true;
+                    return;
                 }
             }
             if (epoch != 0)
@@ -456,6 +466,13 @@ void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessa
             static_cast<uint32_t>(acMessage.IsDead ? Lifecycle::Operation::Kill : Lifecycle::Operation::Resurrect),
             static_cast<uint32_t>(cEntity ? ActorBindings::Verdict::StaleEpoch : ActorBindings::Verdict::UnknownEntity),
             m_world.GetActorBindings().GetGeneration(acMessage.Id));
+        return;
+    }
+
+    if (WaitingFor3D* pWaiting = m_world.try_get<WaitingFor3D>(*it))
+    {
+        // Defer Kill()/Respawn() until 3D is loaded so 1.7.104.0 Actor::KillImpl activates Havok ragdoll.
+        pWaiting->SpawnRequest.IsDead = acMessage.IsDead;
         return;
     }
 

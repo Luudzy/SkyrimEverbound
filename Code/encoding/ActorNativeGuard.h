@@ -168,4 +168,23 @@ enum class MountReadiness : uint8_t
         return DeathReconcileOrder::KillAfter;
     return aIsLocalOwner ? DeathReconcileOrder::None : DeathReconcileOrder::RespawnFirst;
 }
+
+/**
+ * @brief Verified 1.7.104.0 Actor::KillImpl (vtable 0x10E, VA 0x1406a9e50) skips Havok ragdoll activation
+ * (FUN_14104cb90) whenever Get3D() == nullptr, leaving dead actors upright with "[E] Search".
+ * Always defer spawn/reconcile Kill() until WaitingFor3D observes GetNiNode() != nullptr.
+ */
+[[nodiscard]] inline constexpr bool ShouldDeferKillUntil3D(const bool aHas3D) noexcept
+{
+    return !aHas3D;
+}
+
+/**
+ * @brief Never apply SetWeaponDrawnEx / cached weapon draw updates onto dead actors, which forces
+ * DrawWeaponMagicHands and snaps corpses upright into combat stance.
+ */
+[[nodiscard]] inline constexpr bool ShouldApplyWeaponDraw(const bool aActorIsDead, const bool aServerIsDead) noexcept
+{
+    return !aActorIsDead && !aServerIsDead;
+}
 } // namespace ActorNativeGuard
