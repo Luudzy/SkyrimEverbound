@@ -51,9 +51,32 @@ The diagnostic under `testlab/runs/reliability-soaks-20261201-231420/diagnose_in
 - `Code/client/Services/Generic/InventoryService.cpp` clears all 2,048 convergence revision keys when recording the next accepted local actor or container snapshot, including a refresh of an existing key. That erases stale-response protection for unrelated live entries. Reproduce under capacity churn before moving revision state to live bindings or defining bounded recovery.
 - `Code/server/Services/InventoryService.cpp` uses the same per-player one-second budget for requested and unsolicited inventory snapshots. An eligible divergence during that window can have its correction dropped with no deferred retry. The concurrent probe above demonstrated an epoch transition, so a separate same-epoch regression is needed to validate this source-level finding.
 
+## Inventory handoff regression and isolated soak rerun
+
+`56b0b0a3` changes `testlab/headless/main.cpp`, `testlab/tests/test_inventory_fixtures.py`, and `testlab/scripts/server_soak.py`.
+
+- The shared-actor loopback test holds an epoch-1 owner until the receiver enters the cell. The owner closes, the server transfers the same actor to epoch 2, and the receiver sends two reliable snapshot requests. The epoch-1 cookie 900 produces no reply, and the epoch-2 cookie 901 returns the same actor and its five gold. The test synchronizes on assignment, cell entry, and ownership transfer.
+- Soak workers running `inv-origin-converge` now get separate NPC reference IDs and interior cells. The default standalone fixture retains its original actor and cell. The shared-actor case has its own regression rather than being inferred from timeouts in a resource run.
+- `xmake build -P testlab/headless -j 4 everbound_headless` passed. From `testlab/`, `.venv/Scripts/python.exe -m pytest -q tests/test_inventory_fixtures.py tests/test_movement_order.py tests/test_replication_broadcast.py tests/test_network_fault_injection.py` passed all 23 selected tests in 54.68 s. The server binaries and auth version are the recorded `05bd196e` build. The new headless executable contains `56b0b0a3` fixture changes and has SHA-256 `7b2baf500eccab432971ae0a4b5a2856010806a596671c62be13c31328dbe6bc`. The executable was compiled before the test commit. Auth version remains `v1.8.4-119-g05bd196e`.
+- Repeated the same mixed modes, hold counts, and 30/60/120 s workload durations with 15 s afterward. All 634 churn cycles passed, including 160 inventory convergence probes. Every server exited 0 after sending shutdown notices to every hold client, with zero parse errors. Windows 11 build 26200, Ryzen 5 5600GT, 6 cores and 12 logical CPUs. Raw resource samples and per-mode counts are under `testlab/runs/reliability-isolated-soaks-20261201-232443`.
+
+| Clients | Churn cycles | RSS start / peak / end (MiB) | Private start / peak / end (MiB) | CPU (% of one core) | Max threads | Handles start / peak / end |
+|---|---:|---:|---:|---:|---:|---:|
+| 2 | 26 | 17.047 / 18.496 / 18.496 | 71.066 / 72.535 / 72.535 | 0.405 | 12 | 193 / 193 / 191 |
+| 4 | 100 | 17.090 / 19.496 / 19.496 | 71.117 / 73.465 / 73.453 | 0.755 | 12 | 193 / 193 / 191 |
+| 8 | 508 | 17.074 / 23.645 / 23.645 | 71.098 / 77.352 / 77.352 | 1.142 | 12 | 193 / 193 / 191 |
+
+Private bytes were constant over each set of 15 post-churn samples. The old and new workloads differ in how many operations finish, so these rows characterize the successful repeats and should stay separate from memory improvement claims.
+
+### PID-scoped Windows heap trace
+
+`testlab/runs/reliability-isolated-soaks-20261201-232443/trace_heap.py` used `wpr -snapshotconfig heap -pid <pid> enable`, a named `HeapSnapshot` instance, and three PID-scoped snapshots. The snapshot command needs the same `-instancename` as start and stop. The first attempt exposed that requirement. The successful run recorded idle and two post-churn phases on PID 10424. Each wave completed 16 operations across the four modes and four workers. The ETL is `heap-probe-retry/server-heap.etl` in that run directory, with `os-samples.json` for phase alignment. The trace stopped and the PID setting was disabled. [Microsoft WPR heap snapshot procedure](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/record-heap-snapshot)
+
+`xperf -a heapsnapshot -instance -count` found three snapshots for PID 10424, and trace statistics reported zero lost events or buffers. OS private bytes were 74,555,392 → 76,197,888 → 76,394,496. The `xperf -a heapsnapshot -data` decoder reported instance and stack-data count mismatches, so the trace currently supports capture verification only. Per-allocation byte totals, custom allocator retention, live entity cardinality, and longer quiet windows remain open.
+
 ## Follow-up
 
 1. Audit critical overflow paths in RunnerService. Trigger currently discards its admission result, and QuestService has three unchecked QueueForSession calls. EquipmentDispatch handles rejection by logging it. A generation stamped at admission cannot identify work captured before a disconnect and submitted after the generation advanced. Establish producer-side session identity and operation-specific recovery before changing native or quest-specific code. Preserve Protagonist Mode.
 2. Measure send-result failures and validate raw frame choices if needed for transport changes. Test non-global recipient filters independently of the verified global broadcast path.
-3. Measure cache and snapshot retention. LatestActionCache caps entry count, with animation vector copies performed under a single mutex. Measure the vector capacities and update hold times before changing the policy. Check FormID reuse and disconnect by tracing producers to their cleanup paths. Separate deterministic shared-actor handoff coverage from resource workload fixtures, then repeat the progressive matrix and add entity and allocation counters.
+3. Measure cache and snapshot retention. LatestActionCache caps entry count, with animation vector copies performed under a single mutex. Measure the vector capacities and update hold times before changing the policy. Check FormID reuse and disconnect by tracing producers to their cleanup paths. Add entity and allocation counters, obtain allocation attribution for the recorded phases, and use longer steady-state windows.
 4. Continue the network ordering, inventory and object invariants, production regressions, and replication profiles in the objective. Gameplay validation and certification remain open.
