@@ -157,7 +157,15 @@ void PlayerService::OnPlayerDialogueEvent(const PlayerDialogueEvent& acEvent) co
         return;
 
     if (m_world.GetServerSettings().ProtagonistMode && !partyService.IsLeader())
-        spdlog::info("[DialogueLog] guest option='{}' index={} speakerHandle={:X} DIAL={:08X} INFO={:08X}", acEvent.Text, acEvent.Index, acEvent.SpeakerHandle, acEvent.TopicId, acEvent.TopicInfoId);
+    {
+        spdlog::info(
+            "[DialogueLog] guest option='{}' index={} speakerHandle={:X} DIAL={:08X} INFO={:08X} QUEST={:08X} questType={} nonSync={} blocked={}",
+            acEvent.Text, acEvent.Index, acEvent.SpeakerHandle, acEvent.TopicId, acEvent.TopicInfoId,
+            acEvent.QuestId, static_cast<uint32_t>(acEvent.QuestType), acEvent.IsNonSyncableQuest ? 1 : 0,
+            acEvent.Blocked ? 1 : 0);
+        if (acEvent.Blocked)
+            Utils::ShowHudMessage("Only the party leader can advance story quests.");
+    }
 
     PlayerDialogueRequest request{};
     request.Text = acEvent.Text;

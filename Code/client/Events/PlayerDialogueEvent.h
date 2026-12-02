@@ -12,4 +12,8 @@ struct PlayerDialogueEvent
     uint32_t SpeakerHandle;
     uint32_t TopicId{};
     uint32_t TopicInfoId{};
+    uint32_t QuestId{};
+    uint8_t QuestType{};
+    bool IsNonSyncableQuest{false};
+    bool Blocked{false};
 };
