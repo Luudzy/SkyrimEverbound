@@ -5,6 +5,9 @@
 #include <TiltedCore/ViewBuffer.hpp>
 #include <Messages/ServerReferencesMoveRequest.h>
 #include <Messages/ServerMessageFactory.h>
+#include <Messages/AssignObjectsRequest.h>
+#include <Messages/AssignObjectsResponse.h>
+#include <Messages/ClientMessageFactory.h>
 
 #include <chrono>
 #include <vector>
@@ -83,4 +86,55 @@ TEST_CASE("Replication serialize-once scratch buffer produces byte-identical rou
     // Serialize-once with reusable scratch buffer must be substantially faster than per-recipient 1 MiB allocation.
     INFO("naive_us=" << naiveUs << " fast_us=" << fastUs);
     CHECK(fastUs < naiveUs);
+}
+
+TEST_CASE("AssignObjectsRequest and AssignObjectsResponse clamp to 255 entries instead of wrapping modulo 256", "[replication.perf][object.wire]")
+{
+    AssignObjectsRequest req{};
+    for (uint32_t i = 0; i < 256; ++i)
+    {
+        ObjectData obj{};
+        obj.Id = {0, 0x71000u + i};
+        obj.CellId = {0, 0x9644u};
+        req.Objects.push_back(obj);
+    }
+
+    TiltedPhoques::Buffer reqBuf(1 << 16);
+    TiltedPhoques::Buffer::Writer reqWriter(&reqBuf);
+    req.Serialize(reqWriter);
+
+    TiltedPhoques::ViewBuffer reqView(reqBuf.GetWriteData(), reqWriter.Size());
+    TiltedPhoques::Buffer::Reader reqReader(&reqView);
+    ClientMessageFactory clientFactory;
+    auto decodedReqBase = clientFactory.Extract(reqReader);
+    REQUIRE(decodedReqBase != nullptr);
+    auto decodedReq = TiltedPhoques::CastUnique<AssignObjectsRequest>(std::move(decodedReqBase));
+    REQUIRE(decodedReq != nullptr);
+    CHECK(decodedReq->Objects.size() == 255);
+    CHECK(decodedReq->Objects.front().Id.BaseId == 0x71000u);
+    CHECK(decodedReq->Objects.back().Id.BaseId == 0x71000u + 254u);
+
+    AssignObjectsResponse resp{};
+    for (uint32_t i = 0; i < 300; ++i)
+    {
+        ObjectData obj{};
+        obj.Id = {0, 0x72000u + i};
+        obj.ServerId = i + 1;
+        resp.Objects.push_back(obj);
+    }
+
+    TiltedPhoques::Buffer respBuf(1 << 16);
+    TiltedPhoques::Buffer::Writer respWriter(&respBuf);
+    resp.Serialize(respWriter);
+
+    TiltedPhoques::ViewBuffer respView(respBuf.GetWriteData(), respWriter.Size());
+    TiltedPhoques::Buffer::Reader respReader(&respView);
+    ServerMessageFactory serverFactory;
+    auto decodedRespBase = serverFactory.Extract(respReader);
+    REQUIRE(decodedRespBase != nullptr);
+    auto decodedResp = TiltedPhoques::CastUnique<AssignObjectsResponse>(std::move(decodedRespBase));
+    REQUIRE(decodedResp != nullptr);
+    CHECK(decodedResp->Objects.size() == 255);
+    CHECK(decodedResp->Objects.front().ServerId == 1);
+    CHECK(decodedResp->Objects.back().ServerId == 255);
 }

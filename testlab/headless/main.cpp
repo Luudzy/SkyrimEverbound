@@ -721,6 +721,90 @@ public:
                 SendMsg(playerReq);
             }
 
+            if (m_mode == "forge-oversize-obj" &&
+                pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentInvSetup)
+            {
+                m_sentInvSetup = true;
+                EnterInteriorCellRequest enter{};
+                enter.CellId = {0, 0x9644u};
+                SendMsg(enter);
+
+                AssignObjectsRequest oversize{};
+                oversize.Objects.reserve(1200);
+                // Index 0 has empty GameId{} (must be rejected), indices 1..1199 are valid in-cell objects;
+                // 8-bit wire clamp bounds the message to 255 entries (never wrapping modulo 256) -> 254 valid objects accepted.
+                ObjectData invalidObj = MakeTestObject(0, 0);
+                invalidObj.Id = GameId{};
+                invalidObj.CellId = {0, 0x9644u};
+                invalidObj.WorldSpaceId = {};
+                oversize.Objects.push_back(invalidObj);
+                for (uint32_t i = 1; i < 1200; ++i)
+                {
+                    ObjectData obj = MakeTestObject(0x70000u + i, 0);
+                    obj.CellId = {0, 0x9644u};
+                    obj.WorldSpaceId = {};
+                    oversize.Objects.push_back(obj);
+                }
+                SendMsg(oversize);
+
+                // Additional malformed / unauthorized edge packets in the same burst.
+                ScriptAnimationRequest emptyAnim{};
+                emptyAnim.FormID = 0;
+                emptyAnim.EventName = "";
+                SendMsg(emptyAnim);
+
+                RequestInventorySnapshot badSnap{};
+                badSnap.ServerId = 0xDEADBEEFu;
+                badSnap.OwnershipEpoch = 0;
+                badSnap.Cookie = 0;
+                SendMsg(badSnap);
+
+                LockChangeRequest foreignLock{};
+                foreignLock.Id = {0, 0x70001u};
+                foreignLock.CellId = {0, 0x9999u};
+                foreignLock.IsLocked = false;
+                foreignLock.LockLevel = 1;
+                SendMsg(foreignLock);
+            }
+
+            if ((m_mode == "fault-stateful-observer" || m_mode == "fault-stateful-storm" || m_mode == "fault-stateful-verify") &&
+                pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                EnterInteriorCellRequest enter{};
+                enter.CellId = {0, 0x9644u};
+                SendMsg(enter);
+                if (m_mode == "fault-stateful-storm")
+                {
+                    auto npcReq = MakeNpcAssignRequest(941, 0x55020u, 0x6789u);
+                    npcReq.WorldSpaceId = {};
+                    npcReq.CellId = {0, 0x9644u};
+                    npcReq.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(100));
+                    SendMsg(npcReq);
+
+                    AssignObjectsRequest objReq{};
+                    ObjectData chest = MakeTestObject(0x55021u, 100);
+                    chest.CellId = {0, 0x9644u};
+                    chest.WorldSpaceId = {};
+                    objReq.Objects.push_back(chest);
+                    SendMsg(objReq);
+                }
+                else if (m_mode == "fault-stateful-verify")
+                {
+                    auto npcReq = MakeNpcAssignRequest(951, 0x55020u, 0x6789u);
+                    npcReq.WorldSpaceId = {};
+                    npcReq.CellId = {0, 0x9644u};
+                    SendMsg(npcReq);
+
+                    AssignObjectsRequest objReq{};
+                    ObjectData chest = MakeTestObject(0x55021u, 0);
+                    chest.CellId = {0, 0x9644u};
+                    chest.WorldSpaceId = {};
+                    objReq.Objects.push_back(chest);
+                    SendMsg(objReq);
+                }
+            }
+
             if (m_mode == "inv-origin-converge" &&
                 pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
@@ -1021,6 +1105,31 @@ public:
                 SendInvDelta(s1, 0, -20);
                 std::cout << "[client] Sent -20 delta on " << s1 << "; dropping connection immediately mid-sequence\n" << std::flush;
                 m_invDisconnectMidDone = true;
+            }
+            else if (m_mode == "forge-oversize-obj" && m_assignObjResponses == 1)
+            {
+                std::cout << "[client] FORGE_OVERSIZE_OBJ: count=" << pResp->Objects.size() << "\n" << std::flush;
+                m_invOracleDone = true;
+                m_invOraclePassed = (pResp->Objects.size() == 254);
+            }
+            else if (m_mode == "fault-stateful-storm" && pResp->Objects.size() == 1)
+            {
+                const uint32_t sObj = pResp->Objects[0].ServerId;
+                for (int i = 0; i < 10; ++i)
+                    SendInvDelta(sObj, 0, -15, 9002);
+                m_faultStormObjDone = true;
+                if (m_faultStormNpcDone && m_faultStormObjDone)
+                    m_invDisconnectMidDone = true;
+            }
+            else if (m_mode == "fault-stateful-verify" && pResp->Objects.size() == 1)
+            {
+                m_faultVerifyObjGold = SumGold(pResp->Objects[0].CurrentInventory);
+                std::cout << "[client] FAULT_VERIFY_OBJ: Gold=" << m_faultVerifyObjGold << "\n" << std::flush;
+                if (m_faultVerifyNpcGold >= 0 && m_faultVerifyObjGold >= 0)
+                {
+                    m_invOracleDone = true;
+                    m_invOraclePassed = (m_faultVerifyNpcGold == 90 && m_faultVerifyObjGold == 85);
+                }
             }
             return;
         }
@@ -1457,6 +1566,34 @@ public:
                 m_invOraclePassed = (g == 85);
                 std::cout << "[client] INV_ORDER_ORACLE: final_gold=" << g << "\n" << std::flush;
             }
+            else if (m_mode == "fault-stateful-storm" && pResp->Cookie == 941)
+            {
+                const uint32_t sId = pResp->ServerId;
+                const uint32_t epoch = pResp->OwnershipEpoch;
+                // Blast 20x duplicate OperationId=9001 (-10 gold) interleaved with out-of-order & stale-epoch movement.
+                for (int i = 0; i < 20; ++i)
+                {
+                    SendInvDelta(sId, epoch, -10, 9001);
+                    if (i == 3) SendMovement(sId, 500, 10.f, epoch);
+                    if (i == 6) SendMovement(sId, 100, 20.f, epoch);
+                    if (i == 9) SendMovement(sId, 499, 30.f, epoch);
+                    if (i == 12) SendMovement(sId, 999, 99.f, epoch + 3u);
+                    if (i == 15) SendMovement(sId, 501, 40.f, epoch);
+                }
+                m_faultStormNpcDone = true;
+                if (m_faultStormNpcDone && m_faultStormObjDone)
+                    m_invDisconnectMidDone = true;
+            }
+            else if (m_mode == "fault-stateful-verify" && pResp->Cookie == 951)
+            {
+                m_faultVerifyNpcGold = SumGold(pResp->CurrentInventory);
+                std::cout << "[client] FAULT_VERIFY_NPC: Gold=" << m_faultVerifyNpcGold << "\n" << std::flush;
+                if (m_faultVerifyNpcGold >= 0 && m_faultVerifyObjGold >= 0)
+                {
+                    m_invOracleDone = true;
+                    m_invOraclePassed = (m_faultVerifyNpcGold == 90 && m_faultVerifyObjGold == 85);
+                }
+            }
             return;
         }
 
@@ -1573,6 +1710,14 @@ public:
         {
             const auto pNotify = CastUnique<NotifyInventoryChanges>(std::move(pMessage));
             std::cout << "[client] INV_APPLIED: Count=" << pNotify->Item.Count << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyInventoryChanges && m_mode == "fault-stateful-observer")
+        {
+            const auto pNotify = CastUnique<NotifyInventoryChanges>(std::move(pMessage));
+            std::cout << "[client] FAULT_OBSERVER_INV: ServerId=" << pNotify->ServerId
+                      << " Count=" << pNotify->Item.Count << '\n' << std::flush;
             return;
         }
 
@@ -1799,6 +1944,10 @@ public:
     uint32_t m_objPlayerServerId{0};
     uint32_t m_objOtherPlayerServerId{0};
     bool m_invDisconnectMidDone{false};
+    bool m_faultStormNpcDone{false};
+    bool m_faultStormObjDone{false};
+    int32_t m_faultVerifyNpcGold{-1};
+    int32_t m_faultVerifyObjGold{-1};
     size_t m_forgeOffset{0};
     size_t m_spawnCount{0};
     size_t m_cellChangeCount{0};
@@ -2042,13 +2191,13 @@ int main(int argc, char** argv)
             }
         }
 
-        if ((mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter" || mode == "inv-origin-converge" || mode == "dormancy-reenter") && client.m_invOracleDone)
+        if ((mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter" || mode == "inv-origin-converge" || mode == "dormancy-reenter" || mode == "forge-oversize-obj" || mode == "fault-stateful-verify") && client.m_invOracleDone)
         {
             client.Close();
             break;
         }
 
-        if (mode == "inv-disconnect-mid" && client.m_invDisconnectMidDone)
+        if ((mode == "inv-disconnect-mid" || mode == "fault-stateful-storm") && client.m_invDisconnectMidDone)
         {
             client.Close();
             break;
@@ -2089,10 +2238,10 @@ int main(int argc, char** argv)
     if (mode == "dup-assign-player")
         return (client.m_gotAuthResponse && client.m_sentDupPlayerAssign && client.m_assignResponses.size() == 1) ? 0 : 1;
 
-    if (mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter" || mode == "inv-origin-converge" || mode == "dormancy-reenter")
+    if (mode == "inv-conservation" || mode == "inv-dup-delta" || mode == "inv-order" || mode == "inv-delta-bounds" || mode == "inv-concurrent-looter" || mode == "inv-origin-converge" || mode == "dormancy-reenter" || mode == "forge-oversize-obj" || mode == "fault-stateful-verify")
         return (client.m_gotAuthResponse && client.m_invOracleDone && client.m_invOraclePassed) ? 0 : 1;
 
-    if (mode == "inv-disconnect-mid")
+    if (mode == "inv-disconnect-mid" || mode == "fault-stateful-storm")
         return (client.m_gotAuthResponse && client.m_invDisconnectMidDone) ? 0 : 1;
 
     return client.m_gotAuthResponse ? 0 : 1;
