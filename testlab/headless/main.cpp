@@ -216,20 +216,47 @@ public:
         uint32_t ownerId = 0;
     };
 
-    void ReleaseProfileActors()
+    void AdvanceProfileHandoff()
     {
-        m_profileReleased = true;
-        for (const auto& actor : m_assignResponses)
+        if (m_profileReleaseFile.empty())
+            return;
+
+        if (m_profileReadyRound == m_profileRound)
         {
-            const int64_t cCounter = ReadProfileCounter();
-            ReleaseMovementActor(actor.serverId, actor.ownershipEpoch);
-            m_profileReleases.push_back({actor.serverId, actor.ownershipEpoch, cCounter});
+            auto releaseFile = m_profileReleaseFile;
+            if (m_profileRound != 0)
+                releaseFile += "." + std::to_string(m_profileRound + 1);
+            std::error_code error;
+            if (!std::filesystem::exists(releaseFile, error))
+                return;
+
+            ++m_profileRound;
+            std::erase_if(m_assignResponses, [this](const auto& acActor) {
+                // A new grant can arrive before this client sees the round's release file.
+                if (acActor.ownershipEpoch != m_profileRound)
+                    return false;
+                const int64_t cCounter = ReadProfileCounter();
+                ReleaseMovementActor(acActor.serverId, acActor.ownershipEpoch);
+                m_profileReleases.push_back({acActor.serverId, acActor.ownershipEpoch, cCounter});
+                return true;
+            });
+        }
+
+        const uint32_t cNewEpoch = m_profileRound + 1;
+        const auto cReady = std::count_if(m_profileGrants.begin(), m_profileGrants.end(), [this, cNewEpoch](const auto& acGrant) {
+            return acGrant.epoch == cNewEpoch &&
+                (acGrant.ownerId == m_profilePlayerId || m_profileFirstMoves.contains({acGrant.actorId, cNewEpoch}));
+        });
+        if (cReady == m_claimId)
+        {
+            m_profileReadyRound = m_profileRound;
+            std::cout << "[client] PROFILE_HANDOFF_READY round=" << m_profileReadyRound << '\n' << std::flush;
         }
     }
 
     void SendProfileMovement()
     {
-        if (m_profileReleased || !GetClock().IsSynchronized())
+        if (m_assignResponses.empty() || !GetClock().IsSynchronized())
             return;
         ClientReferencesMoveRequest request;
         request.Tick = GetClock().GetCurrentTick();
@@ -241,7 +268,7 @@ public:
             request.OwnershipEpochs[actor.serverId] = actor.ownershipEpoch;
         }
         const int64_t cCounter = ReadProfileCounter();
-        if (SendMsg(request, kUnreliableNoNagle) && m_mode == "replication-source")
+        if (SendMsg(request, kUnreliableNoNagle) && m_mode == "replication-source" && m_profileRound == 0)
             RecordProfileBatch(request.Tick, cCounter);
     }
 
@@ -509,12 +536,13 @@ public:
         {
             const int64_t cCounter = ReadProfileCounter();
             const auto pGrant = CastUnique<NotifyOwnershipTransfer>(std::move(pMessage));
-            if (m_profileGrants.size() >= static_cast<size_t>(m_claimId))
+            if (m_profileGrants.size() == kProfileTraceCapacity)
             {
                 m_profileTraceOverflow = true;
                 return;
             }
             m_profileGrants.push_back({pGrant->ServerId, pGrant->OwnershipEpoch, cCounter, pGrant->OwnerPlayerId});
+            std::erase_if(m_assignResponses, [&pGrant](const auto& acActor) { return acActor.serverId == pGrant->ServerId; });
             if (pGrant->OwnerPlayerId == m_profilePlayerId)
             {
                 m_assignResponses.push_back({pGrant->ServerId, pGrant->ServerId, pGrant->OwnershipEpoch, true});
@@ -523,17 +551,17 @@ public:
             return;
         }
 
-        if (opcode == kServerReferencesMoveRequest && (m_mode == "replication-observer" || m_profileReleased))
+        if (opcode == kServerReferencesMoveRequest && (m_mode == "replication-observer" || !m_profileReleaseFile.empty()))
         {
             const int64_t cDecodedAt = ReadProfileCounter();
             const auto pSnapshot = CastUnique<ServerReferencesMoveRequest>(std::move(pMessage));
-            if (!m_profileReleased && pSnapshot->Updates.size() == static_cast<size_t>(m_claimId))
+            if (m_mode == "replication-observer" && m_profileRound == 0 && pSnapshot->Updates.size() == static_cast<size_t>(m_claimId))
                 RecordProfileBatch(pSnapshot->Tick, cDecodedAt);
             if (!m_profileReleaseFile.empty())
             {
                 for (const auto& [id, epoch] : pSnapshot->OwnershipEpochs)
                 {
-                    // The profile registers new actors at epoch one, then asks for one transfer per actor.
+                    // Epoch one belongs to the steady phase. Each handoff advances it once.
                     if (epoch <= 1)
                         continue;
                     if (m_profileFirstMoves.size() == kProfileTraceCapacity)
@@ -2170,7 +2198,8 @@ public:
     bool m_receivedShutdown{false};
     bool m_profileReady{false};
     bool m_profileTraceOverflow{false};
-    bool m_profileReleased{false};
+    uint32_t m_profileRound{};
+    uint32_t m_profileReadyRound{};
     std::chrono::milliseconds m_profileShutdownHold{};
     std::chrono::steady_clock::time_point m_profileShutdownUntil{};
     bool m_profileGrantedThisUpdate{false};
@@ -2322,16 +2351,14 @@ int main(int argc, char** argv)
             break;
         }
 
-        if (cReplicationProfile && client.m_profileReady && !client.m_receivedShutdown && !client.m_profileReleased &&
-            !client.m_assignResponses.empty() && now >= nextMovement)
+        if (cReplicationProfile && client.m_profileReady && !client.m_receivedShutdown)
         {
-            std::error_code error;
-            if (mode == "replication-source" && !client.m_profileReleaseFile.empty() &&
-                std::filesystem::exists(client.m_profileReleaseFile, error))
-                client.ReleaseProfileActors();
-            else
+            client.AdvanceProfileHandoff();
+            if (!client.m_assignResponses.empty() && now >= nextMovement)
+            {
                 client.SendProfileMovement();
-            nextMovement = now + std::chrono::milliseconds(100);
+                nextMovement = now + std::chrono::milliseconds(100);
+            }
         }
 
         if ((cReplicationProfile || mode == "hold" || mode == "broadcast-sender" || mode == "broadcast-observer") &&
