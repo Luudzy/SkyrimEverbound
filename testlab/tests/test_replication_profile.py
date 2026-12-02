@@ -93,6 +93,41 @@ def test_handoff_latency_requires_every_observer_and_correct_successor(tmp_path,
     assert result["all_observers_resumed_ms"] == 125
 
 
+@pytest.mark.parametrize("wrong_owner", [False, True])
+def test_handoff_latency_follows_the_owner_in_a_second_round(tmp_path, wrong_owner):
+    source = tmp_path / "source.log"
+    observer = tmp_path / "observer.log"
+    grants = (
+        "PROFILE_GRANT actor=17 epoch=2 owner=21 counter=1010\n"
+        "PROFILE_GRANT actor=17 epoch=3 owner=11 counter=2010\n"
+    )
+    second_release = "PROFILE_RELEASE actor=17 epoch=2 counter=2000\n"
+    source.write_text(
+        "AuthenticationResponse: Type=kAccepted PlayerId=11\n" + grants
+        + "PROFILE_RELEASE actor=17 epoch=1 counter=1000\n"
+        + "PROFILE_RESUMED actor=17 epoch=2 counter=1040\n"
+        + (second_release if wrong_owner else ""),
+        encoding="utf-8",
+    )
+    observer.write_text(
+        "AuthenticationResponse: Type=kAccepted PlayerId=21\n" + grants
+        + "PROFILE_RESUMED actor=17 epoch=3 counter=2080\n"
+        + ("" if wrong_owner else second_release),
+        encoding="utf-8",
+    )
+    if wrong_owner:
+        with pytest.raises(RuntimeError, match="release sent by a player other than its current owner"):
+            handoff_latency([observer, source], actor_count=1, frequency=1000, rounds=2)
+        return
+
+    result = handoff_latency([observer, source], actor_count=1, frequency=1000, rounds=2)
+    assert result["transfers"] == 2
+    assert result["rounds"] == [
+        {"round": 1, "all_observers_resumed_ms": 40},
+        {"round": 2, "all_observers_resumed_ms": 80},
+    ]
+
+
 def test_datagram_faults_distinguish_overtaking_from_duplicate_forwarding():
     config = ChannelConfig(latency_ms=10, jitter_ms=3, loss=0.5, duplicate=0.5, reorder=0.5, reorder_extra_ms=30)
     direction = Direction(seed=0, config=config)
@@ -118,14 +153,19 @@ def test_datagram_faults_distinguish_overtaking_from_duplicate_forwarding():
 
 
 @pytest.mark.server
-def test_two_clients_resume_movement_after_handoff_with_seeded_datagram_faults(env, run_dir):
+@pytest.mark.parametrize("rounds", [1, 3])
+def test_two_clients_resume_movement_after_handoff_with_seeded_datagram_faults(env, run_dir, rounds):
     if not env.server_exe or not HEADLESS.is_file():
         pytest.skip("BLOCKED: server and headless builds are required")
 
-    result = run_profile(2, 4, 6, run_dir / "replication-faults", ownership_handoff=True, fault_seed=377)
+    result = run_profile(2, 4, 6, run_dir / "replication-faults", ownership_handoff=True, fault_seed=377,
+                         handoff_rounds=rounds)
     handoff = result["ownership_handoff"]
     assert handoff["actors"] == 4
-    assert handoff["successors"] == handoff["observers_per_actor"] == 1
+    assert handoff["transfers"] == 4 * rounds
+    assert len(handoff["rounds"]) == rounds
+    assert handoff["observers_per_actor"] == 1
+    assert handoff["successors"] == min(2, rounds)
     assert result["datagram_faults"]["seed"] == 377
     assert len(result["datagram_faults"]["links"]) == 2
 

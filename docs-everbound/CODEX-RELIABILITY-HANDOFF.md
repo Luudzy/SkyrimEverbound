@@ -229,6 +229,59 @@ Discovery compares loaded numeric FormIDs. `CharacterService::OnActorRemoved` er
 
 The final client and test builds were made before committing these tested changes and carried generated identity `v1.8.4-151-ga874fc8f`. SHA-256 `48c0fb6d6f36d4dc227fef56ad0273b54c63b6162d510d2eb506f405b96d9e68` (TPTests), `bfcc19090ab82cc14e4bcced0413f48b8dd98dc5b286e77a3aea524214f51c6a` (client library), and `fb900c48241ab457fdaaaba4cf86680670eb137d68dc4953a0e44773a1e36d3a` (focused ASan executable).
 
+## Server default-heap memory and soak teardown
+
+`0e665a4bb416275b873d35bb3a89ba370d9a30c7` adds `/allocatorstats <sample>` and the TestLab `--allocator-samples` option. The dedicated runner executes console commands on its update thread. The command visits areas of that thread's default mimalloc 2.2.4 heap and sums block count, padded used block bytes, committed area bytes and reserved area bytes. The area-only path reads metadata without visiting blocks or collecting delayed frees, so used totals may include frees the owning heap has yet to process. Other threads' heaps and allocator arenas outside the visited pages require separate coverage. [Pinned mimalloc implementation](https://github.com/microsoft/mimalloc/blob/v2.2.4/src/heap.c)
+
+Calibration with the exact installed mimalloc package showed one 64-byte anchor, then 6,291,520 used bytes after a 6 MiB allocation, then 64 bytes after free. With the same allocator and TiltedCore 0.2.9, a scoped `Buffer(1 << 20)` raised used bytes from 64 to 1,048,640 and returned to 64 at destruction. This establishes the footprint of the type used by the server's thread-local `ScopedSendBuffer`. The server sample itself has no call stacks. Both commands, probe sources and output are in `testlab/runs/allocator-area-calibration`.
+
+Loopback soaks used 0 hold clients, churn modes `valid,inv-origin-converge,dup-assign-dynamic,stale-epoch-events`, and 8 s of quiet recovery. The 2/4/8-client matrix completed 742/742 cycles and returned to zero live ECS entities after every run. The retained ECS slot counts were 2, 4 and 8. Samples took at most 5 µs in these runs.
+
+| Clients | Workload (s) | Successful cycles | Used block bytes, baseline / mid / after | Committed bytes, baseline / mid / after | Peak private (MiB) | Peak RSS (MiB) |
+| ---: | ---: | ---: | --- | --- | ---: | ---: |
+| 2 | 20 | 35 | 81,760 / 2,137,952 / 2,139,296 | 207,968 / 2,781,776 / 2,781,776 | 72.641 | 18.188 |
+| 4 | 40 | 141 | 81,760 / 2,142,368 / 2,140,944 | 207,968 / 2,811,968 / 2,811,968 | 73.828 | 19.504 |
+| 8 | 80 | 566 | 81,760 / 2,162,800 / 2,155,224 | 207,968 / 2,818,624 / 2,812,480 | 77.965 | 23.598 |
+
+The after-churn heap totals were close across these three fresh processes. For the 8-client run, 657,256 bytes of committed area space were outside accounted used blocks after churn. The residual used blocks require allocation attribution. The 2,155,224 bytes correspond to roughly 2.06 MiB of accounted blocks on this heap and do not cover the whole process. Raw data is under `testlab/runs/reliability-allocator-areas-20261202-073822`. From `testlab`, reproduce with `./.venv/Scripts/python.exe scripts/server_soak.py --clients 8 --hold-clients 0 --duration 80 --recovery 8 --pause-ms 100 --client-timeout-ms 8000 --churn-modes valid,inv-origin-converge,dup-assign-dynamic,stale-epoch-events --entity-samples --allocator-samples --out runs/heap-8x80`.
+
+The first 2-client focused run at `testlab/runs/20261202-073615/soak-2x15s-stateful` showed a 30.752 s gap between server events and a flat sampled process CPU counter after about 3 s. The replication command arrived late, two churn clients timed out and the hold client left before the shutdown notice. Heap samples took 2–3 µs. The gap started before the midpoint heap sample. The exact configuration passed on retry at `testlab/runs/20261202-073756/soak-2x15s-stateful`. The update-thread stall remains unexplained.
+
+The runner and headless were built with `xmake build -j 8 SkyrimServerRunner` and `xmake build -P testlab/headless -j 4 everbound_headless`. Startup identity `v1.8.4-151-ga874fc8f`. The binaries were built before the allocator commit from the branch incorporating `aa0fe78a`. SHA-256 values are `da1e6d0ebd1be1857b80f2be494969ca609f1bd4232ba4d750793bacc050d0b3` (server DLL), `195a71d977a3def24a8dea82380272dad68093621277bbc98bc9a3e0117c3b79` (runner), and `f3cf0e55bbbff3868255695d561ae57f4d9af748d9851d3f2665edf75a25100e` (headless).
+
+Published `aa0fe78a530702fdaaabc93d1b24629172b11cc1` was incorporated at `2656465c`. A new `ESLoader_Tests` build ran the prior empty-collection chest fixture with `--gtest_catch_exceptions=0`. It exited 1 via the size assertion without an access violation. The known-fail disposition for the unpopulated collection remains. Raw output `testlab/runs/esloader-recheck-aa0fe78a.log`.
+
+## TestLab hold lifetime through server shutdown
+
+`00a268a8` updates the headless hold mode, the soak harness and its regression. The hold timeout covers the workload, each bounded worker join, recovery, enabled console samples and the graceful quit budget. A hold probe closes its connection when it decodes the shutdown notice. Results retain the exit code and distinguish a forced cleanup from a clean exit.
+
+The 8-client run `testlab/runs/20261202-074134/soak-8x20s-mixed` completed 15 churn cycles. Its 25 s hold deadline elapsed during the 26.875 s pre-quit window, so zero of three hold probes received the notice. The regression stubs one 7 s churn cycle while retaining the real server and hold probe. Before the change, `20261202-074447/soak-hold-worker-drain` recorded zero notices. With only the longer timeout, `20261202-074752/soak-hold-worker-drain` recorded the 500 ms notice but a nonzero exit. With both changes, `20261202-075155/soak-hold-worker-drain` recorded the 500 ms notice, exit 0 and no forced cleanup.
+
+The isolated branch fast-forwarded to published `8fd5f5761d4835f7d62e07a67ba1bcde8a7d5702`. The server runner and headless rebuilt. From `testlab/`, `./.venv/Scripts/python.exe -m pytest -q tests/test_server_soak.py tests/test_protocol_version.py tests/test_replication_profile.py -k "soak or shutdown"` returned 0 with 7 passed and 8 deselected in 104.27 s. The normal 2/4/8-client test cases completed 13/42/142 successful churn cycles and all six hold probes received the notice and exited cleanly. The selection also includes the dedicated graceful notice and no-transfer shutdown regressions. Raw output is in `testlab/runs/soak-shutdown-verify.log`.
+
+These builds used the current files with an older generated authentication tag `v1.8.4-158-g0e665a4b`. Local SHA-256 values are `4a9cf0660cc6007a4e09186a3dd0723e5798f2d9baae708662a74b0f7ba69d11` (server DLL), `6d0c16b4e32e41a704043d6636ea1a7c4b10afc6594996fa58912ba2f64dfdc4` (runner) and `a9663a0364625159403e09da73920fbe34fe1fcf224472f75eb0f7e6b73abfdd` (headless). Separately, the first timeout-only 8-client run at `20261202-074654` had seven churn failures with slow server event handling. The passing rerun does not establish the cause of those timeouts or the earlier 30.752 s stall.
+
+## Consecutive ownership handoffs in one session
+
+`f2f97e6f` adds `--handoff-rounds` to the existing replication profile. Each release uses the actor's current ownership epoch and goes through `CharacterService::OnOwnershipTransferRequest`. The headless clients keep their connections and the original actors. Before opening the next round, each client must decode all grants and see movement from every actor it does not own. The oracle checks exact actor and epoch coverage, the releasing player's identity, peer agreement about the successor, and timing from release through first movement. The 2-client case forces ownership to return to the original source on the second transfer. Existing steady-only and single-transfer modes still pass.
+
+From `testlab/`, `./.venv/Scripts/python.exe -m pytest -q tests/test_replication_profile.py` passed 11 tests without exclusions in 41.22 s. The selection includes an oracle check that rejects a release attributed to a former owner, a three-round live test with UDP fault seed 377, and the shutdown regression. Logs under `testlab/runs/20261202-075840/replication-faults` preserve the four actors through epochs 1 through 4.
+
+| Clients | Actors | Rounds | UDP fault seed | Transfers | Observer first movements | Release-to-movement p95 (ms) | Slowest round to resume all observers (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 4 | 6 | — | 24 | 24 | 31.674 | 31.693 |
+| 4 | 32 | 6 | — | 192 | 576 | 33.812 | 33.898 |
+| 8 | 128 | 8 | — | 1,024 | 7,168 | 40.529 | 41.266 |
+| 8 | 128 | 8 | 2057 | 1,024 | 7,168 | 372.114 | 436.803 |
+
+All four commands exited 0. The faulted 8-client run recorded 125 dropped datagrams, 80 forwarded duplicates, and 597 overtaking events across both directions. Each round's duration starts at its first release and ends at its last first movement. Raw logs and JSON are in `testlab/runs/repeated-handoff-20261202-075923`. To repeat the heavy case from `testlab/`, run `./.venv/Scripts/python.exe scripts/replication_profile.py --clients 8 --actors 128 --seconds 6 --ownership-handoff --handoff-rounds 8 --fault-seed 2057 --out runs/repeat-8x128`.
+
+The server DLL and runner retained the hashes from the previous section. The headless rebuild used `xmake build -P testlab/headless -j 4 everbound_headless` and had SHA-256 `327875e525fed6f9213d28432bc041a58f688ba73b122ff8eace7a03394e16ca`. The paired artifacts used the older embedded authentication tag `v1.8.4-158-g0e665a4b`. This profile measures the production server and headless decode. Native application and explicit rejection of stale movement after an A–B–A transfer still need dedicated evidence.
+
+### Deferred lock-state recovery boundary
+
+`HookLockChange` in `Code/client/Games/Skyrim/TESObjectREFR.cpp:1155` calls the native operation before emitting the lock event through Runner. Rejected admission therefore leaves a local change that never entered the canonical server path in `Code/server/Services/ObjectService.cpp:247`. The server updates a registered object's absolute lock state and relays it within scope. Pulling an older server value cannot recover a locally committed lock that was never sent. A recovery path for this event needs a producer-side session and stable reference identity, coalescing with ordered publication, and a defined outcome when the reference can no longer be resolved. Coordinate the native producer change before editing the hook.
+
 ## Follow-up
 
 1. Audit critical overflow paths in RunnerService. Trigger currently discards its admission result, and QuestService has three unchecked QueueForSession calls. EquipmentDispatch handles rejection by logging it. A generation stamped at admission cannot identify work captured before a disconnect and submitted after the generation advanced. Extend producer-side session identity beyond the equipment wrapper and define operation-specific recovery for critical overflow. Coordinate native and quest-specific changes. Preserve Protagonist Mode.

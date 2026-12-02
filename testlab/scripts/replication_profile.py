@@ -101,7 +101,7 @@ def relay_latency(source_log: Path, observer_logs: list[Path], frequency: int, s
     }
 
 
-def handoff_latency(logs: list[Path], actor_count: int, frequency: int) -> dict:
+def handoff_latency(logs: list[Path], actor_count: int, frequency: int, rounds: int = 1) -> dict:
     traces = {}
     for path in logs:
         data = path.read_text("utf-8", "replace")
@@ -110,13 +110,17 @@ def handoff_latency(logs: list[Path], actor_count: int, frequency: int) -> dict:
             raise RuntimeError(f"{path.name}: missing or duplicate authenticated player ID")
         traces[int(players[0])] = data
     source_player = next(reversed(traces))
-    source = traces[source_player]
-    releases = [(int(actor), int(epoch), int(counter)) for actor, epoch, counter in PROFILE_RELEASE.findall(source)]
-    if len(releases) != actor_count or len({actor for actor, _, _ in releases}) != actor_count:
-        raise RuntimeError("incomplete or duplicate ownership releases")
-    if any(epoch != 1 for _, epoch, _ in releases):
-        raise RuntimeError("the profile must start with fresh epoch-one actors")
-    released_at = {(actor, epoch + 1): counter for actor, epoch, counter in releases}
+    releases = {}
+    for player, data in traces.items():
+        for actor, epoch, counter in PROFILE_RELEASE.findall(data):
+            identity = int(actor), int(epoch) + 1
+            if identity in releases:
+                raise RuntimeError("duplicate ownership release")
+            releases[identity] = player, int(counter)
+    actors = {actor for actor, epoch in releases if epoch == 2}
+    expected_releases = {(actor, epoch) for actor in actors for epoch in range(2, rounds + 2)}
+    if len(actors) != actor_count or releases.keys() != expected_releases:
+        raise RuntimeError("incomplete ownership releases for the actor epochs")
 
     grants_by_player = {}
     moves_by_player = {}
@@ -124,7 +128,7 @@ def handoff_latency(logs: list[Path], actor_count: int, frequency: int) -> dict:
         grants = [(int(actor), int(epoch), int(owner), int(counter))
                   for actor, epoch, owner, counter in PROFILE_GRANT.findall(data)]
         granted = {(actor, epoch): (owner, counter) for actor, epoch, owner, counter in grants}
-        if len(grants) != actor_count or set(granted) != set(released_at):
+        if len(grants) != len(releases) or granted.keys() != expected_releases:
             raise RuntimeError(f"player {player}: missing or duplicate epoch-advanced ownership grants")
         grants_by_player[player] = granted
 
@@ -135,8 +139,13 @@ def handoff_latency(logs: list[Path], actor_count: int, frequency: int) -> dict:
         moves_by_player[player] = resumed
 
     owners = {identity: owner for identity, (owner, _) in grants_by_player[source_player].items()}
-    if any(owner == source_player or owner not in traces for owner in owners.values()):
-        raise RuntimeError("an ownership grant did not identify a connected successor")
+    for (actor, epoch), (releasing_player, _) in releases.items():
+        previous_owner = source_player if epoch == 2 else owners[actor, epoch - 1]
+        if releasing_player != previous_owner:
+            raise RuntimeError(f"actor {actor}: release sent by a player other than its current owner")
+        owner = owners[actor, epoch]
+        if owner == previous_owner or owner not in traces:
+            raise RuntimeError("an ownership grant did not identify a connected successor")
 
     for player in traces:
         if any(grants_by_player[player][identity][0] != owner for identity, owner in owners.items()):
@@ -148,26 +157,40 @@ def handoff_latency(logs: list[Path], actor_count: int, frequency: int) -> dict:
     grant_elapsed = []
     move_elapsed = []
     last_move = 0
-    for identity, owner in owners.items():
-        release_counter = released_at[identity]
-        grant_counter = grants_by_player[owner][identity][1]
-        if grant_counter < release_counter:
-            raise RuntimeError(f"actor {identity[0]}: grant recorded before release")
-        grant_elapsed.append((grant_counter - release_counter) * 1000 / frequency)
-        for observer in traces.keys() - {owner}:
-            observed_at = moves_by_player[observer][identity]
-            if observed_at < grant_counter:
-                raise RuntimeError(f"actor {identity[0]}: movement recorded before successor grant")
-            move_elapsed.append((observed_at - release_counter) * 1000 / frequency)
-            last_move = max(last_move, observed_at)
+    per_round = []
+    for round_number in range(1, rounds + 1):
+        epoch = round_number + 1
+        first_release = min(releases[actor, epoch][1] for actor in actors)
+        if first_release < last_move:
+            raise RuntimeError(f"round {round_number}: release before observers completed the previous round")
+        for actor in actors:
+            identity = actor, epoch
+            owner = owners[identity]
+            _, release_counter = releases[identity]
+            grant_counter = grants_by_player[owner][identity][1]
+            if grant_counter < release_counter:
+                raise RuntimeError(f"actor {actor}: grant recorded before release")
+            grant_elapsed.append((grant_counter - release_counter) * 1000 / frequency)
+            for observer in traces.keys() - {owner}:
+                observed_at = moves_by_player[observer][identity]
+                if observed_at < grant_counter:
+                    raise RuntimeError(f"actor {actor}: movement recorded before successor grant")
+                move_elapsed.append((observed_at - release_counter) * 1000 / frequency)
+                last_move = max(last_move, observed_at)
+        per_round.append({
+            "round": round_number,
+            "all_observers_resumed_ms": round((last_move - first_release) * 1000 / frequency, 3),
+        })
 
     return {
-        "actors": len(releases),
+        "actors": len(actors),
+        "transfers": len(releases),
+        "rounds": per_round,
         "observers_per_actor": len(traces) - 1,
         "successors": len(set(owners.values())),
         "release_to_grant": latency_summary(grant_elapsed),
         "release_to_observer_movement": latency_summary(move_elapsed),
-        "all_observers_resumed_ms": round((last_move - min(released_at.values())) * 1000 / frequency, 3),
+        "all_observers_resumed_ms": max(sample["all_observers_resumed_ms"] for sample in per_round),
     }
 
 
@@ -185,7 +208,9 @@ def wait_for_clients(clients, markers) -> None:
 
 def run_profile(client_count: int, actor_count: int, seconds: int, out: Path,
                 ownership_handoff: bool = False, fault_seed: int | None = None,
-                shutdown_observer_hold_ms: int = 0) -> dict:
+                shutdown_observer_hold_ms: int = 0, handoff_rounds: int = 1) -> dict:
+    if not 1 <= handoff_rounds <= 16 or (handoff_rounds > 1 and not ownership_handoff):
+        raise ValueError("use 1–16 handoff rounds and enable ownership_handoff for repeated transfers")
     if not HEADLESS.is_file():
         raise FileNotFoundError("Build the matching TestLab headless client")
     frequency = read_counter(ctypes.windll.kernel32.QueryPerformanceFrequency)
@@ -200,7 +225,8 @@ def run_profile(client_count: int, actor_count: int, seconds: int, out: Path,
             index = len(clients)
             path = out / f"client-{index}.log"
             port = relay.links[index].port if relay else server.port
-            command = _client_cmd(port, server.password, mode, (seconds + 35) * 1000)
+            transfer_budget = 12 * handoff_rounds if release_file else 0
+            command = _client_cmd(port, server.password, mode, (seconds + 35 + transfer_budget) * 1000)
             command.extend(("--claim-id", str(actor_count)))
             if release_file:
                 command.extend(("--profile-release-file", release_file))
@@ -241,7 +267,10 @@ def run_profile(client_count: int, actor_count: int, seconds: int, out: Path,
                     })
 
             if release_file:
-                (out / release_file).touch(exist_ok=False)
+                for round_number in range(1, handoff_rounds + 1):
+                    marker_file = release_file if round_number == 1 else f"{release_file}.{round_number}"
+                    (out / marker_file).touch(exist_ok=False)
+                    wait_for_clients(clients, [f"PROFILE_HANDOFF_READY round={round_number}\n"] * len(clients))
                 time.sleep(3)
                 entities, handoff_peers = sample_replication_stats(server)
                 if entities["players"] != client_count or entities["actors"] != actor_count:
@@ -277,7 +306,7 @@ def run_profile(client_count: int, actor_count: int, seconds: int, out: Path,
         "relay_latency": relay_latency(logs[-1], logs[:-1], frequency, start_counter, seconds),
     }
     if release_file:
-        result["ownership_handoff"] = handoff_latency(logs, actor_count, frequency)
+        result["ownership_handoff"] = handoff_latency(logs, actor_count, frequency, handoff_rounds)
         result["ownership_handoff"]["transport_after"] = handoff_peers
     if relay:
         faults = relay.summary()
@@ -297,11 +326,16 @@ def main() -> None:
     parser.add_argument("--seconds", type=int, default=8)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--ownership-handoff", action="store_true", help="Relinquish all actors after the steady window.")
+    parser.add_argument("--handoff-rounds", type=int, choices=range(1, 17), default=1,
+                        help="Number of consecutive ownership transfers per actor.")
     parser.add_argument("--fault-seed", type=int, help="Apply seeded loss, duplication, jitter and reordering to loopback UDP.")
     args = parser.parse_args()
     if not 1 <= args.actors <= 128 or not 4 <= args.seconds <= 300 or args.seconds % 2:
         parser.error("use 1–128 actors and an even measurement duration of 4–300 seconds")
-    result = run_profile(args.clients, args.actors, args.seconds, args.out.resolve(), args.ownership_handoff, args.fault_seed)
+    if args.handoff_rounds > 1 and not args.ownership_handoff:
+        parser.error("--handoff-rounds requires --ownership-handoff for repeated transfers")
+    result = run_profile(args.clients, args.actors, args.seconds, args.out.resolve(), args.ownership_handoff,
+                         args.fault_seed, handoff_rounds=args.handoff_rounds)
     print(json.dumps(result, indent=2))
 
 

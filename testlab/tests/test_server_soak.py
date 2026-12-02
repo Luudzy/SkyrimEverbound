@@ -11,6 +11,7 @@ if str(TESTLAB_ROOT) not in sys.path:
     sys.path.insert(0, str(TESTLAB_ROOT))
 
 from lab.server import DedicatedServer  # noqa: E402
+from scripts import server_soak  # noqa: E402
 from scripts.server_soak import HEADLESS, run_soak, sample_replication_stats  # noqa: E402
 
 
@@ -193,3 +194,29 @@ def test_replication_entity_samples_follow_object_registration_and_disconnect(en
             if client.poll() is None:
                 client.kill()
             client.wait(timeout=5)
+
+
+@pytest.mark.server
+def test_hold_client_stays_connected_while_last_churn_worker_drains(env, run_dir, monkeypatch):
+    if not env.server_exe or not HEADLESS.is_file():
+        pytest.skip("BLOCKED: server and headless builds are required")
+
+    def slow_cycle(*_):
+        time.sleep(7.0)
+        return True, 0, ""
+
+    monkeypatch.setattr(server_soak, "_run_client_cycle", slow_cycle)
+    result = run_soak(
+        clients=2,
+        hold_clients=1,
+        duration=1.0,
+        client_timeout_ms=10000,
+        pause_ms=0,
+        run_dir=run_dir / "soak-hold-worker-drain",
+    )
+    assert result["resources"]["actual_duration_s"] >= 7
+    assert result["cycles"]["ok"] == 1
+    assert result["hold_clients"]["details"] == [
+        {"returncode": 0, "shutdown_grace_ms": 500, "forced_exit": False},
+    ]
+    assert result["status"] == "PASS", result["failures"]

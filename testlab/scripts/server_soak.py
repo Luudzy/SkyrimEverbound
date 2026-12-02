@@ -37,6 +37,8 @@ HEADLESS = (
     / "everbound_headless.exe"
 )
 MIB = 1024 * 1024
+CONSOLE_INJECT_TIMEOUT_S = 3.0
+CONSOLE_SAMPLE_TIMEOUT_S = 4.0
 REPLICATION_STATS = re.compile(
     r"\[ReplicationStats\] sample=(\d+) players=(\d+) live=(\d+) slots=(\d+) actors=(\d+) objects=(\d+) inventories=(\d+)"
 )
@@ -59,9 +61,9 @@ def _console_sample(server: DedicatedServer, command: str, pattern: re.Pattern) 
     helper = TESTLAB_ROOT / "lab" / "console_quit.py"
     subprocess.run(
         [sys.executable, str(helper), str(server.proc.pid), f"/{command} {sample_id}"],
-        check=True, capture_output=True, text=True, timeout=3,
+        check=True, capture_output=True, text=True, timeout=CONSOLE_INJECT_TIMEOUT_S,
     )
-    deadline = time.monotonic() + 4
+    deadline = time.monotonic() + CONSOLE_SAMPLE_TIMEOUT_S
     while time.monotonic() < deadline:
         log = server.log_text()
         for match in pattern.finditer(log):
@@ -158,6 +160,13 @@ def run_soak(
     n_hold = hold_clients if hold_clients is not None else max(1, clients // 2)
     n_hold = max(0, min(n_hold, clients))
     n_churn = clients - n_hold
+    worker_join_timeout = max(10.0, client_timeout_ms / 1000.0 + 5.0)
+    # The hold clients must survive worker joins, samples, and the shutdown command.
+    # Baseline sampling runs before they start. The other two sample phases may delay exit.
+    sample_commands = 2 * (int(sample_entities) + int(sample_allocator))
+    sample_budget = sample_commands * (CONSOLE_INJECT_TIMEOUT_S + CONSOLE_SAMPLE_TIMEOUT_S)
+    quit_budget = 2 * DedicatedServer.DEFAULT_QUIT_TIMEOUT_S + DedicatedServer.QUIT_HELPER_SLACK_S
+    hold_timeout_ms = int((duration + recovery_s + n_churn * worker_join_timeout + sample_budget + quit_budget) * 1000)
 
     out_dir = run_dir or (
         TESTLAB_ROOT / "runs" / f"{time.strftime('%Y%m%d-%H%M%S')}-server-soak"
@@ -230,7 +239,7 @@ def run_soak(
             sample_phase("baseline")
             soak_t0 = time.monotonic()
             deadline = soak_t0 + duration
-        hold_timeout_ms = int((duration + recovery_s + 5.0) * 1000)
+
         with ResourceMonitor(srv.proc.pid, interval) as mon:
             for _ in range(n_hold):
                 hold_procs.append(
@@ -264,7 +273,7 @@ def run_soak(
 
             stop_event.set()
             for t in threads:
-                t.join(timeout=max(10.0, client_timeout_ms / 1000.0 + 5.0))
+                t.join(timeout=worker_join_timeout)
             churn_workers_finished = all(not t.is_alive() for t in threads)
             actual_duration_s = round(time.monotonic() - soak_t0, 3)
 
@@ -285,9 +294,11 @@ def run_soak(
             quit_exit_code = srv.proc.returncode
 
         for p in hold_procs:
+            forced_exit = False
             try:
                 out, _ = p.communicate(timeout=15)
             except subprocess.TimeoutExpired:
+                forced_exit = True
                 p.kill()
                 out, _ = p.communicate(timeout=5)
             m = re.search(r"ServerShutdownNotice grace_ms=(\d+)", out or "")
@@ -295,6 +306,7 @@ def run_soak(
                 {
                     "returncode": p.returncode,
                     "shutdown_grace_ms": int(m.group(1)) if m else None,
+                    "forced_exit": forced_exit,
                 }
             )
     finally:
@@ -394,7 +406,7 @@ def run_soak(
             )
     if n_hold > 0 and shutdown_notices_ok != n_hold:
         failures.append(
-            f"only {shutdown_notices_ok}/{n_hold} hold clients received ServerShutdownNotice grace_ms=500"
+            f"only {shutdown_notices_ok}/{n_hold} hold clients received ServerShutdownNotice grace_ms=500 and exited cleanly"
         )
 
     passed = len(failures) == 0
@@ -411,6 +423,7 @@ def run_soak(
             "max_threads": max_threads,
             "max_handles_growth": max_handles_growth,
             "client_timeout_ms": client_timeout_ms,
+            "hold_timeout_ms": hold_timeout_ms,
             "pause_ms": pause_ms,
             "churn_modes": list(modes),
         },
