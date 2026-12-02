@@ -667,33 +667,94 @@ void GameServer::OnDisconnection(const ConnectionId_t aConnectionId, EDisconnect
     UpdateTitle();
 }
 
+namespace
+{
+struct ScopedSendBuffer
+{
+    static constexpr size_t kBufferSize = 1 << 20;
+
+    ScopedSendBuffer() noexcept
+    {
+        thread_local Buffer s_scratch(kBufferSize);
+        thread_local bool s_inUse = false;
+
+        if (!s_inUse)
+        {
+            s_inUse = true;
+            m_pInUseFlag = &s_inUse;
+            m_pBuffer = &s_scratch;
+        }
+        else
+        {
+            m_fallback = std::make_unique<Buffer>(kBufferSize);
+            m_pBuffer = m_fallback.get();
+        }
+    }
+
+    ~ScopedSendBuffer() noexcept
+    {
+        if (m_pInUseFlag)
+            *m_pInUseFlag = false;
+    }
+
+    Buffer& Get() noexcept { return *m_pBuffer; }
+
+private:
+    Buffer* m_pBuffer = nullptr;
+    bool* m_pInUseFlag = nullptr;
+    std::unique_ptr<Buffer> m_fallback;
+};
+
+uint32_t SerializeServerMessage(Buffer& aBuffer, const ServerMessage& acServerMessage) noexcept
+{
+    Buffer::Writer writer(&aBuffer);
+    writer.WriteBits(0, 8); // Skip the first byte as it is used by PacketView/Snappy
+    acServerMessage.Serialize(writer);
+    return static_cast<uint32_t>(writer.Size());
+}
+} // namespace
+
 void GameServer::Send(const ConnectionId_t aConnectionId, const ServerMessage& acServerMessage, const TiltedPhoques::EPacketFlags aPacketFlags) const
 {
-    Buffer buffer(1 << 20);
-    Buffer::Writer writer(&buffer);
-    writer.WriteBits(0, 8); // Skip the first byte as it is used by packet
-
-    acServerMessage.Serialize(writer);
-
-    TiltedPhoques::PacketView packet(reinterpret_cast<char*>(buffer.GetWriteData()), static_cast<uint32_t>(writer.Size()));
+    ScopedSendBuffer sendBuffer;
+    const uint32_t cSize = SerializeServerMessage(sendBuffer.Get(), acServerMessage);
+    TiltedPhoques::PacketView packet(reinterpret_cast<char*>(sendBuffer.Get().GetWriteData()), cSize);
     Server::Send(aConnectionId, &packet, aPacketFlags);
 }
 
 void GameServer::SendToLoaded(const ServerMessage& acServerMessage) const
 {
+    std::optional<ScopedSendBuffer> sendBuffer;
+    std::optional<TiltedPhoques::PacketView> packet;
     for (Player* pPlayer : m_pWorld->GetPlayerManager())
     {
-        if (pPlayer->GetCellComponent())
-            pPlayer->Send(acServerMessage);
+        if (!pPlayer->GetCellComponent())
+            continue;
+        if (!packet)
+        {
+            sendBuffer.emplace();
+            const uint32_t cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
+            packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetWriteData()), cSize);
+        }
+        Server::Send(pPlayer->GetConnectionId(), &(*packet), TiltedPhoques::kReliable);
     }
 }
 
 void GameServer::SendToPlayers(const ServerMessage& acServerMessage, const Player* apExcludedPlayer) const
 {
+    std::optional<ScopedSendBuffer> sendBuffer;
+    std::optional<TiltedPhoques::PacketView> packet;
     for (Player* pPlayer : m_pWorld->GetPlayerManager())
     {
-        if (pPlayer != apExcludedPlayer)
-            pPlayer->Send(acServerMessage);
+        if (pPlayer == apExcludedPlayer)
+            continue;
+        if (!packet)
+        {
+            sendBuffer.emplace();
+            const uint32_t cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
+            packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetWriteData()), cSize);
+        }
+        Server::Send(pPlayer->GetConnectionId(), &(*packet), TiltedPhoques::kReliable);
     }
 }
 
@@ -721,11 +782,21 @@ bool GameServer::SendToPlayersInRange(const ServerMessage& acServerMessage, cons
     if (const auto* characterComponent = m_pWorld->try_get<CharacterComponent>(acOrigin))
         isDragon = characterComponent->IsDragon();
 
+    std::optional<ScopedSendBuffer> sendBuffer;
+    std::optional<TiltedPhoques::PacketView> packet;
     for (Player* pPlayer : m_pWorld->GetPlayerManager())
     {
         if (pPlayer != apExcludedPlayer && cellComponent.IsInRange(pPlayer->GetCellComponent(), isDragon) &&
             m_pWorld->IsInActorNarrativeScope(acOrigin, *pPlayer))
-            pPlayer->Send(acServerMessage);
+        {
+            if (!packet)
+            {
+                sendBuffer.emplace();
+                const uint32_t cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
+                packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetWriteData()), cSize);
+            }
+            Server::Send(pPlayer->GetConnectionId(), &(*packet), TiltedPhoques::kReliable);
+        }
     }
 
     return true;
@@ -739,6 +810,8 @@ void GameServer::SendToParty(const ServerMessage& acServerMessage, const PartyCo
         return;
     }
 
+    std::optional<ScopedSendBuffer> sendBuffer;
+    std::optional<TiltedPhoques::PacketView> packet;
     for (Player* pPlayer : m_pWorld->GetPlayerManager())
     {
         if (pPlayer == apExcludeSender)
@@ -747,7 +820,13 @@ void GameServer::SendToParty(const ServerMessage& acServerMessage, const PartyCo
         const auto& partyComponent = pPlayer->GetParty();
         if (partyComponent.JoinedPartyId == acPartyComponent.JoinedPartyId)
         {
-            pPlayer->Send(acServerMessage);
+            if (!packet)
+            {
+                sendBuffer.emplace();
+                const uint32_t cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
+                packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetWriteData()), cSize);
+            }
+            Server::Send(pPlayer->GetConnectionId(), &(*packet), TiltedPhoques::kReliable);
         }
     }
 }
@@ -771,6 +850,8 @@ void GameServer::SendToPartyInRange(const ServerMessage& acServerMessage, const 
 
     const auto& cellComponent = view.get<CellIdComponent>(*it);
 
+    std::optional<ScopedSendBuffer> sendBuffer;
+    std::optional<TiltedPhoques::PacketView> packet;
     for (Player* pPlayer : m_pWorld->GetPlayerManager())
     {
         if (pPlayer == apExcludeSender)
@@ -782,7 +863,13 @@ void GameServer::SendToPartyInRange(const ServerMessage& acServerMessage, const 
         if (pPlayer->GetParty().JoinedPartyId != acPartyComponent.JoinedPartyId)
             continue;
 
-        pPlayer->Send(acServerMessage);
+        if (!packet)
+        {
+            sendBuffer.emplace();
+            const uint32_t cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
+            packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetWriteData()), cSize);
+        }
+        Server::Send(pPlayer->GetConnectionId(), &(*packet), TiltedPhoques::kReliable);
     }
 }
 

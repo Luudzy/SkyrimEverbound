@@ -745,6 +745,9 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
         cellIdComponent.WorldSpaceId = movement.WorldSpaceId;
         cellIdComponent.CenterCoords = GridCellCoords::CalculateGridCellCoords(movement.Position.x, movement.Position.y);
 
+        if (m_world.GetPlayerManager().Count() <= 1)
+            continue;
+
         for (auto pPlayer : m_world.GetPlayerManager())
         {
             if (pPlayer == acMessage.pPlayer || !cellIdComponent.IsInRange(pPlayer->GetCellComponent(), characterComponent.IsDragon()) ||
