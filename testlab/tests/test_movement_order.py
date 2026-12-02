@@ -61,16 +61,34 @@ def test_movement_epoch_fences_an_a_to_b_to_a_handoff(run_dir, report):
                 pytest.fail(a_log.read_text(encoding="utf-8"))
             time.sleep(0.025)
 
-        start("movement-handoff-b", b_log)
+        b = start("movement-handoff-b", b_log)
         assert a.wait(timeout=10) == 0
         a_output = a_log.read_text(encoding="utf-8")
         b_output = b_log.read_text(encoding="utf-8")
+        deadline = time.monotonic() + 3
+        expected_relays = [f"MOVEMENT_RELAY: Tick={tick} Epoch=3 X={tick} " for tick in (1, 2)]
+        while not all(marker in b_output for marker in expected_relays):
+            if b.poll() is not None or time.monotonic() >= deadline:
+                pytest.fail(a_output + b_output)
+            time.sleep(0.025)
+            b_output = b_log.read_text(encoding="utf-8")
+
         observed = re.findall(r"MOVEMENT_HANDOFF: Epoch=(\d+) CanonicalX=([\d.]+)", a_output)
-        relay = "MOVEMENT_RELAY: Tick=10 Epoch=2 X=10" in a_output
-        passed = observed == [("1", "100"), ("3", "10"), ("3", "1")] and relay
+        actor_ids = set(re.findall(r"AssignCharacterResponse: Cookie=70[1-8] ServerId=(\d+)", a_output))
+        actor_id = next(iter(actor_ids), None)
+        relay_pattern = r"MOVEMENT_RELAY: Tick=(\d+) Epoch=(\d+) X=([\d.]+) ServerId=(\d+)"
+        relay_to_a = re.findall(relay_pattern, a_output)
+        relay_to_b = re.findall(relay_pattern, b_output)
+        passed = (
+            observed == [("1", "100"), ("3", "10"), ("3", "1"), ("3", "1"), ("3", "2")]
+            and len(actor_ids) == 1
+            and relay_to_a == [("10", "2", "10", actor_id)]
+            and set(relay_to_b) == {(tick, "3", tick, actor_id) for tick in ("1", "2")}
+            and len(relay_to_b) == 2
+        )
         report.add("MOVE-EPOCH-A-B-A", "PASS" if passed else "FAIL",
-                   {"canonical": observed, "epoch_on_relay": relay},
-                   "A to B to A, lower capture ticks and rejection of a delayed epoch-1 update")
+                   {"canonical": observed, "relay_to_a": relay_to_a, "relay_to_b": relay_to_b},
+                   "A to B to A with lower capture ticks, delayed epochs and a future epoch")
         assert passed, a_output + b_output
     finally:
         for client in clients:

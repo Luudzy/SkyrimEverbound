@@ -1403,13 +1403,26 @@ public:
                 SendMovement(pResp->ServerId, 100, 100.f, pResp->OwnershipEpoch);
                 SendMsg(MakeNpcAssignRequest(704, 0x22345u, 0x6789u));
             }
-            else if (m_mode == "movement-handoff-a" && (pResp->Cookie == 704 || pResp->Cookie == 705 || pResp->Cookie == 706))
+            else if (m_mode == "movement-handoff-a" && pResp->Cookie >= 704 && pResp->Cookie <= 708)
             {
                 std::cout << "[client] MOVEMENT_HANDOFF: Epoch=" << pResp->OwnershipEpoch << " CanonicalX=" << pResp->Position.x << '\n' << std::flush;
                 if (pResp->Cookie == 705)
                 {
                     SendMovement(pResp->ServerId, 1, 1.f, pResp->OwnershipEpoch);
                     SendMsg(MakeNpcAssignRequest(706, 0x22345u, 0x6789u));
+                }
+                else if (pResp->Cookie == 706)
+                {
+                    // Inject invalid epochs after A has already established the new capture timeline.
+                    SendMovement(pResp->ServerId, 300, 900.f, 1u);
+                    SendMovement(pResp->ServerId, 301, 901.f, 2u);
+                    SendMovement(pResp->ServerId, 302, 902.f, 4u);
+                    SendMsg(MakeNpcAssignRequest(707, 0x22345u, 0x6789u));
+                }
+                else if (pResp->Cookie == 707)
+                {
+                    SendMovement(pResp->ServerId, 2, 2.f, pResp->OwnershipEpoch);
+                    SendMsg(MakeNpcAssignRequest(708, 0x22345u, 0x6789u));
                 }
             }
             else if (m_mode == "stale-ownership" && !m_sentStaleOwnership)
@@ -2125,7 +2138,8 @@ public:
             return;
         }
 
-        if (opcode == kServerReferencesMoveRequest && (m_mode == "movement-handoff-a" || m_mode.starts_with("movement-cell-observer")))
+        if (opcode == kServerReferencesMoveRequest &&
+            (m_mode == "movement-handoff-a" || m_mode == "movement-handoff-b" || m_mode.starts_with("movement-cell-observer")))
         {
             const auto pSnapshot = CastUnique<ServerReferencesMoveRequest>(std::move(pMessage));
             for (const auto& [id, movement] : pSnapshot->Updates)
@@ -2133,7 +2147,7 @@ public:
                 const auto epoch = pSnapshot->OwnershipEpochs.find(id);
                 std::cout << "[client] MOVEMENT_RELAY: Tick=" << pSnapshot->Tick
                           << " Epoch=" << (epoch == pSnapshot->OwnershipEpochs.end() ? 0 : epoch->second)
-                          << " X=" << movement.Position.x << '\n' << std::flush;
+                          << " X=" << movement.Position.x << " ServerId=" << id << '\n' << std::flush;
             }
             return;
         }
@@ -2449,7 +2463,7 @@ int main(int argc, char** argv)
 
         if ((mode == "action-replay" && client.m_assignResponses.size() >= 2) ||
             (client.IsMovementOrderMode() && client.m_assignResponses.size() >= 3) ||
-            (mode == "movement-handoff-a" && client.m_assignResponses.size() >= 4))
+            (mode == "movement-handoff-a" && client.m_assignResponses.size() >= 6))
         {
             client.Close();
             break;
