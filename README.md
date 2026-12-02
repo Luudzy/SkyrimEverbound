@@ -1,25 +1,50 @@
+<div align="center">
+
+<img src="branding/everbound-banner.jpg" alt="Two travelers looking out over a snow-covered mountain valley" width="1120">
+
 # Skyrim Everbound
 
-**Stability-focused co-op for Skyrim Special Edition.**
+**Campaign co-op for Skyrim Special Edition**
 
-Everbound is an independent fork of Skyrim Together Reborn. It aims to make long co-op campaigns more reliable by improving how quests, NPCs, and inventories stay in sync.
+An independent fork of Skyrim Together Reborn focused on keeping quests, NPCs, and inventories in sync across long multiplayer sessions.
 
-[Português (Brasil)](README.pt-BR.md) · [Roadmap](ROADMAP.md) · [Compatibility](docs/COMPATIBILITY.md) · [Developer guide](docs/DEVELOPMENT.md)
+[Português (Brasil)](README.pt-BR.md) · [Roadmap](ROADMAP.md) · [Compatibility](docs/COMPATIBILITY.md) · [Contributing](CONTRIBUTING.md)
 
-> **Pre-alpha.** Automated tests and limited in-game checks have been run. Full campaign validation is pending. [Public release pending](https://github.com/Luudzy/SkyrimEverbound/releases) · [In-game test progress](docs-everbound/GATE-ENGINE-0.2-REVISAO.md)
+</div>
 
-## Project focus
+> [!NOTE]
+> **Pre-alpha · v0.2 Engine Integration**
+>
+> Automated checks have passed, and two-client testing in Skyrim has begun. Full campaign validation is still pending. [QA candidate](docs-everbound/EVB-CANDIDATE-MANIFEST.md) · [Release status](https://github.com/Luudzy/SkyrimEverbound/releases)
 
-- **Protagonist Mode.** An experimental server option that lets the party leader advance shared quests while guests can explore, fight, and trade.
-- **Quest and NPC synchronization.** A pilot in *Dragon Rising* gives NPCs created by the quest a shared identity to prevent duplicates across clients. [Pilot notes](docs-everbound/EVB-QER-MQ104.md)
-- **Shared inventory.** Reconciliation and regression tests target lost or duplicated items and equipment that appears differently to each player. [Testing guide](docs/TESTING.md)
+## One party, one story
 
-## Getting started
+**Protagonist Mode** is an experimental server option. The party leader advances the shared story while companions are free to explore, fight, and trade. NPC simulation can move between clients as players enter or leave an area.
 
-The current test target is **Skyrim Special Edition 1.7.104.0 (Steam)** with a **Windows x64** client and a dedicated server on **Windows or Linux x64**. Two-player sessions are the initial focus.
+Enable it on the server with `Gameplay:bProtagonistMode=true`. [Mode design and validation](docs-everbound/REQ-PROTAGONISTA-E-SYNC.md)
 
-To build from source or run the tests, see the [developer guide](docs/DEVELOPMENT.md). [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
+## What Everbound is improving
 
-## Credits and license
+| Area | What it means in co-op |
+| --- | --- |
+| **Quest NPCs** | A pilot in *Dragon Rising* gives quest-spawned NPCs a shared identity so the same soldier can be recognized across clients. [Quest Entity Registry](docs-everbound/EVB-QER-MQ104.md) |
+| **Inventory and equipment** | The server recognizes repeated inventory operations, and the client reconciles equipment state as actors load. [Inventory design](docs-everbound/EVB-INV-transacao-inventario.md) |
+| **Actor ownership** | The network protocol tracks who simulates an actor and rejects stale updates after ownership changes. [Network protocol](docs/NETWORK.md) |
+
+## Current test target
+
+| | Target |
+| --- | --- |
+| **Game** | Skyrim Special Edition **1.7.104.0** on Steam, with the matching Address Library |
+| **Platforms** | Windows x64 client · Windows or Linux x64 dedicated server |
+| **Sessions** | Two-player campaign scenarios first |
+
+Two clients have connected and exchanged equipment changes in an in-game pilot. Reconnection, cell transitions, and a full campaign playthrough remain part of the validation work. [Engine Integration evidence](docs-everbound/GATE-ENGINE-0.2-REVISAO.md) · [Pending in-game tests](docs-everbound/PENDENTE-INGAME.md)
+
+## Build and contribute
+
+Build the C++ client and server with **MSVC and xmake**. TPTests and the headless TestLab can test parts of the project without launching Skyrim. [Developer setup](docs/DEVELOPMENT.md) · [Testing guide](docs/TESTING.md) · [Architecture](docs/ARCHITECTURE.md) · [Security policy](SECURITY.md)
+
+---
 
 Everbound builds on [TiltedEvolution](https://github.com/tiltedphoques/TiltedEvolution) by Tilted Phoques and the Skyrim Together contributors. [GPL-3.0-or-later](LICENSE) · [Attribution](docs/ATTRIBUTION.md)
