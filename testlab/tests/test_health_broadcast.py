@@ -21,7 +21,12 @@ def _args(port, mode, timeout_ms):
 def health_server(run_dir):
     if not HEADLESS.exists():
         pytest.skip("BLOCKED: headless client not built (xmake -P testlab/headless)")
-    srv = DedicatedServer(run_dir / "server-health", extra={"General": {"sLogLevel": "debug"}})
+    # _target() holds a QER quest-alias actor; enable auto-party-join so nearby combat exercises range/bounds
+    # within the same narrative scope (out-of-scope QER rejection is covered by test_quest_entity_registry.py).
+    srv = DedicatedServer(
+        run_dir / "server-health",
+        extra={"General": {"sLogLevel": "debug"}, "Gameplay": {"bAutoPartyJoin": "true"}},
+    )
     srv.password = ""
     srv.start()
     yield srv
@@ -29,8 +34,8 @@ def health_server(run_dir):
 
 
 def _target(port):
-    """Holds a client that owns an actor; returns (process, server id)."""
-    holder = subprocess.Popen(_args(port, "qer-hold:25:ef0:a27cc", 14000), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    """Holds a client that creates a party and owns an actor; returns the holder process."""
+    holder = subprocess.Popen(_args(port, "qer-party-hold:25:ef0:a27cc", 14000), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     time.sleep(2.0)
     return holder
 
