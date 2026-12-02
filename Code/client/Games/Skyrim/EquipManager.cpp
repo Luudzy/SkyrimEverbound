@@ -91,16 +91,25 @@ EquipManager* EquipManager::Get() noexcept
     return *s_singleton.Get();
 }
 
+extern thread_local bool g_forceAnimation;
+
 void* EquipManager::Equip(Actor* apActor, TESForm* apItem, ExtraDataList* apExtraDataList, int aCount, TESForm* apSlot, bool abQueueEquip, bool abForceEquip, bool abPlaySound, bool abApplyNow)
 {
     TP_THIS_FUNCTION(TEquipInternal, void*, EquipManager, Actor* apActor, TESForm* apItem, ExtraDataList* apExtraDataList, int aCount, TESForm* apSlot, bool abQueueEquip, bool abForceEquip, bool abPlaySound, bool abApplyNow);
     POINTER_SKYRIMSE(TEquipInternal, s_equipFunc, 38894);
 
     ScopedEquipOverride equipOverride;
+    // 1.7.104.0 ID 38929 calls Actor::DrawWeaponMagicHands (vtable +0x590) when equipping a weapon onto an actor
+    // with weapon drawn; scope g_forceAnimation so HookPerformAction allows 3D hand attachment on remote actors
+    // without echoing a network ActionEvent.
+    const bool cPrevForceAnimation = g_forceAnimation;
+    g_forceAnimation = true;
 
     spdlog::debug("Call Actor[{:X}]::Equip(), item id: {:X}, extra data? {}, count: {}", apActor->formID, apItem->formID, (bool)apExtraDataList, aCount);
 
-    return TiltedPhoques::ThisCall(s_equipFunc, this, apActor, apItem, apExtraDataList, aCount, apSlot, abQueueEquip, abForceEquip, abPlaySound, abApplyNow);
+    void* pResult = TiltedPhoques::ThisCall(s_equipFunc, this, apActor, apItem, apExtraDataList, aCount, apSlot, abQueueEquip, abForceEquip, abPlaySound, abApplyNow);
+    g_forceAnimation = cPrevForceAnimation;
+    return pResult;
 }
 
 void* EquipManager::UnEquip(Actor* apActor, TESForm* apItem, ExtraDataList* apExtraDataList, int aCount, TESForm* apSlot, bool abQueueEquip, bool abForceEquip, bool abPlaySound, bool abApplyNow, TESForm* apSlotToReplace)
@@ -109,10 +118,14 @@ void* EquipManager::UnEquip(Actor* apActor, TESForm* apItem, ExtraDataList* apEx
     POINTER_SKYRIMSE(TUnEquipInternal, s_unequipFunc, 38901);
 
     ScopedEquipOverride equipOverride;
+    const bool cPrevForceAnimation = g_forceAnimation;
+    g_forceAnimation = true;
 
     spdlog::debug("Call Actor[{:X}]::UnEquip(), item id: {:X}, extra data? {}, count: {}", apActor->formID, apItem->formID, (bool)apExtraDataList, aCount);
 
-    return TiltedPhoques::ThisCall(s_unequipFunc, this, apActor, apItem, apExtraDataList, aCount, apSlot, abQueueEquip, abForceEquip, abPlaySound, abApplyNow, apSlotToReplace);
+    void* pResult = TiltedPhoques::ThisCall(s_unequipFunc, this, apActor, apItem, apExtraDataList, aCount, apSlot, abQueueEquip, abForceEquip, abPlaySound, abApplyNow, apSlotToReplace);
+    g_forceAnimation = cPrevForceAnimation;
+    return pResult;
 }
 
 void* EquipManager::EquipSpell(Actor* apActor, TESForm* apSpell, uint32_t aSlotId)
@@ -213,7 +226,9 @@ void* TP_MAKE_THISCALL(EquipHook, EquipManager, Actor* apActor, TESForm* apItem,
     // Consumables are "equipped" as well. We don't want this to sync, for several reasons.
     // The right hand item on the server would be overridden by the consumable.
     // Furthermore, the equip action on the other clients would doubly subtract the consumables.
-    if (pExtension && pExtension->IsLocal() && apItem && apData && !apItem->IsConsumable() && !apData->bQueueEquip)
+    // Verified 1.7.104.0 (0x14069dce0 -> 0x1406ddf80 -> 0x1406b2570): queued NPC AI weapon swaps drain directly
+    // into ImmediateEquip without re-entering ID 38929, so do not drop bQueueEquip for local non-player NPCs.
+    if (pExtension && pExtension->IsLocal() && apItem && apData && !apItem->IsConsumable() && (!apData->bQueueEquip || !pExtension->IsPlayer()))
     {
         EquipmentChangeEvent evt{};
         evt.ActorId = apActor->formID;
@@ -250,7 +265,7 @@ void* TP_MAKE_THISCALL(UnEquipHook, EquipManager, Actor* apActor, TESForm* apIte
             return nullptr;
     }
 
-    if (pExtension && pExtension->IsLocal() && apItem && apData && !ScopedUnequipOverride::IsOverriden() && !apData->bQueueEquip)
+    if (pExtension && pExtension->IsLocal() && apItem && apData && !ScopedUnequipOverride::IsOverriden() && (!apData->bQueueEquip || !pExtension->IsPlayer()))
     {
         EquipmentChangeEvent evt{};
         evt.ActorId = apActor->formID;

@@ -542,9 +542,11 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
             }
 
             // TODO: ExtraData necessary? probably
+            const bool cIsWeaponOrAmmo = pItem->formType == FormType::Weapon || pItem->formType == FormType::Ammo;
+            const int32_t cApplyCount = (!acMessage.Unequip && pItem->formType != FormType::Ammo && acMessage.Count <= 0) ? 1 : acMessage.Count;
             if (acMessage.Unequip)
             {
-                pEquipManager->UnEquip(apActor, pItem, nullptr, acMessage.Count, pEquipSlot, false, true, false, false, nullptr);
+                pEquipManager->UnEquip(apActor, pItem, nullptr, cApplyCount, pEquipSlot, false, true, false, cIsWeaponOrAmmo, nullptr);
                 return;
             }
 
@@ -576,7 +578,14 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
             if (!pEquipActor || !pItem)
                 return;
 
-            pEquipManager->Equip(pEquipActor, pItem, nullptr, acMessage.Count, pEquipSlot, false, true, false, false);
+            const bool cWasWeaponDrawn = pEquipActor->actorState.IsWeaponDrawn();
+            pEquipManager->Equip(pEquipActor, pItem, nullptr, cApplyCount, pEquipSlot, false, true, false, cIsWeaponOrAmmo);
+
+            if (pItem->formType == FormType::Weapon && cWasWeaponDrawn && m_world.GetActorBindings().IsBindingCurrent(cServerId, cEpoch, cGen))
+            {
+                if (Actor* pPostWeaponActor = Cast<Actor>(TESForm::GetById(cFormId)); pPostWeaponActor && !pPostWeaponActor->IsDead())
+                    pPostWeaponActor->SetWeaponDrawnEx(true);
+            }
 
             for (const auto& armor : wornArmor.Entries)
             {
