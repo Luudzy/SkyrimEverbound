@@ -76,7 +76,7 @@ TEST_F(ESLoaderTest, GetContainerPersonalChest)
     CONT& chest = pCollection->GetContainerById(0x9AF19);
 
     EXPECT_EQ(chest.m_editorId, "PersonalChestSmall");
-    EXPECT_EQ(chest.m_objects.size(), 7);
+    ASSERT_EQ(chest.m_objects.size(), 7);
     EXPECT_EQ(chest.m_objects[0].m_count, 1);
     EXPECT_EQ(chest.m_objects[0].m_formId, 0xAA02C);
 }
