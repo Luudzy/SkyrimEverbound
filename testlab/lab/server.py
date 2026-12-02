@@ -28,6 +28,9 @@ def free_udp_port() -> int:
 
 
 class DedicatedServer:
+    DEFAULT_QUIT_TIMEOUT_S = 8.0
+    QUIT_HELPER_SLACK_S = 10.0
+
     def __init__(self, run_dir: Path, startup_timeout: float = 150.0, extra: dict | None = None,
                  build_dir: Path | None = None):
         # build_dir: where SkyrimTogetherServer.exe + STServer.dll are copied from (default: current build).
@@ -93,7 +96,7 @@ class DedicatedServer:
     def log_text(self) -> str:
         return self.log_path.read_text("utf-8", "replace") if self.log_path.exists() else ""
 
-    def quit_graceful(self, timeout: float = 8.0) -> int | None:
+    def quit_graceful(self, timeout: float = DEFAULT_QUIT_TIMEOUT_S) -> int | None:
         """Type /quit into the server's own console (AttachConsole + WriteConsoleInputW, as in EVB-004).
         Runs in a helper process because a process can attach to only one console. Returns the exit
         code, or None if the server did not exit in time (caller may then hard-stop)."""
@@ -103,7 +106,7 @@ class DedicatedServer:
             return None
         self.quit_attempted = True
         helper = Path(__file__).with_name("console_quit.py")
-        subprocess.run([sys.executable, str(helper), str(self.proc.pid)], timeout=timeout + 10, check=False)
+        subprocess.run([sys.executable, str(helper), str(self.proc.pid)], timeout=timeout + self.QUIT_HELPER_SLACK_S, check=False)
         try:
             return self.proc.wait(timeout)
         except subprocess.TimeoutExpired:

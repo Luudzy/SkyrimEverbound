@@ -2334,7 +2334,7 @@ int main(int argc, char** argv)
             nextMovement = now + std::chrono::milliseconds(100);
         }
 
-        if ((cReplicationProfile || mode == "broadcast-sender" || mode == "broadcast-observer") &&
+        if ((cReplicationProfile || mode == "hold" || mode == "broadcast-sender" || mode == "broadcast-observer") &&
             client.m_receivedShutdown && now >= client.m_profileShutdownUntil)
         {
             client.Close();
