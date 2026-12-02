@@ -29,6 +29,10 @@ struct DeferredTaskQueue
         size_t Cancelled{};
         size_t Deferred{};
         bool HitBudget{false};
+        size_t Pending{};
+        size_t ShallowPendingBytes{};
+        uint64_t ElapsedUs{};
+        uint64_t OldestBatchUs{};
     };
 
     explicit DeferredTaskQueue(const size_t aMaxPending = kDefaultMaxPending) noexcept
@@ -48,7 +52,7 @@ struct DeferredTaskQueue
             {
                 rejected = std::move(aFunctor);
             }
-            else if (m_tasks.size() >= m_maxPending)
+            else if (m_pending.load(std::memory_order_relaxed) >= m_maxPending)
             {
                 m_droppedOverflow.fetch_add(1, std::memory_order_relaxed);
                 rejected = std::move(aFunctor);
@@ -56,12 +60,9 @@ struct DeferredTaskQueue
             else
             {
                 const uint64_t cSession = m_sessionGeneration.load(std::memory_order_acquire);
-                m_tasks.push_back(Task{cSession, aSessionScoped, std::move(aFunctor)});
-                const size_t cDepth = m_tasks.size();
-                size_t peak = m_peakPending.load(std::memory_order_relaxed);
-                while (cDepth > peak && !m_peakPending.compare_exchange_weak(peak, cDepth, std::memory_order_relaxed))
-                {
-                }
+                m_tasks.push_back(Task{cSession, aSessionScoped, Clock::now(), std::move(aFunctor)});
+                const size_t cDepth = m_pending.fetch_add(1, std::memory_order_relaxed) + 1;
+                m_peakPending.store(std::max(cDepth, m_peakPending.load(std::memory_order_relaxed)), std::memory_order_relaxed);
                 return true;
             }
         }
@@ -88,6 +89,7 @@ struct DeferredTaskQueue
             }
             m_tasks.swap(retained);
         }
+        ReleaseDiscarded(discarded);
         return nextGeneration;
     }
 
@@ -100,6 +102,7 @@ struct DeferredTaskQueue
             m_sessionGeneration.fetch_add(1, std::memory_order_acq_rel);
             m_tasks.swap(discarded);
         }
+        ReleaseDiscarded(discarded);
     }
 
     /**
@@ -107,16 +110,21 @@ struct DeferredTaskQueue
      *
      * At least one eligible task always runs per non-empty Drain() call to guarantee forward progress.
      * Any tasks left unexecuted because of aMaxTasks or aTimeBudgetUs remain in strict FIFO order for
-     * the next Drain(), while Shutdown() or CancelSession() cancels them cleanly.
+     * the next Drain(). Concurrent and reentrant drains perform no work.
+     * Shutdown() and CancelSession() invalidate unclaimed work. A callback already
+     * claimed by the drain may finish, so the owner must quiesce the drain before destruction.
      */
     DrainResult Drain(const size_t aMaxTasks = 0, const uint64_t aTimeBudgetUs = 0) noexcept
     {
+        const auto cStart = Clock::now();
         std::deque<Task> batch;
-        bool moreRemainingInQueue = false;
+        DrainResult result{};
         {
             const std::lock_guard lock(m_mutex);
-            if (m_closed.load(std::memory_order_acquire) || m_tasks.empty())
+            if (m_draining || m_closed.load(std::memory_order_acquire) || m_tasks.empty())
                 return {};
+            m_draining = true;
+            result.OldestBatchUs = ElapsedUs(m_tasks.front().EnqueuedAt, Clock::now());
 
             if (aMaxTasks == 0 || m_tasks.size() <= aMaxTasks)
             {
@@ -129,14 +137,9 @@ struct DeferredTaskQueue
                     batch.push_back(std::move(m_tasks.front()));
                     m_tasks.pop_front();
                 }
-                moreRemainingInQueue = !m_tasks.empty();
+                result.HitBudget = !m_tasks.empty();
             }
         }
-
-        const auto cStart = aTimeBudgetUs > 0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        DrainResult result{};
-        if (moreRemainingInQueue)
-            result.HitBudget = true;
 
         size_t index = 0;
         const size_t cBatchSize = batch.size();
@@ -147,6 +150,7 @@ struct DeferredTaskQueue
             {
                 ++result.Cancelled;
                 task.Functor = nullptr;
+                ReleasePending(1);
                 continue;
             }
 
@@ -154,14 +158,13 @@ struct DeferredTaskQueue
             {
                 ++result.Cancelled;
                 task.Functor = nullptr;
+                ReleasePending(1);
                 continue;
             }
 
             if (aTimeBudgetUs > 0 && result.Executed > 0)
             {
-                const auto cElapsedUs = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - cStart).count());
-                if (cElapsedUs >= aTimeBudgetUs)
+                if (ElapsedUs(cStart, Clock::now()) >= aTimeBudgetUs)
                 {
                     result.HitBudget = true;
                     break;
@@ -172,6 +175,7 @@ struct DeferredTaskQueue
             task.Functor = nullptr;
             functor();
             functor = nullptr;
+            ReleasePending(1);
             ++result.Executed;
         }
 
@@ -196,28 +200,23 @@ struct DeferredTaskQueue
                         m_tasks.push_front(std::move(leftover));
                     }
                 }
-                const size_t cDepth = m_tasks.size();
-                size_t peak = m_peakPending.load(std::memory_order_relaxed);
-                while (cDepth > peak && !m_peakPending.compare_exchange_weak(peak, cDepth, std::memory_order_relaxed))
-                {
-                }
             }
+            ReleaseDiscarded(discarded);
         }
 
-        if (index < cBatchSize || moreRemainingInQueue)
         {
             const std::lock_guard lock(m_mutex);
             result.Deferred = m_tasks.size();
+            result.Pending = PendingSize();
+            // std::function does not expose heap capture sizes or allocator retention.
+            result.ShallowPendingBytes = result.Pending * sizeof(Task);
+            result.ElapsedUs = ElapsedUs(cStart, Clock::now());
+            m_draining = false;
         }
         return result;
     }
 
-    [[nodiscard]] size_t PendingSize() const noexcept
-    {
-        const std::lock_guard lock(m_mutex);
-        return m_tasks.size();
-    }
-
+    [[nodiscard]] size_t PendingSize() const noexcept { return m_pending.load(std::memory_order_relaxed); }
     [[nodiscard]] size_t Capacity() const noexcept { return m_maxPending; }
     [[nodiscard]] size_t PeakPending() const noexcept { return m_peakPending.load(std::memory_order_relaxed); }
     [[nodiscard]] uint64_t DroppedOverflow() const noexcept { return m_droppedOverflow.load(std::memory_order_relaxed); }
@@ -225,16 +224,40 @@ struct DeferredTaskQueue
     [[nodiscard]] bool IsClosed() const noexcept { return m_closed.load(std::memory_order_acquire); }
 
 private:
+    using Clock = std::chrono::steady_clock;
+
     struct Task
     {
         uint64_t SessionGeneration{};
         bool SessionScoped{false};
+        Clock::time_point EnqueuedAt{};
         std::function<void()> Functor;
     };
+
+    static uint64_t ElapsedUs(Clock::time_point aStart, Clock::time_point aEnd) noexcept
+    {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(aEnd - aStart).count());
+    }
+
+    void ReleasePending(size_t aCount) noexcept
+    {
+        if (aCount != 0)
+            m_pending.fetch_sub(aCount, std::memory_order_relaxed);
+    }
+
+    void ReleaseDiscarded(std::deque<Task>& aDiscarded) noexcept
+    {
+        const size_t cCount = aDiscarded.size();
+        aDiscarded.clear(); // Capture destructors may reenter the queue.
+        ReleasePending(cCount);
+    }
 
     size_t m_maxPending;
     mutable std::mutex m_mutex;
     std::deque<Task> m_tasks;
+    // Includes the current batch and tasks whose captures are still being destroyed.
+    std::atomic<size_t> m_pending{0};
+    bool m_draining{false};
     std::atomic<uint64_t> m_sessionGeneration{1};
     std::atomic<bool> m_closed{false};
     std::atomic<uint64_t> m_droppedOverflow{0};

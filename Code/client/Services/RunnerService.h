@@ -53,5 +53,6 @@ private:
 
     entt::dispatcher& m_dispatcher;
     DeferredTaskQueue m_runner;
+    std::atomic<uint64_t> m_lastLoggedDrops{0};
     entt::scoped_connection m_disconnectedConnection;
 };

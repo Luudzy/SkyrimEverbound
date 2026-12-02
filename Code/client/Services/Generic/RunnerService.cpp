@@ -53,11 +53,10 @@ void RunnerService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     Utils::NoteUpdateThread();
     const auto cResult = m_runner.Drain(kMaxTasksPerFrame, kFrameBudgetUs);
 
-    static uint64_t s_lastLoggedDrops = 0;
     const uint64_t cDrops = m_runner.DroppedOverflow();
-    if (cDrops != s_lastLoggedDrops)
+    uint64_t lastLogged = m_lastLoggedDrops.load(std::memory_order_relaxed);
+    if (cDrops > lastLogged && m_lastLoggedDrops.compare_exchange_strong(lastLogged, cDrops, std::memory_order_relaxed))
     {
-        s_lastLoggedDrops = cDrops;
         spdlog::warn(
             "RunnerService queue overflow: total_dropped={} capacity={} peak={}",
             cDrops, m_runner.Capacity(), m_runner.PeakPending());
@@ -66,7 +65,8 @@ void RunnerService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     if (cResult.HitBudget && cResult.Deferred > 0)
     {
         spdlog::debug(
-            "RunnerService frame budget reached: executed={} deferred={} cancelled={}",
-            cResult.Executed, cResult.Deferred, cResult.Cancelled);
+            "RunnerService frame budget reached: executed={} deferred={} cancelled={} pending={} shallow_pending_bytes={} oldest_batch_us={} drain_us={}",
+            cResult.Executed, cResult.Deferred, cResult.Cancelled, cResult.Pending, cResult.ShallowPendingBytes,
+            cResult.OldestBatchUs, cResult.ElapsedUs);
     }
 }
