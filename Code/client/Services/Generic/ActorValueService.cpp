@@ -1,5 +1,6 @@
 #include <TiltedOnlinePCH.h>
 
+#include <cmath>
 #include <Services/ActorValueService.h>
 #include <EngineBridge/ActorBindingTracker.h>
 #include <LifecycleRecorder.h>
@@ -293,6 +294,12 @@ void ActorValueService::RunActorValuesUpdates() noexcept
 
 void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcast& acMessage) const noexcept
 {
+    if (!std::isfinite(acMessage.DeltaHealth))
+    {
+        spdlog::warn("{}: ignoring non-finite health delta for server id {:X}", __FUNCTION__, acMessage.Id);
+        return;
+    }
+
     Actor* pActor = Utils::GetByServerId<Actor>(acMessage.Id);
     if (!pActor)
     {
@@ -302,6 +309,8 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
 
     const uint32_t cFormId = pActor->formID;
     const float newHealth = pActor->GetActorValue(ActorValueInfo::kHealth) + acMessage.DeltaHealth;
+    if (!std::isfinite(newHealth))
+        return;
     pActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, newHealth);
 
     // Re-resolve after potentially reentrant ForceActorValue before touching Actor* or killing.
@@ -357,17 +366,25 @@ void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMes
     if (itor == std::end(view))
         return;
 
-    auto& formIdComponent = view.get<FormIdComponent>(*itor);
-    Actor* const pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-
-    if (!pActor)
-        return;
+    const uint32_t cFormId = view.get<FormIdComponent>(*itor).Id;
+    const uint32_t cGeneration = m_world.GetActorBindings().GetGeneration(acMessage.Id);
 
     for (const auto& [key, value] : acMessage.Values)
     {
         // Syncing dragon souls triggers "Dragon soul collected" event
         if (key == ActorValueInfo::kDragonSouls || key == ActorValueInfo::kHealth)
             continue;
+        if (key >= static_cast<uint32_t>(ActorValueInfo::kActorValueCount) || !std::isfinite(value))
+        {
+            spdlog::warn("{}: ignoring invalid actor value key={} value={} for server id {:X}", __FUNCTION__, key, value, acMessage.Id);
+            continue;
+        }
+        if (cGeneration != 0 && !m_world.GetActorBindings().IsBindingCurrent(acMessage.Id, cGeneration, acMessage.OwnershipEpoch))
+            return;
+
+        Actor* const pActor = Cast<Actor>(TESForm::GetById(cFormId));
+        if (!pActor)
+            return;
 
         spdlog::debug("Actor value update, server ID: {:X}, key: {}, value: {}", acMessage.Id, key, value);
 
@@ -393,16 +410,24 @@ void ActorValueService::OnActorMaxValueChanges(const NotifyActorMaxValueChanges&
     if (it == std::end(view))
         return;
 
-    auto& formIdComponent = view.get<FormIdComponent>(*it);
-    Actor* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-
-    if (!pActor)
-        return;
+    const uint32_t cFormId = view.get<FormIdComponent>(*it).Id;
+    const uint32_t cGeneration = m_world.GetActorBindings().GetGeneration(acMessage.Id);
 
     for (const auto& [key, value] : acMessage.Values)
     {
         if (key == ActorValueInfo::kDragonSouls)
             continue;
+        if (key >= static_cast<uint32_t>(ActorValueInfo::kActorValueCount) || !std::isfinite(value))
+        {
+            spdlog::warn("{}: ignoring invalid max actor value key={} value={} for server id {:X}", __FUNCTION__, key, value, acMessage.Id);
+            continue;
+        }
+        if (cGeneration != 0 && !m_world.GetActorBindings().IsBindingCurrent(acMessage.Id, cGeneration, acMessage.OwnershipEpoch))
+            return;
+
+        Actor* pActor = Cast<Actor>(TESForm::GetById(cFormId));
+        if (!pActor)
+            return;
 
         spdlog::debug("Actor max value update, server ID: {:X}, key: {}, value: {}", acMessage.Id, key, value);
 

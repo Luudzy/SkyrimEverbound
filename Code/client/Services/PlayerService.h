@@ -31,7 +31,7 @@ protected:
     void OnConnected(const ConnectedEvent& acEvent) noexcept;
     void OnDisconnected(const DisconnectedEvent& acEvent) noexcept;
     void OnServerSettingsReceived(const ServerSettings& acSettings) noexcept;
-    void OnNotifyPlayerRespawn(const NotifyPlayerRespawn& acMessage) const noexcept;
+    void OnNotifyPlayerRespawn(const NotifyPlayerRespawn& acMessage) noexcept;
     void OnGridCellChangeEvent(const GridCellChangeEvent& acEvent) const noexcept;
     void OnCellChangeEvent(const CellChangeEvent& acEvent) const noexcept;
     void OnPlayerDialogueEvent(const PlayerDialogueEvent& acEvent) const noexcept;
@@ -62,7 +62,9 @@ private:
     int32_t m_serverDifficulty = 6;
     int32_t m_previousDifficulty = 6;
 
-    bool m_isDeathSystemEnabled = true;
+    bool m_isDeathSystemEnabled = false;
+    bool m_respawnPending = false;
+    bool m_awaitingRespawnGold = false;
 
     bool m_knockdownStart = false;
     std::chrono::steady_clock::time_point m_knockdownDeadline;

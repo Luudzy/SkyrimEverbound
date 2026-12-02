@@ -61,52 +61,83 @@ void PlayerService::OnUpdate(const UpdateEvent&) noexcept
 
 void PlayerService::OnConnected(const ConnectedEvent& acEvent) noexcept
 {
-    // TODO: SkyrimTogether.esm
-    TESGlobal* pKillMove = Cast<TESGlobal>(TESForm::GetById(0x100F19));
-    pKillMove->f = 0.f;
+    m_respawnPending = false;
+    m_awaitingRespawnGold = false;
+    m_knockdownStart = false;
+    m_godmodeStart = false;
 
-    TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1));
-    pWorldEncountersEnabled->f = 0.f;
+    // TODO: SkyrimTogether.esm
+    if (TESGlobal* pKillMove = Cast<TESGlobal>(TESForm::GetById(0x100F19)))
+        pKillMove->f = 0.f;
+
+    if (TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1)))
+        pWorldEncountersEnabled->f = 0.f;
 }
 
 void PlayerService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
 {
-    PlayerCharacter::Get()->SetDifficulty(m_previousDifficulty);
+    if (m_respawnPending || m_knockdownStart)
+        FadeOutGame(false, true, 0.1f, true, 0.1f);
+    if (m_godmodeStart)
+        PlayerCharacter::SetGodMode(false);
+
+    m_respawnPending = false;
+    m_awaitingRespawnGold = false;
+    m_knockdownStart = false;
+    m_godmodeStart = false;
+
+    if (PlayerCharacter* pPlayer = PlayerCharacter::Get())
+        pPlayer->SetDifficulty(m_previousDifficulty);
     m_serverDifficulty = m_previousDifficulty = 6;
 
     ToggleDeathSystem(false);
 
-    TESGlobal* pKillMove = Cast<TESGlobal>(TESForm::GetById(0x100F19));
-    pKillMove->f = 1.f;
+    if (TESGlobal* pKillMove = Cast<TESGlobal>(TESForm::GetById(0x100F19)))
+        pKillMove->f = 1.f;
 
     // Restore to the default value (150 in skyrim, 175 in fallout 4)
-    float* greetDistance = Settings::GetGreetDistance();
-    *greetDistance = 150.f;
+    if (float* greetDistance = Settings::GetGreetDistance())
+        *greetDistance = 150.f;
 
-    TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1));
-    pWorldEncountersEnabled->f = 1.f;
+    if (TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1)))
+        pWorldEncountersEnabled->f = 1.f;
 }
 
 void PlayerService::OnServerSettingsReceived(const ServerSettings& acSettings) noexcept
 {
-    m_previousDifficulty = *Settings::GetDifficulty();
-    PlayerCharacter::Get()->SetDifficulty(acSettings.Difficulty);
+    if (int32_t* pDifficulty = Settings::GetDifficulty())
+        m_previousDifficulty = *pDifficulty;
+    if (PlayerCharacter* pPlayer = PlayerCharacter::Get())
+        pPlayer->SetDifficulty(acSettings.Difficulty);
     m_serverDifficulty = acSettings.Difficulty;
 
     if (!acSettings.GreetingsEnabled)
     {
-        float* greetDistance = Settings::GetGreetDistance();
-        *greetDistance = 0.f;
+        if (float* greetDistance = Settings::GetGreetDistance())
+            *greetDistance = 0.f;
     }
 
     ToggleDeathSystem(acSettings.DeathSystemEnabled);
 }
 
-void PlayerService::OnNotifyPlayerRespawn(const NotifyPlayerRespawn& acMessage) const noexcept
+void PlayerService::OnNotifyPlayerRespawn(const NotifyPlayerRespawn& acMessage) noexcept
 {
-    PlayerCharacter::Get()->PayGold(acMessage.GoldLost);
+    // Guard against duplicate or unsolicited respawn penalties (N42).
+    if (!m_awaitingRespawnGold)
+    {
+        spdlog::warn("{}: ignoring duplicate or unsolicited player respawn penalty (gold={})", __FUNCTION__, acMessage.GoldLost);
+        return;
+    }
+    m_awaitingRespawnGold = false;
 
-    std::string message = fmt::format("You died and lost {} gold.", acMessage.GoldLost);
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!pPlayer)
+        return;
+
+    if (acMessage.GoldLost > 0)
+        pPlayer->PayGold(acMessage.GoldLost);
+
+    std::string message = fmt::format("You died and lost {} gold.", std::max(0, acMessage.GoldLost));
     Utils::ShowHudMessage(String(message));
 }
 
@@ -178,8 +209,12 @@ void PlayerService::OnPlayerLevelEvent(const PlayerLevelEvent& acEvent) const no
     if (!m_transport.IsConnected())
         return;
 
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!pPlayer)
+        return;
+
     PlayerLevelRequest request{};
-    request.NewLevel = PlayerCharacter::Get()->GetLevel();
+    request.NewLevel = pPlayer->GetLevel();
 
     m_transport.Send(request);
 }
@@ -189,8 +224,8 @@ void PlayerService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept
     // TODO: this can be done a bit prettier
     if (acEvent.IsLeader)
     {
-        TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1));
-        pWorldEncountersEnabled->f = 1.f;
+        if (TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1)))
+            pWorldEncountersEnabled->f = 1.f;
     }
 }
 
@@ -199,32 +234,33 @@ void PlayerService::OnPartyLeftEvent(const PartyLeftEvent& acEvent) noexcept
     // TODO: this can be done a bit prettier
     if (World::Get().GetTransport().IsConnected())
     {
-        TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1));
-        pWorldEncountersEnabled->f = 0.f;
+        if (TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1)))
+            pWorldEncountersEnabled->f = 0.f;
     }
 }
 
 void PlayerService::RunRespawnUpdates() noexcept
 {
-    if (!m_isDeathSystemEnabled)
+    if (!m_isDeathSystemEnabled || !m_transport.IsConnected())
         return;
 
-    static bool s_startTimer = false;
-
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!pPlayer)
+        return;
+
     if (!pPlayer->actorState.IsBleedingOut())
     {
         m_cachedMainSpellId = pPlayer->magicItems[0] ? pPlayer->magicItems[0]->formID : 0;
         m_cachedSecondarySpellId = pPlayer->magicItems[1] ? pPlayer->magicItems[1]->formID : 0;
         m_cachedPowerId = pPlayer->equippedShout ? pPlayer->equippedShout->formID : 0;
 
-        s_startTimer = false;
+        m_respawnPending = false;
         return;
     }
 
-    if (!s_startTimer)
+    if (!m_respawnPending)
     {
-        s_startTimer = true;
+        m_respawnPending = true;
         m_respawnDeadline = std::chrono::steady_clock::now() + 5s;
         FadeOutGame(true, true, 3.0f, true, 2.0f);
 
@@ -241,20 +277,23 @@ void PlayerService::RunRespawnUpdates() noexcept
     {
         pPlayer->RespawnPlayer();
 
+        m_awaitingRespawnGold = true;
         m_transport.Send(PlayerRespawnRequest());
 
-        s_startTimer = false;
+        m_respawnPending = false;
 
-        auto* pEquipManager = EquipManager::Get();
-        TESForm* pSpell = TESForm::GetById(m_cachedMainSpellId);
-        if (pSpell)
-            pEquipManager->EquipSpell(pPlayer, pSpell, 0);
-        pSpell = TESForm::GetById(m_cachedSecondarySpellId);
-        if (pSpell)
-            pEquipManager->EquipSpell(pPlayer, pSpell, 1);
-        pSpell = TESForm::GetById(m_cachedPowerId);
-        if (pSpell)
-            pEquipManager->EquipShout(pPlayer, pSpell);
+        if (auto* pEquipManager = EquipManager::Get())
+        {
+            TESForm* pSpell = TESForm::GetById(m_cachedMainSpellId);
+            if (pSpell)
+                pEquipManager->EquipSpell(pPlayer, pSpell, 0);
+            pSpell = TESForm::GetById(m_cachedSecondarySpellId);
+            if (pSpell)
+                pEquipManager->EquipSpell(pPlayer, pSpell, 1);
+            pSpell = TESForm::GetById(m_cachedPowerId);
+            if (pSpell)
+                pEquipManager->EquipShout(pPlayer, pSpell);
+        }
 
         m_knockdownDeadline = std::chrono::steady_clock::now() + 1500ms;
         m_knockdownStart = true;
@@ -264,7 +303,7 @@ void PlayerService::RunRespawnUpdates() noexcept
 // Doesn't seem to respawn quite yet
 void PlayerService::RunPostDeathUpdates() noexcept
 {
-    if (!m_isDeathSystemEnabled)
+    if (!m_isDeathSystemEnabled || !m_transport.IsConnected())
         return;
 
     // If a player dies in ragdoll, it gets stuck.
@@ -274,11 +313,17 @@ void PlayerService::RunPostDeathUpdates() noexcept
     if (m_knockdownStart && cNow >= m_knockdownDeadline)
     {
         PlayerCharacter* pPlayer = PlayerCharacter::Get();
+        if (!pPlayer)
+        {
+            m_knockdownStart = false;
+            return;
+        }
 
         PlayerCharacter::SetGodMode(true);
         m_godmodeStart = true;
 
-        pPlayer->currentProcess->KnockExplosion(pPlayer, &pPlayer->position, 0.f);
+        if (pPlayer->currentProcess)
+            pPlayer->currentProcess->KnockExplosion(pPlayer, &pPlayer->position, 0.f);
 
         FadeOutGame(false, true, 0.5f, true, 2.f);
 
@@ -299,11 +344,15 @@ void PlayerService::RunDifficultyUpdates() const noexcept
     if (!m_transport.IsConnected())
         return;
 
-    PlayerCharacter::Get()->SetDifficulty(m_serverDifficulty);
+    if (PlayerCharacter* pPlayer = PlayerCharacter::Get())
+        pPlayer->SetDifficulty(m_serverDifficulty);
 }
 
 void PlayerService::RunLevelUpdates() const noexcept
 {
+    if (!m_transport.IsConnected())
+        return;
+
     // The LevelUp hook is kinda weird, so ehh, just check periodically, doesn't really cost anything.
 
     static std::chrono::steady_clock::time_point lastSendTimePoint;
@@ -315,9 +364,13 @@ void PlayerService::RunLevelUpdates() const noexcept
 
     lastSendTimePoint = now;
 
-    static uint16_t oldLevel = PlayerCharacter::Get()->GetLevel();
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!pPlayer)
+        return;
 
-    uint16_t newLevel = PlayerCharacter::Get()->GetLevel();
+    static uint16_t oldLevel = pPlayer->GetLevel();
+
+    uint16_t newLevel = pPlayer->GetLevel();
     if (newLevel != oldLevel)
     {
         PlayerLevelRequest request{};
@@ -342,7 +395,7 @@ void PlayerService::RunBeastFormDetection() const noexcept
     lastSendTimePoint = now;
 
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
-    if (!pPlayer->race)
+    if (!pPlayer || !pPlayer->race)
         return;
 
     if (pPlayer->race->formID == lastRaceFormID)
@@ -358,5 +411,6 @@ void PlayerService::ToggleDeathSystem(bool aSet) noexcept
 {
     m_isDeathSystemEnabled = aSet;
 
-    PlayerCharacter::Get()->SetPlayerRespawnMode(aSet);
+    if (PlayerCharacter* pPlayer = PlayerCharacter::Get())
+        pPlayer->SetPlayerRespawnMode(aSet);
 }
