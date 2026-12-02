@@ -112,6 +112,30 @@ The isolated branch incorporated published `e829b10da2e4165d6053627a3993ada63618
 - `xmake build -j 8 TPTests`, focused `[runner.queue]`, full TPTests and `xmake build -j 8 SkyrimTogetherClient` passed. Focused 11 cases / 97 assertions, including the MSVC AddressSanitizer run. Full 124 cases / 39,836 assertions. SHA-256 `TPTests.exe` `ac94c2f17b1dae6f8a1b26a2f2da47c70b6a0f49867d5b275527ba470eef2db6`. `SkyrimTogetherClient.lib` `1bd2bb7ab35e50164f5a9660c43b9dfcf1ce8f981f008120f0607e4310dd91b6`. The source includes `2e3c8a97` and was compiled before that commit. The incremental build retained generated auth identity `v1.8.4-132-g3bfc909a`. A fresh coherent launcher/server candidate remains a separate QA step.
 - The reservation adds one shared ownership control block per equipment callback. The local MinGW `-O2` harness `testlab/runs/equipment-dispatch-lifetime/reservation-bench.cpp` compared the counter and reservation on the same queue, with 25 warmup and 250 measured batches of 1,024 callbacks and drains of 512. Across three runs, old median 98.3–162.3 ns/task and p95 151.3–207.1 ns/task, new median 145.5–183.5 ns/task and p95 239.4–306.1 ns/task. These timings apply to the standalone harness. Equipment hook cost in game remains open.
 
+## Controlled movement replication
+
+`9f971f1b2483956a2b8b11b1634495fb9300afc5` adds per-peer transport measurements to `Code/server/ReplicationStats.cpp` and extends TestLab in `headless/main.cpp`, `scripts/server_soak.py`, `scripts/replication_profile.py`, and `tests/test_server_soak.py`. The console command samples authenticated players through the same pinned GameNetworkingSockets v1.4.1 interface used by TiltedConnect. The sample ID ties per-peer RTT, recent inbound and outbound byte rates, and pending reliable bytes to the entity counter on the server update thread.
+
+- One source entered a shared interior and assigned ordinary actors, then sent epoch-bound movement batches every 100 ms with the production unreliable no-Nagle flag. Every observer decoded movement for all assigned actors before measurement started. Each sample required the exact actor and peer population and positive total traffic in both directions. The script also required a graceful server shutdown, an exit code of zero from every client and no server parse errors.
+- From `testlab`, run `./.venv/Scripts/python.exe scripts/replication_profile.py --clients 8 --actors 32 --seconds 8 --out runs/profile-8x32`. The six runs at `testlab/runs/reliability-replication-profile-20261202-000930` each captured four transport samples after warmup. The source and the observers shared one Windows host.
+
+| Clients | Actors | CPU (% of one core) | Peak RSS (MiB) | Peak private (MiB) | Server TX (B/s) | Server RX (B/s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 4 | 1.36 | 18.29 | 72.28 | 922–1,102 | 892–1,068 |
+| 2 | 32 | 0.19 | 18.54 | 72.27 | 3,920–4,328 | 3,843–4,201 |
+| 4 | 4 | 0.39 | 18.45 | 72.33 | 2,788–3,196 | 927–1,248 |
+| 4 | 32 | 0.97 | 18.64 | 72.27 | 11,700–12,734 | 3,926–4,378 |
+| 8 | 4 | 0.39 | 18.63 | 72.48 | 6,366–7,969 | 943–1,598 |
+| 8 | 32 | 0.39 | 19.33 | 72.46 | 27,247–30,223 | 3,937–4,733 |
+
+TX and RX ranges use the minimum and maximum of the sum across peers at each sample. These are the transport's recent byte-rate estimates. RTT was 0 ms and pending reliable bytes were 0 at every sample. The RTT resolution gives no useful latency distribution on this loopback run. The short CPU windows show substantial variation and do not establish a scaling curve. The workloads used a steady owner, one interior and synthetic movement with empty animation variables. Measure capture-to-decoded-relay delay and ownership churn separately, then repeat with representative scope and packet conditions before deciding whether relevance indexing or update budgets are warranted.
+
+The server and headless builds succeeded with `xmake build -j 8 SkyrimServerRunner` and `xmake build -P testlab/headless -j 4 everbound_headless`. They contain the change committed in `9f971f1b` and were built before the commit. The server startup identity was `v1.8.4-139-g4237735e`. SHA-256 values are `7cbcfb26f4fdcda0cdf4f8fd9f114a488e81931c5b05b8fe6a9da6049d782e8b` for `SkyrimTogetherServer.exe`, `107c3850ba1f069e976fb89169e72e045fb30a15cb78eb40c79e43f8d567cdf0` for `STServer.dll`, and `c21b68c1ae49d4a9921f456ab4d2e60ef9bbbb64216bce3546e410605021bb93` for `everbound_headless.exe`.
+
+A 60-second run with 8 clients and 128 actors added 30 transport samples in `testlab/runs/reliability-replication-stress-20261202-001348`. All seven observers decoded all 128 actors before the sampling window. Server TX was 89,396–98,433 B/s and RX was 12,819–14,419 B/s. The process averaged 1.369% of one core over 59.349 sampled seconds. Its peaks were 21.08 MiB RSS and 49.31 MiB private. RTT and pending reliable bytes remained zero at the sample points. This is one 60-second observation under a larger actor load.
+
+From `testlab`, `./.venv/Scripts/python.exe -m pytest -q tests/test_server_soak.py tests/test_replication_broadcast.py tests/test_movement_order.py` passed all 14 cases in 110.92 s. Coverage includes peer telemetry on object registration and cleanup, compressed multi-recipient chat, and capture-tick ordering after A-to-B-to-A ownership transfer.
+
 ## Follow-up
 
 1. Audit critical overflow paths in RunnerService. Trigger currently discards its admission result, and QuestService has three unchecked QueueForSession calls. EquipmentDispatch handles rejection by logging it. A generation stamped at admission cannot identify work captured before a disconnect and submitted after the generation advanced. Extend producer-side session identity beyond the equipment wrapper and define operation-specific recovery for critical overflow. Coordinate native and quest-specific changes. Preserve Protagonist Mode.
