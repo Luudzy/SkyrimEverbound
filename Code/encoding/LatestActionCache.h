@@ -37,6 +37,20 @@ public:
         const auto it = m_index.find(aFormId);
         if (it != m_index.end())
         {
+            if (ShouldReplaceBuffers(it->second->Action, acAction))
+            {
+                const auto old = it->second;
+                // Copy into fresh containers using the entry's existing allocation domain.
+                // TiltedCore allocator equality does not distinguish backing pools.
+                const TiltedPhoques::ScopedAllocator storage(old->Action.Variables.Integers.get_allocator().m_pAllocator);
+                auto& replacement = m_lru.emplace_front();
+                replacement.FormId = aFormId;
+                replacement.Action = acAction;
+                it->second = m_lru.begin();
+                m_lru.erase(old);
+                return;
+            }
+
             it->second->Action = acAction;
             m_lru.splice(m_lru.begin(), m_lru, it->second);
             return;
@@ -97,6 +111,33 @@ public:
     [[nodiscard]] size_t Capacity() const noexcept { return m_maxEntries; }
 
 private:
+    template <class T>
+    static size_t SpareCapacity(const T& acCurrent, const T& acNext) noexcept
+    {
+        return acCurrent.capacity() > acNext.size() ? acCurrent.capacity() - acNext.size() : 0;
+    }
+
+    static bool ShouldReplaceBuffers(const ActionEvent& acCurrent, const ActionEvent& acNext) noexcept
+    {
+        // Avoid extra allocation for common small updates. Rebuild when the new action
+        // would leave at least 4 KiB unused and the waste is as large as the new payload.
+        constexpr size_t cMinReclaimBytes = 4 * 1024;
+        const auto& current = acCurrent.Variables;
+        const auto& next = acNext.Variables;
+        const size_t cSpareBytes = (SpareCapacity(current.Booleans, next.Booleans) + 7) / 8
+            + SpareCapacity(current.Integers, next.Integers) * sizeof(uint32_t)
+            + SpareCapacity(current.Floats, next.Floats) * sizeof(float)
+            + SpareCapacity(acCurrent.EventName, acNext.EventName)
+            + SpareCapacity(acCurrent.TargetEventName, acNext.TargetEventName);
+        if (cSpareBytes < cMinReclaimBytes)
+            return false;
+
+        const size_t cNextBytes = (next.Booleans.size() + 7) / 8
+            + next.Integers.size() * sizeof(uint32_t) + next.Floats.size() * sizeof(float)
+            + acNext.EventName.size() + acNext.TargetEventName.size();
+        return cSpareBytes >= cNextBytes;
+    }
+
     struct Entry
     {
         uint32_t FormId = 0;
