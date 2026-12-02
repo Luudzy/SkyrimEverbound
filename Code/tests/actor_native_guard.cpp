@@ -33,6 +33,39 @@ TEST_CASE("ActorNativeGuard protects seated and carriage actors from small drift
     CHECK_FALSE(ShouldSkipRemoteMoveToForFurniture(3, true, 200.f * 200.f));
 }
 
+TEST_CASE("ActorNativeGuard recovers from stale furniture sitSleepState after sustained drift (EVB-ENG-08)", "[actor.native]")
+{
+    double driftMs = 0.0;
+
+    // Small marker jitter (< 24u) stays suppressed indefinitely and resets drift accumulator.
+    CHECK(ShouldSuppressFurnitureDriftPositionWithRecovery(3, false, 10.f * 10.f, 100.0, driftMs));
+    CHECK(driftMs == Approx(0.0));
+
+    // Moderate drift (24u..128u) suppresses brief windows, clamps large frame hitches to 250 ms,
+    // and breaks out once sustained drift reaches 1500 ms.
+    CHECK(ShouldSuppressFurnitureDriftPositionWithRecovery(3, false, 64.f * 64.f, 1000.0, driftMs));
+    CHECK(driftMs == Approx(250.0));
+
+    for (int i = 0; i < 4; ++i)
+    {
+        CHECK(ShouldSuppressFurnitureDriftPositionWithRecovery(3, false, 64.f * 64.f, 250.0, driftMs));
+    }
+    CHECK(driftMs == Approx(1250.0));
+
+    // Reaching 1500 ms releases ForcePosition so a replica with a stale seat flag is not frozen forever.
+    CHECK_FALSE(ShouldSuppressFurnitureDriftPositionWithRecovery(3, false, 64.f * 64.f, 250.0, driftMs));
+    CHECK(driftMs == Approx(1500.0));
+
+    // Returning within marker tolerance (< 24u) or standing up (sitSleepState == 0) resets the accumulator.
+    CHECK(ShouldSuppressFurnitureDriftPositionWithRecovery(3, false, 8.f * 8.f, 16.0, driftMs));
+    CHECK(driftMs == Approx(0.0));
+
+    CHECK(ShouldSuppressFurnitureDriftPositionWithRecovery(3, false, 64.f * 64.f, 200.0, driftMs));
+    CHECK(driftMs == Approx(200.0));
+    CHECK_FALSE(ShouldSuppressFurnitureDriftPositionWithRecovery(0, false, 64.f * 64.f, 16.0, driftMs));
+    CHECK(driftMs == Approx(0.0));
+}
+
 TEST_CASE("ActorNativeGuard enables extended dragon grid when behavior or 1.7.104 flyState indicates flight", "[actor.native]")
 {
     CHECK_FALSE(UseExtendedDragonGrid(false, 0));

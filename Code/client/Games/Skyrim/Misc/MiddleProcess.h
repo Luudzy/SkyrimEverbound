@@ -15,7 +15,9 @@ struct MiddleProcess
     float direction; // B8
     uint8_t padBC[0x1A0 - 0xBC];
     GameList<ActiveEffect>* ActiveEffects;
-    uint8_t pad1A8[0x218 - 0x1A8];
+    uint8_t pad1A8[0x208 - 0x1A8];
+    BSPointerHandle<TESObjectREFR> occupiedFurniture; // 0x208, verified 1.7.104.0 ID 39916
+    uint8_t pad20C[0x218 - 0x20C];
     BSPointerHandle<TESObjectREFR> commandingActor;
     uint8_t pad21C[0x220 - 0x21C];
     InventoryEntry* leftEquippedObject;
@@ -28,5 +30,7 @@ struct MiddleProcess
 };
 
 static_assert(offsetof(MiddleProcess, direction) == 0xB8);
+static_assert(offsetof(MiddleProcess, occupiedFurniture) == 0x208);
+static_assert(offsetof(MiddleProcess, commandingActor) == 0x218);
 static_assert(offsetof(MiddleProcess, leftEquippedObject) == 0x220);
 static_assert(offsetof(MiddleProcess, rightEquippedObject) == 0x260);

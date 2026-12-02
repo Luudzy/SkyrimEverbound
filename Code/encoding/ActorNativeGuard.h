@@ -9,6 +9,9 @@ namespace ActorNativeGuard
 // - ActorState::flags1 flyState (bits 18..20, ID 54925)
 // - ActorState::flags1 knockState (bits 25..27, ID 39895)
 inline constexpr float kFurnitureDriftRadiusSq = 128.f * 128.f;
+inline constexpr float kFurnitureStaleDriftMinSq = 24.f * 24.f;
+inline constexpr double kFurnitureStaleSeatRecoveryMs = 1500.0;
+inline constexpr double kFurnitureStaleSeatMaxStepMs = 250.0;
 inline constexpr float kCorpseRagdollDriftRadiusSq = 256.f * 256.f;
 inline constexpr float kGroundTeleportDistance = 1024.f;
 inline constexpr float kDragonFlightTeleportDistance = 4096.f;
@@ -63,6 +66,39 @@ enum class MountReadiness : uint8_t
     const uint32_t aSitSleepState, const bool aIsTeleport, const float aDistanceSq) noexcept
 {
     return aSitSleepState != 0 && !aIsTeleport && aDistanceSq <= kFurnitureDriftRadiusSq;
+}
+
+/**
+ * @brief Bounded stale-seat recovery variant of ShouldSuppressFurnitureDriftPosition (EVB-ENG-08 / N29).
+ *
+ * Suppresses marker jitter (< 24u) and brief drift (<= 128u), but releases ForcePosition if a replica
+ * retains a stale sitSleepState != 0 while drifting 24u..128u continuously for >= 1500 ms.
+ */
+[[nodiscard]] inline constexpr bool ShouldSuppressFurnitureDriftPositionWithRecovery(
+    const uint32_t aSitSleepState, const bool aIsTeleport, const float aDistanceSq,
+    const double aDeltaMs, double& aAccumulatedDriftMs) noexcept
+{
+    if (aSitSleepState == 0 || aIsTeleport || aDistanceSq > kFurnitureDriftRadiusSq)
+    {
+        aAccumulatedDriftMs = 0.0;
+        return false;
+    }
+
+    if (aDistanceSq < kFurnitureStaleDriftMinSq)
+    {
+        aAccumulatedDriftMs = 0.0;
+        return true;
+    }
+
+    const double cClampedDeltaMs = aDeltaMs > 0.0 ? (aDeltaMs < kFurnitureStaleSeatMaxStepMs ? aDeltaMs : kFurnitureStaleSeatMaxStepMs) : 0.0;
+    aAccumulatedDriftMs += cClampedDeltaMs;
+    if (aAccumulatedDriftMs >= kFurnitureStaleSeatRecoveryMs)
+    {
+        aAccumulatedDriftMs = kFurnitureStaleSeatRecoveryMs;
+        return false;
+    }
+
+    return true;
 }
 
 /**

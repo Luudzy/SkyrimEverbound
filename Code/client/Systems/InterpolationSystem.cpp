@@ -107,8 +107,9 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
     if (cSuppressCorpseOrRagdoll)
         return;
 
-    if (!ActorNativeGuard::ShouldSuppressFurnitureDriftPosition(
-            apActor->actorState.GetSitSleepState(), cIsTeleport, cPosDistSq))
+    if (!ActorNativeGuard::ShouldSuppressFurnitureDriftPositionWithRecovery(
+            apActor->actorState.GetSitSleepState(), cIsTeleport, cPosDistSq, cDeltaTime,
+            aInterpolationComponent.FurnitureDriftMs))
     {
         apActor->ForcePosition(aInterpolationComponent.Position);
     }

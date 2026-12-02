@@ -96,7 +96,19 @@ struct TESFormDeleteEvent
 
 struct TESFurnitureEvent
 {
+    enum class FurnitureEventType : uint32_t
+    {
+        kEnter = 0,
+        kExit = 1
+    };
+
+    TESObjectREFR* actor;           // +0x00 (NiPointer<TESObjectREFR>, verified 1.7.104.0 ID 39912)
+    TESObjectREFR* targetFurniture; // +0x08 (NiPointer<TESObjectREFR>, verified 1.7.104.0 ID 39912)
+    FurnitureEventType type;        // +0x10 (0 = Enter, 1 = Exit)
 };
+static_assert(offsetof(TESFurnitureEvent, actor) == 0x0);
+static_assert(offsetof(TESFurnitureEvent, targetFurniture) == 0x8);
+static_assert(offsetof(TESFurnitureEvent, type) == 0x10);
 
 struct TESGrabReleaseEvent
 {
