@@ -37,6 +37,7 @@ def test_server_soak_2_clients_stateful_15s(env, run_dir, report):
         run_dir=run_dir / "soak-2x15s-stateful",
         recovery_s=5.0,
         sample_entities=True,
+        sample_allocator=True,
     )
     report.add(
         "server-soak-2x15s-stateful",
@@ -56,6 +57,12 @@ def test_server_soak_2_clients_stateful_15s(env, run_dir, report):
         f"2 clients (1 hold + 1 stateful churn) for 15s: {result['status']}",
     )
     assert result["status"] == "PASS", f"2-client stateful soak failed: {result['failures']}"
+    heap = result["resources"]["allocator_default_heap"]
+    assert set(heap) == {"baseline", "workload", "after_churn"}
+    for sample in heap.values():
+        assert sample["areas"] > 0
+        assert sample["used_blocks"] > 0
+        assert 0 < sample["used_block_bytes"] <= sample["committed_bytes"] <= sample["reserved_bytes"]
     entities = result["resources"]["entities"]
     assert entities["baseline"]["players"] == 0
     assert entities["after_churn"]["players"] == 1

@@ -47,28 +47,49 @@ REPLICATION_PEER = re.compile(
 )
 
 
-def sample_replication_stats(server: DedicatedServer) -> tuple[dict[str, int], list[dict]]:
+ALLOCATOR_STATS = re.compile(
+    r"\[AllocatorStats\] sample=(\d+) visited=([01]) areas=(\d+) used_blocks=(\d+) "
+    r"used_block_bytes=(\d+) committed_bytes=(\d+) reserved_bytes=(\d+) elapsed_us=(\d+)"
+)
+ALLOCATOR_FIELDS = ("areas", "used_blocks", "used_block_bytes", "committed_bytes", "reserved_bytes", "elapsed_us")
+
+
+def _console_sample(server: DedicatedServer, command: str, pattern: re.Pattern) -> tuple[str, tuple, str]:
     sample_id = str(time.monotonic_ns())
     helper = TESTLAB_ROOT / "lab" / "console_quit.py"
     subprocess.run(
-        [sys.executable, str(helper), str(server.proc.pid), f"/replicationstats {sample_id}"],
+        [sys.executable, str(helper), str(server.proc.pid), f"/{command} {sample_id}"],
         check=True, capture_output=True, text=True, timeout=3,
     )
     deadline = time.monotonic() + 4
     while time.monotonic() < deadline:
         log = server.log_text()
-        for request, *values in REPLICATION_STATS.findall(log):
+        for match in pattern.finditer(log):
+            request, *values = match.groups()
             if request == sample_id:
-                peers = [
-                    {"player": int(player), "rtt_ms": int(rtt) if int(rtt) >= 0 else None,
-                     "tx_bytes_per_s": float(tx), "rx_bytes_per_s": float(rx),
-                     "pending_reliable_bytes": int(pending)}
-                    for token, player, rtt, tx, rx, pending in REPLICATION_PEER.findall(log)
-                    if token == sample_id
-                ]
-                return dict(zip(ENTITY_FIELDS, map(int, values))), peers
+                return sample_id, tuple(values), log
         time.sleep(0.05)
-    raise TimeoutError("server did not log an entity sample")
+    raise TimeoutError(f"server did not log a {command} sample")
+
+
+def sample_replication_stats(server: DedicatedServer) -> tuple[dict[str, int], list[dict]]:
+    sample_id, values, log = _console_sample(server, "replicationstats", REPLICATION_STATS)
+    peers = [
+        {"player": int(player), "rtt_ms": int(rtt) if int(rtt) >= 0 else None,
+         "tx_bytes_per_s": float(tx), "rx_bytes_per_s": float(rx),
+         "pending_reliable_bytes": int(pending)}
+        for token, player, rtt, tx, rx, pending in REPLICATION_PEER.findall(log)
+        if token == sample_id
+    ]
+    return dict(zip(ENTITY_FIELDS, map(int, values))), peers
+
+
+def sample_allocator_stats(server: DedicatedServer) -> dict[str, int]:
+    _, (visited, *values), _ = _console_sample(server, "allocatorstats", ALLOCATOR_STATS)
+    sample = dict(zip(ALLOCATOR_FIELDS, map(int, values)))
+    if visited != "1" or not 0 <= sample["used_block_bytes"] <= sample["committed_bytes"] <= sample["reserved_bytes"]:
+        raise ValueError(f"invalid default heap area sample: {sample}")
+    return sample
 
 
 def _client_cmd(port: int, password: str, mode: str, timeout_ms: int) -> list[str]:
@@ -122,6 +143,7 @@ def run_soak(
     run_dir: Path | None = None,
     recovery_s: float = 0.0,
     sample_entities: bool = False,
+    sample_allocator: bool = False,
 ) -> dict:
     if not HEADLESS.exists():
         raise FileNotFoundError(f"headless client not found at {HEADLESS}")
@@ -187,16 +209,24 @@ def run_soak(
     churn_workers_finished = True
     entity_samples = {}
     transport_samples = {}
-    entity_errors = []
+    allocator_samples = {}
+    phase_sample_errors = []
+    capture_server_state = sample_entities or sample_allocator
 
     def sample_phase(phase: str) -> None:
-        try:
-            entity_samples[phase], transport_samples[phase] = sample_replication_stats(srv)
-        except (OSError, subprocess.SubprocessError) as exc:
-            entity_errors.append(f"{phase}: {exc}")
+        if sample_entities:
+            try:
+                entity_samples[phase], transport_samples[phase] = sample_replication_stats(srv)
+            except (OSError, subprocess.SubprocessError) as exc:
+                phase_sample_errors.append(f"{phase} replication: {exc}")
+        if sample_allocator:
+            try:
+                allocator_samples[phase] = sample_allocator_stats(srv)
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                phase_sample_errors.append(f"{phase} allocator: {exc}")
 
     try:
-        if sample_entities:
+        if capture_server_state:
             sample_phase("baseline")
             soak_t0 = time.monotonic()
             deadline = soak_t0 + duration
@@ -221,7 +251,7 @@ def run_soak(
             for t in threads:
                 t.start()
 
-            workload_sample_due = sample_entities
+            workload_sample_due = capture_server_state
             while time.monotonic() < deadline:
                 if workload_sample_due and time.monotonic() >= soak_t0 + duration / 2:
                     sample_phase("workload")
@@ -244,7 +274,7 @@ def run_soak(
                 while srv.proc.poll() is None and time.monotonic() < recovery_deadline:
                     time.sleep(min(0.5, max(0.0, recovery_deadline - time.monotonic())))
 
-            if sample_entities and churn_workers_finished and srv.proc.poll() is None:
+            if capture_server_state and churn_workers_finished and srv.proc.poll() is None:
                 sample_phase("after_churn")
 
         alive_after_soak = srv.proc.poll() is None
@@ -327,7 +357,7 @@ def run_soak(
         1 for h in hold_results if h["shutdown_grace_ms"] == 500 and h["returncode"] == 0
     )
 
-    failures: list[str] = list(entity_errors)
+    failures: list[str] = list(phase_sample_errors)
     if sample_entities and len(entity_samples) != 3:
         failures.append("expected baseline, workload and after-churn entity samples")
     if not churn_workers_finished:
@@ -426,6 +456,7 @@ def run_soak(
             "after_churn": after_churn,
             "entities": entity_samples,
             "transport_peers": transport_samples,
+            "allocator_default_heap": allocator_samples,
         },
         "failures": failures,
     }
@@ -469,6 +500,11 @@ def main() -> int:
         "--entity-samples",
         action="store_true",
         help="Record server entity counts and per-peer transport status at baseline, mid-workload and after churn.",
+    )
+    ap.add_argument(
+        "--allocator-samples",
+        action="store_true",
+        help="Sample the server update thread's default mimalloc heap at baseline, mid-workload and after churn.",
     )
     ap.add_argument(
         "--interval",
@@ -535,6 +571,7 @@ def main() -> int:
             run_dir=args.out,
             recovery_s=args.recovery,
             sample_entities=args.entity_samples,
+            sample_allocator=args.allocator_samples,
         )
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
