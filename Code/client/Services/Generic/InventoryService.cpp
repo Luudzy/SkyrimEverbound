@@ -13,7 +13,6 @@
 #include <Messages/NotifyDrawWeapon.h>
 
 #include <Events/UpdateEvent.h>
-#include <Events/DisconnectedEvent.h>
 #include <Events/InventoryChangeEvent.h>
 #include <Events/EquipmentChangeEvent.h>
 
@@ -37,7 +36,6 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher,
     , m_dispatcher(aDispatcher)
     , m_transport(aTransport)
 {
-    m_disconnectedConnection = m_dispatcher.sink<DisconnectedEvent>().connect<&InventoryService::OnDisconnected>(this);
     m_snapshotConnection = m_dispatcher.sink<NotifyInventorySnapshot>().connect<&InventoryService::OnInventorySnapshot>(this);
     m_updateConnection = m_dispatcher.sink<UpdateEvent>().connect<&InventoryService::OnUpdate>(this);
     m_inventoryConnection = m_dispatcher.sink<InventoryChangeEvent>().connect<&InventoryService::OnInventoryChangeEvent>(this);
@@ -86,11 +84,6 @@ void InventoryService::RunEquipmentRecovery() noexcept
         remote.EquipmentRecoveryCookie = m_transport.Send(request) ? request.Cookie : 0;
         return;
     }
-}
-
-void InventoryService::OnDisconnected(const DisconnectedEvent&) noexcept
-{
-    m_lastConvergenceRevisions.clear();
 }
 
 void InventoryService::OnInventorySnapshot(const NotifyInventorySnapshot& acMessage) noexcept
@@ -146,7 +139,6 @@ void InventoryService::OnInventorySnapshot(const NotifyInventorySnapshot& acMess
 
     // Branch B: unsolicited authoritative divergence convergence (Cookie == 0) pushed when this client's
     // requested delta differed from the server's applied quantity (insufficient stock, concurrent loot, unmatched removal).
-    const uint64_t cRevKey = (static_cast<uint64_t>(acMessage.ServerId) << 32) | acMessage.OwnershipEpoch;
     if (acMessage.OwnershipEpoch != 0)
     {
         auto remoteView = m_world.view<RemoteComponent>(entt::exclude<LocalComponent>);
@@ -202,8 +194,7 @@ void InventoryService::OnInventorySnapshot(const NotifyInventorySnapshot& acMess
             if (local.Id != acMessage.ServerId || local.OwnershipEpoch != acMessage.OwnershipEpoch)
                 continue;
 
-            const auto revIt = m_lastConvergenceRevisions.find(cRevKey);
-            if (revIt != m_lastConvergenceRevisions.end() && acMessage.Revision < revIt->second)
+            if (!local.ConvergenceRevision.Accepts(acMessage.Revision))
                 return;
 
             const uint32_t formId = localView.get<FormIdComponent>(entity).Id;
@@ -211,33 +202,46 @@ void InventoryService::OnInventorySnapshot(const NotifyInventorySnapshot& acMess
             if (!pActor || !pActor->GetNiNode() || !pActor->GetExtension() || pActor->GetExtension()->IsPlayer())
                 return;
 
-            if (!pActor->GetActorInventory().MatchesSnapshot(acMessage.CurrentInventory))
+            const bool cReconcile = !pActor->GetActorInventory().MatchesSnapshot(acMessage.CurrentInventory);
+            if (cReconcile)
             {
-                // Suppress local EquipHook/UnEquipHook echoes during authoritative snapshot reconciliation,
-                // then revalidate entity and actor before restoring local extension state.
+                // Suppress local EquipHook/UnEquipHook echoes during authoritative snapshot reconciliation.
                 pActor->GetExtension()->SetRemote(true);
                 pActor->SetActorInventory(acMessage.CurrentInventory);
-
-                Actor* pPostActor = Cast<Actor>(TESForm::GetById(formId));
-                if (pPostActor && pPostActor->GetExtension() && m_world.valid(entity) && m_world.all_of<LocalComponent>(entity))
-                    pPostActor->GetExtension()->SetRemote(false);
             }
 
-            constexpr size_t kMaxTrackedConvergenceRevisions = 2048;
-            if (m_lastConvergenceRevisions.size() >= kMaxTrackedConvergenceRevisions)
-                m_lastConvergenceRevisions.clear();
-            m_lastConvergenceRevisions[cRevKey] = acMessage.Revision;
+            if (!m_world.valid(entity))
+                return;
+            auto* pLocalPost = m_world.try_get<LocalComponent>(entity);
+            const auto* pFormPost = m_world.try_get<FormIdComponent>(entity);
+            if (!pLocalPost || !pFormPost || pFormPost->Id != formId || pLocalPost->Id != acMessage.ServerId ||
+                pLocalPost->OwnershipEpoch != acMessage.OwnershipEpoch)
+                return;
+
+            if (cReconcile)
+            {
+                Actor* pPostActor = Cast<Actor>(TESForm::GetById(formId));
+                if (pPostActor && pPostActor->GetExtension())
+                    pPostActor->GetExtension()->SetRemote(false);
+            }
+            pLocalPost->ConvergenceRevision.Record(acMessage.Revision);
             return;
         }
         return;
     }
 
     // Shared non-actor container (OwnershipEpoch == 0).
-    const auto revIt = m_lastConvergenceRevisions.find(cRevKey);
-    if (revIt != m_lastConvergenceRevisions.end() && acMessage.Revision < revIt->second)
+    const auto entity = Utils::FindEntityByServerId(acMessage.ServerId);
+    if (!entity)
         return;
 
-    TESObjectREFR* pObject = Utils::GetByServerId<TESObjectREFR>(acMessage.ServerId);
+    const auto* pBinding = m_world.try_get<ObjectComponent>(*entity);
+    const auto* pForm = m_world.try_get<FormIdComponent>(*entity);
+    if (!pBinding || !pForm || !pBinding->ConvergenceRevision.Accepts(acMessage.Revision))
+        return;
+
+    const uint32_t cFormId = pForm->Id;
+    auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(cFormId));
     if (!pObject || Cast<Actor>(pObject))
         return;
 
@@ -250,10 +254,12 @@ void InventoryService::OnInventorySnapshot(const NotifyInventorySnapshot& acMess
         else
             pObject->SetInventory(acMessage.CurrentInventory);
     }
-    constexpr size_t kMaxTrackedConvergenceRevisions = 2048;
-    if (m_lastConvergenceRevisions.size() >= kMaxTrackedConvergenceRevisions)
-        m_lastConvergenceRevisions.clear();
-    m_lastConvergenceRevisions[cRevKey] = acMessage.Revision;
+    if (!m_world.valid(*entity))
+        return;
+    auto* pBindingPost = m_world.try_get<ObjectComponent>(*entity);
+    const auto* pFormPost = m_world.try_get<FormIdComponent>(*entity);
+    if (pBindingPost && pFormPost && pFormPost->Id == cFormId && pBindingPost->Id == acMessage.ServerId)
+        pBindingPost->ConvergenceRevision.Record(acMessage.Revision);
 }
 
 void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEvent) noexcept

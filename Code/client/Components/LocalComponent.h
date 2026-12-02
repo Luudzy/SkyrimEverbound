@@ -6,6 +6,8 @@
 
 #include <Structs/ActionEvent.h>
 
+#include "InventorySnapshotRevision.h"
+
 struct LocalComponent
 {
     LocalComponent(uint32_t aId, uint32_t aOwnershipEpoch) noexcept
@@ -16,6 +18,7 @@ struct LocalComponent
 
     uint32_t Id;
     uint32_t OwnershipEpoch;
+    InventorySnapshotRevision ConvergenceRevision;
     ActionEvent CurrentAction;
     bool IsDead = false;
     bool IsWeaponDrawn = false;
