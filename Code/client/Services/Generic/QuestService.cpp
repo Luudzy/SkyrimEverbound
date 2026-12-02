@@ -126,17 +126,23 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
     if (apEvent->started && apEvent->failed)
         return BSTEventResult::kOk;
 
+    const uint64_t cSession = m_world.GetRunner().CaptureSession();
+
     if (!m_world.Get().GetPartyService().IsInParty())
     {
         if (apEvent->started)
         {
-            m_world.GetRunner().QueueForSession(
-                [this, alive = m_alive, formId = apEvent->formId]()
-                {
-                    if (!alive->load(std::memory_order_acquire))
-                        return;
-                    NotifyOverlayOfQuestUpdate(formId);
-                });
+            if (!m_world.GetRunner().QueueForSession(
+                    cSession,
+                    [this, alive = m_alive, formId = apEvent->formId]()
+                    {
+                        if (!alive->load(std::memory_order_acquire))
+                            return;
+                        NotifyOverlayOfQuestUpdate(formId);
+                    }))
+            {
+                spdlog::debug("QuestService: dropped solo overlay start notification for quest {:X} (session changed or queue full)", apEvent->formId);
+            }
         }
         return BSTEventResult::kOk;
     }
@@ -149,30 +155,34 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
             return BSTEventResult::kOk;
 
         const String questName = pQuest->fullName.value.AsAscii();
-        m_world.GetRunner().QueueForSession(
-            [this, alive = m_alive, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = pQuest->IsStopped(), type = pQuest->type, questName]()
-            {
-                if (!alive->load(std::memory_order_acquire))
-                    return;
-                GameId Id;
-                auto& modSys = m_world.GetModSystem();
-                if (modSys.GetServerModId(formId, Id))
+        if (!m_world.GetRunner().QueueForSession(
+                cSession,
+                [this, alive = m_alive, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = pQuest->IsStopped(), type = pQuest->type, questName]()
                 {
-                    if (type == TESQuest::Type::None || type == TESQuest::Type::Miscellaneous)
+                    if (!alive->load(std::memory_order_acquire))
+                        return;
+                    GameId Id;
+                    auto& modSys = m_world.GetModSystem();
+                    if (modSys.GetServerModId(formId, Id))
                     {
-                        spdlog::info(__FUNCTION__ ": queuing type none/misc quest gameId {:X} questStage {} questStatus {} questType {} formId {:X} name {}",
-                                     Id.LogFormat(), stageId, stopped ? RequestQuestUpdate::Stopped : RequestQuestUpdate::Started,
-                                     static_cast<std::underlying_type_t<TESQuest::Type>>(type), formId, questName);
-                    }
-                    RequestQuestUpdate update;
-                    update.Id = Id;
-                    update.Stage = stageId;
-                    update.Status = stopped ? RequestQuestUpdate::Stopped : RequestQuestUpdate::Started;
-                    update.ClientQuestType = static_cast<std::underlying_type_t<TESQuest::Type>>(type);
+                        if (type == TESQuest::Type::None || type == TESQuest::Type::Miscellaneous)
+                        {
+                            spdlog::info(__FUNCTION__ ": queuing type none/misc quest gameId {:X} questStage {} questStatus {} questType {} formId {:X} name {}",
+                                         Id.LogFormat(), stageId, stopped ? RequestQuestUpdate::Stopped : RequestQuestUpdate::Started,
+                                         static_cast<std::underlying_type_t<TESQuest::Type>>(type), formId, questName);
+                        }
+                        RequestQuestUpdate update;
+                        update.Id = Id;
+                        update.Stage = stageId;
+                        update.Status = stopped ? RequestQuestUpdate::Stopped : RequestQuestUpdate::Started;
+                        update.ClientQuestType = static_cast<std::underlying_type_t<TESQuest::Type>>(type);
 
-                    m_world.GetTransport().Send(update);
-                }
-            });
+                        m_world.GetTransport().Send(update);
+                    }
+                }))
+        {
+            spdlog::warn("QuestService: dropped quest start/stop update for {:X} (session changed or runner queue full)", pQuest->formID);
+        }
     }
 
     return BSTEventResult::kOk;
@@ -183,15 +193,21 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
     if (ScopedQuestOverride::IsOverriden())
         return BSTEventResult::kOk;
 
+    const uint64_t cSession = m_world.GetRunner().CaptureSession();
+
     if (!m_world.Get().GetPartyService().IsInParty())
     {
-        m_world.GetRunner().QueueForSession(
-            [this, alive = m_alive, formId = apEvent->formId]()
-            {
-                if (!alive->load(std::memory_order_acquire))
-                    return;
-                NotifyOverlayOfQuestUpdate(formId);
-            });
+        if (!m_world.GetRunner().QueueForSession(
+                cSession,
+                [this, alive = m_alive, formId = apEvent->formId]()
+                {
+                    if (!alive->load(std::memory_order_acquire))
+                        return;
+                    NotifyOverlayOfQuestUpdate(formId);
+                }))
+        {
+            spdlog::debug("QuestService: dropped solo overlay stage notification for quest {:X} (session changed or queue full)", apEvent->formId);
+        }
         return BSTEventResult::kOk;
     }
 
@@ -204,30 +220,34 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
             return BSTEventResult::kOk;
 
         const String questName = pQuest->fullName.value.AsAscii();
-        m_world.GetRunner().QueueForSession(
-            [this, alive = m_alive, formId = apEvent->formId, stageId = apEvent->stageId, type = pQuest->type, questName]()
-            {
-                if (!alive->load(std::memory_order_acquire))
-                    return;
-                GameId Id;
-                auto& modSys = m_world.GetModSystem();
-                if (modSys.GetServerModId(formId, Id))
+        if (!m_world.GetRunner().QueueForSession(
+                cSession,
+                [this, alive = m_alive, formId = apEvent->formId, stageId = apEvent->stageId, type = pQuest->type, questName]()
                 {
-                    if (type == TESQuest::Type::None || type == TESQuest::Type::Miscellaneous)
+                    if (!alive->load(std::memory_order_acquire))
+                        return;
+                    GameId Id;
+                    auto& modSys = m_world.GetModSystem();
+                    if (modSys.GetServerModId(formId, Id))
                     {
-                        spdlog::info(__FUNCTION__ ": queuing type none/misc quest gameId {:X} questStage {} questStatus {} questType {} formId {:X} name {}",
-                                     Id.LogFormat(), stageId, RequestQuestUpdate::StageUpdate,
-                                     static_cast<std::underlying_type_t<TESQuest::Type>>(type), formId, questName);
-                    }
-                    RequestQuestUpdate update;
-                    update.Id = Id;
-                    update.Stage = stageId;
-                    update.Status = RequestQuestUpdate::StageUpdate;
-                    update.ClientQuestType = static_cast<std::underlying_type_t<TESQuest::Type>>(type);
+                        if (type == TESQuest::Type::None || type == TESQuest::Type::Miscellaneous)
+                        {
+                            spdlog::info(__FUNCTION__ ": queuing type none/misc quest gameId {:X} questStage {} questStatus {} questType {} formId {:X} name {}",
+                                         Id.LogFormat(), stageId, RequestQuestUpdate::StageUpdate,
+                                         static_cast<std::underlying_type_t<TESQuest::Type>>(type), formId, questName);
+                        }
+                        RequestQuestUpdate update;
+                        update.Id = Id;
+                        update.Stage = stageId;
+                        update.Status = RequestQuestUpdate::StageUpdate;
+                        update.ClientQuestType = static_cast<std::underlying_type_t<TESQuest::Type>>(type);
 
-                    m_world.GetTransport().Send(update);
-                }
-            });
+                        m_world.GetTransport().Send(update);
+                    }
+                }))
+        {
+            spdlog::warn("QuestService: dropped quest stage update for {:X} stage {} (session changed or runner queue full)", apEvent->formId, apEvent->stageId);
+        }
     }
 
     return BSTEventResult::kOk;
@@ -235,24 +255,29 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
 
 BSTEventResult QuestService::OnEvent(const TESQuestStageItemDoneEvent* apEvent, const EventDispatcher<TESQuestStageItemDoneEvent>*)
 {
+    const uint64_t cSession = m_world.GetRunner().CaptureSession();
     // Sent once the fragment of one of the stage's log entries has run, usually from a script thread
-    m_world.GetRunner().QueueForSession(
-        [this, alive = m_alive, questFormId = apEvent->formId, stage = apEvent->stageId]()
-        {
-            if (!alive->load(std::memory_order_acquire))
-                return;
-            auto it = m_heldStages.find(questFormId);
-            if (it == m_heldStages.end())
-                return;
+    if (!m_world.GetRunner().QueueForSession(
+            cSession,
+            [this, alive = m_alive, questFormId = apEvent->formId, stage = apEvent->stageId]()
+            {
+                if (!alive->load(std::memory_order_acquire))
+                    return;
+                auto it = m_heldStages.find(questFormId);
+                if (it == m_heldStages.end())
+                    return;
 
-            Vector<uint16_t>& pendingItems = it.value().PendingItems;
-            auto itemIt = std::find(pendingItems.begin(), pendingItems.end(), stage);
-            if (itemIt == pendingItems.end())
-                return;
+                Vector<uint16_t>& pendingItems = it.value().PendingItems;
+                auto itemIt = std::find(pendingItems.begin(), pendingItems.end(), stage);
+                if (itemIt == pendingItems.end())
+                    return;
 
-            pendingItems.erase(itemIt);
-            spdlog::debug("Fragment of applied member quest stage {} for {:X} done, {} left", stage, questFormId, pendingItems.size());
-        });
+                pendingItems.erase(itemIt);
+                spdlog::debug("Fragment of applied member quest stage {} for {:X} done, {} left", stage, questFormId, pendingItems.size());
+            }))
+    {
+        spdlog::warn("QuestService: dropped fragment completion for {:X} stage {} (session changed or runner queue full)", apEvent->formId, apEvent->stageId);
+    }
 
     return BSTEventResult::kOk;
 }
