@@ -300,23 +300,48 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
         return;
     }
 
+    const uint32_t cFormId = pActor->formID;
     const float newHealth = pActor->GetActorValue(ActorValueInfo::kHealth) + acMessage.DeltaHealth;
     pActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, newHealth);
+
+    // Re-resolve after potentially reentrant ForceActorValue before touching Actor* or killing.
+    pActor = Cast<Actor>(TESForm::GetById(cFormId));
+    if (!pActor)
+        return;
 
     const float health = pActor->GetActorValue(ActorValueInfo::kHealth);
     if (!pActor->IsDead() && health <= 0.f)
     {
         ActorExtension* pExtension = pActor->GetExtension();
         // Players should never be killed
-        if (!pExtension->IsPlayer())
-            pActor->Kill();
-    }
+        if (!pExtension || pExtension->IsPlayer())
+            return;
 
-    // TODO(cosideci): find fix for player health sync so this can be used again
-    /*
-    if (pActor->GetExtension()->IsRemotePlayer())
-        World::Get().GetOverlayService().SetPlayerHealthPercentage(pActor->formID);
-    */
+        if (pExtension->IsRemote())
+        {
+            uint32_t epoch = 0;
+            auto view = m_world.view<RemoteComponent>();
+            for (const auto entity : view)
+            {
+                const auto& remote = view.get<RemoteComponent>(entity);
+                if (remote.Id == acMessage.Id)
+                {
+                    epoch = remote.OwnershipEpoch;
+                    break;
+                }
+            }
+            if (epoch != 0)
+            {
+                m_world.GetActorBindings().ExecuteRemoteDeathState(
+                    acMessage.Id, epoch, true, [](Actor* apActor) { apActor->Kill(); });
+                return;
+            }
+        }
+
+        const uint32_t cGen = m_world.GetActorBindings().GetGeneration(acMessage.Id);
+        Lifecycle::NativeScope scope(Lifecycle::Operation::Kill, acMessage.Id, cFormId, Lifecycle::kUnknown, cGen);
+        pActor->Kill();
+    }
 }
 
 void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMessage) const noexcept

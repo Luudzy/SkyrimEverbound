@@ -2,6 +2,7 @@
 
 #include "ActorBindingSync.h"
 #include <ActorBindings.h>
+#include <LifecycleRecorder.h>
 #include <Components/FormIdComponent.h>
 #include <Components/LocalComponent.h>
 #include <Components/RemoteComponent.h>
@@ -38,6 +39,28 @@ public:
      */
     ActorBindings::Verdict ExecuteRemoteDeathState(
         uint32_t aServerId, uint32_t aExpectedEpoch, bool aIsDead, const std::function<void(Actor*)>& acNativeOp) noexcept;
+
+    /**
+     * @brief Validates session, entity, optional expected epoch (when non-zero), binding generation, fresh native
+     * Actor* resolution, and operation readiness before invoking a bounded remote native operation, then revalidates
+     * the ticket after the potentially reentrant call.
+     */
+    ActorBindings::Verdict ExecuteRemoteOperation(
+        uint32_t aServerId, uint32_t aExpectedEpoch, ActorBindings::Operation aBindingOp, Lifecycle::Operation aLifeOp,
+        const std::function<void(Actor*)>& acNativeOp) noexcept;
+
+    /**
+     * @brief Validates both rider and mount bindings, native readiness (EVB-ENG-06 CheckRemoteMountReadiness),
+     * and fresh Actor* references before invoking a remote mount package, then revalidates both tickets post-call.
+     */
+    ActorBindings::Verdict ExecuteRemoteMount(
+        uint32_t aRiderServerId, uint32_t aMountServerId,
+        const std::function<void(Actor*, Actor*)>& acNativeOp) noexcept;
+
+    /**
+     * @brief Returns true when aServerId is still bound with the given binding generation and epoch.
+     */
+    [[nodiscard]] bool IsBindingCurrent(uint32_t aServerId, uint32_t aExpectedEpoch, uint32_t aGeneration) const noexcept;
 
 private:
     void OnSessionReset(const ConnectedEvent&) noexcept;
