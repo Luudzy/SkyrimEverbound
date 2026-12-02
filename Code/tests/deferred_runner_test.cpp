@@ -3,6 +3,7 @@
 #include <catch2/catch.hpp>
 
 #include <DeferredTaskQueue.h>
+#include "../client/EngineBridge/EquipmentDispatchState.h"
 
 #include <atomic>
 #include <latch>
@@ -283,4 +284,60 @@ TEST_CASE("DeferredTaskQueue accounts for cancelled captures until their destruc
     CHECK_FALSE(acceptedDuringDestruction);
     CHECK(queue.PendingSize() == 0);
     CHECK(queue.Enqueue([]() {}));
+}
+
+
+TEST_CASE("DeferredTaskQueue rejects a producer's old session before checking capacity", "[runner.queue]")
+{
+    DeferredTaskQueue queue(1);
+    std::latch captured(1);
+    std::latch submit(1);
+    bool accepted = true;
+    int executed = 0;
+    std::jthread oldProducer([&]() {
+        const uint64_t cOldSession = queue.GetSessionGeneration();
+        captured.count_down();
+        submit.wait();
+        accepted = queue.EnqueueForSession(cOldSession, [&]() { executed += 100; });
+    });
+    captured.wait();
+
+    const uint64_t cNewSession = queue.CancelSession();
+    const bool validAccepted = queue.EnqueueForSession(cNewSession, [&]() { ++executed; });
+    submit.count_down();
+    oldProducer.join();
+
+    CHECK(validAccepted);
+    CHECK_FALSE(accepted);
+    CHECK(queue.DroppedOverflow() == 0);
+    CHECK(queue.Drain().Executed == 1);
+    CHECK(executed == 1);
+}
+
+TEST_CASE("Equipment dispatch releases reservations when deferred callbacks are discarded", "[runner.queue]")
+{
+    auto state = std::make_shared<EngineBridge::EquipmentDispatchState>();
+    DeferredTaskQueue queue(1);
+    const auto enqueue = [&]() {
+        auto slot = EngineBridge::EquipmentDispatchState::TryReserve(state, 1);
+        if (!slot)
+            return false;
+        return queue.EnqueueForSession(queue.GetSessionGeneration(), [slot = std::move(slot)] {});
+    };
+
+    REQUIRE(enqueue());
+    CHECK_FALSE(enqueue());
+    queue.CancelSession();
+
+    REQUIRE(queue.Enqueue([] {}));
+    CHECK_FALSE(enqueue()); // A rejected queue submission must release its equipment slot.
+    CHECK(queue.Drain().Executed == 1);
+    REQUIRE(enqueue());
+    CHECK(queue.Drain().Executed == 1);
+    REQUIRE(enqueue());
+
+    state->Close();
+    CHECK_FALSE(state->IsAlive());
+    queue.Shutdown();
+    CHECK(EngineBridge::EquipmentDispatchState::TryReserve(state, 1));
 }

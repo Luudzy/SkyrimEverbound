@@ -5,6 +5,7 @@
 #include <Events/EquipmentChangeEvent.h>
 
 #include "EquipmentOwnership.h"
+#include "EquipmentDispatchState.h"
 
 struct World;
 
@@ -42,8 +43,7 @@ private:
 
     World& m_world;
     EquipmentOwnership m_ownership;
-    std::shared_ptr<std::atomic<bool>> m_alive;
-    std::atomic<uint32_t> m_queued{0};
+    std::shared_ptr<EquipmentDispatchState> m_state;
     std::atomic_flag m_full = ATOMIC_FLAG_INIT;
     std::atomic_flag m_stale = ATOMIC_FLAG_INIT;
     std::atomic_flag m_accepted = ATOMIC_FLAG_INIT;

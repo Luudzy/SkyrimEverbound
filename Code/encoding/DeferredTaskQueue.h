@@ -42,13 +42,25 @@ struct DeferredTaskQueue
 
     bool Enqueue(std::function<void()> aFunctor, const bool aSessionScoped = false) noexcept
     {
+        return EnqueueWithSession(aSessionScoped ? GetSessionGeneration() : 0, std::move(aFunctor));
+    }
+
+    bool EnqueueForSession(uint64_t aSession, std::function<void()> aFunctor) noexcept
+    {
+        return aSession != 0 && EnqueueWithSession(aSession, std::move(aFunctor));
+    }
+
+private:
+    bool EnqueueWithSession(uint64_t aSession, std::function<void()> aFunctor) noexcept
+    {
         if (!aFunctor)
             return false;
 
         std::function<void()> rejected;
         {
             const std::lock_guard lock(m_mutex);
-            if (m_closed.load(std::memory_order_acquire))
+            if (m_closed.load(std::memory_order_acquire) ||
+                (aSession != 0 && aSession != m_sessionGeneration.load(std::memory_order_acquire)))
             {
                 rejected = std::move(aFunctor);
             }
@@ -59,8 +71,7 @@ struct DeferredTaskQueue
             }
             else
             {
-                const uint64_t cSession = m_sessionGeneration.load(std::memory_order_acquire);
-                m_tasks.push_back(Task{cSession, aSessionScoped, Clock::now(), std::move(aFunctor)});
+                m_tasks.push_back(Task{aSession, aSession != 0, Clock::now(), std::move(aFunctor)});
                 const size_t cDepth = m_pending.fetch_add(1, std::memory_order_relaxed) + 1;
                 m_peakPending.store(std::max(cDepth, m_peakPending.load(std::memory_order_relaxed)), std::memory_order_relaxed);
                 return true;
@@ -71,6 +82,7 @@ struct DeferredTaskQueue
         return false;
     }
 
+public:
     uint64_t CancelSession() noexcept
     {
         std::deque<Task> discarded;
