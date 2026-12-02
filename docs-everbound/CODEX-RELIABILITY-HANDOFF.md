@@ -136,6 +136,16 @@ A 60-second run with 8 clients and 128 actors added 30 transport samples in `tes
 
 From `testlab`, `./.venv/Scripts/python.exe -m pytest -q tests/test_server_soak.py tests/test_replication_broadcast.py tests/test_movement_order.py` passed all 14 cases in 110.92 s. Coverage includes peer telemetry on object registration and cleanup, compressed multi-recipient chat, and capture-tick ordering after A-to-B-to-A ownership transfer.
 
+## Independent review of ESLoader exclusion
+
+The remotely published `13661572a910c427c3fd3337c8fd9fb8fb48d98f` was integrated into the isolated branch at `4baffff3`. The commit guards the null collection case in `ESLoader_Tests`. A non-null empty collection still passes those guards.
+
+- `xmake build -j 6 ESLoader_Tests` passed. The executable SHA-256 was `5ed20bcfbf2a129e07b7b5ef5cbaddbfce30d12b5a1495f6da1a34e9c4a6cf43`. Local logs are under `testlab/runs/esloader-disposition-13661572`.
+- With no `Data` directory, the full suite returned 1 with eight normal assertion failures. With a comment-only `Data/loadorder.txt`, `ESLoaderTest.BuildRecordCollection` passed because `ESLoader.cpp:47` returns an empty non-null collection while `LoadFiles()` is disabled.
+- With the same fixture, `--gtest_filter=ESLoaderTest.GetContainerPersonalChest` showed a zero-sized `m_objects` vector followed by Google Test catching SEH `0xC0000005`, then returned 1. In `ESLoaderTest.cpp:79–81`, `EXPECT_EQ` permits execution to continue into indexing element zero. Change the size assertion to `ASSERT_EQ` before indexing and require `HasAnyRecords()` in the collection test when testing actual loading. Keep the known-fail disposition until the populated record queries work.
+
+The isolated `xmake build -j 8 SkyrimTogetherClient` passed at `4baffff3` with generated BuildInfo `v1.8.4-143-g4baffff3`. The client library SHA-256 is `38e92cdbf73e3c989db0cc23d67cae36ff0763219861530e8d163ee44ebf9a44`. The build verifies the new compile-time assertions. Allocation and Engine Fixes chaining still need runtime evidence.
+
 ## Follow-up
 
 1. Audit critical overflow paths in RunnerService. Trigger currently discards its admission result, and QuestService has three unchecked QueueForSession calls. EquipmentDispatch handles rejection by logging it. A generation stamped at admission cannot identify work captured before a disconnect and submitted after the generation advanced. Extend producer-side session identity beyond the equipment wrapper and define operation-specific recovery for critical overflow. Coordinate native and quest-specific changes. Preserve Protagonist Mode.
