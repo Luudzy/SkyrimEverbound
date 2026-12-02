@@ -805,6 +805,21 @@ public:
                 }
             }
 
+            if (m_mode == "inv-origin-burst" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                EnterInteriorCellRequest enter{};
+                enter.CellId = {0, 0x9644u};
+                SendMsg(enter);
+                for (const uint32_t cookie : {791u, 792u})
+                {
+                    auto request = MakeNpcAssignRequest(cookie, 0x55030u + cookie - 791u, 0x6789u);
+                    request.WorldSpaceId = {};
+                    request.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
+                    SendMsg(request);
+                }
+            }
+
             if ((m_mode == "inv-origin-converge" || m_mode == "inv-handoff-owner" || m_mode == "inv-handoff-receiver") &&
                 pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
@@ -1542,6 +1557,31 @@ public:
                     SendMsg(req);
                 }
             }
+            else if (m_mode == "inv-origin-burst")
+            {
+                if (pResp->Cookie == 792 && m_assignResponses.size() == 2 &&
+                    m_assignResponses.front().owner && pResp->Owner)
+                {
+                    // The same session sends both ordinary removals in reliable order before any recovery delay.
+                    const auto& first = m_assignResponses.front();
+                    SendInvDelta(first.serverId, first.ownershipEpoch, -9, 891);
+                    SendInvDelta(pResp->ServerId, pResp->OwnershipEpoch, -9, 892);
+                    for (const uint32_t cookie : {793u, 794u})
+                    {
+                        auto request = MakeNpcAssignRequest(cookie, 0x55030u + cookie - 793u, 0x6789u);
+                        request.WorldSpaceId = {};
+                        SendMsg(request);
+                    }
+                }
+                if (pResp->Cookie == 793 || pResp->Cookie == 794)
+                {
+                    std::cout << "[client] INV_BURST_CANONICAL: Cookie=" << pResp->Cookie
+                              << " ServerId=" << pResp->ServerId << " Gold=" << SumGold(pResp->CurrentInventory)
+                              << '\n' << std::flush;
+                    if (pResp->Cookie == 794)
+                        m_actionTime = std::chrono::steady_clock::now();
+                }
+            }
             else if (m_mode == "inv-origin-converge" && pResp->Cookie == 791)
             {
                 // Phase 0: request -9 against 5 gold (clamped to -5, canonical = 0) -> server pushes Cookie=0 convergence snapshot.
@@ -1684,6 +1724,15 @@ public:
             const auto pAnim = CastUnique<NotifyScriptAnimation>(std::move(pMessage));
             std::cout << "[client] OBJ_ANIM: FormId=" << std::hex << pAnim->FormID << std::dec
                       << " Event=" << pAnim->EventName << '\n' << std::flush;
+            return;
+        }
+
+        if (opcode == kNotifyInventorySnapshot && m_mode == "inv-origin-burst")
+        {
+            const auto pSnap = CastUnique<NotifyInventorySnapshot>(std::move(pMessage));
+            std::cout << "[client] INV_BURST_SNAPSHOT: Cookie=" << pSnap->Cookie
+                      << " ServerId=" << pSnap->ServerId << " Epoch=" << pSnap->OwnershipEpoch
+                      << " Gold=" << SumGold(pSnap->CurrentInventory) << '\n' << std::flush;
             return;
         }
 
@@ -2206,6 +2255,13 @@ int main(int argc, char** argv)
                 client.Close();
                 break;
             }
+        }
+
+        if (mode == "inv-origin-burst" && client.m_assignResponses.size() == 4 &&
+            now - client.m_actionTime >= std::chrono::milliseconds(2200))
+        {
+            client.Close();
+            break;
         }
 
         if (mode == "inv-origin-converge" && !client.m_assignResponses.empty())

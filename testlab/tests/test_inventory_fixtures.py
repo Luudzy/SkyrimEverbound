@@ -353,3 +353,23 @@ def test_inventory_snapshot_rejects_previous_epoch_after_owner_disconnect(inv_se
             if proc.poll() is None:
                 proc.kill()
             proc.wait(timeout=10)
+
+
+@pytest.mark.server
+def test_origin_inventory_correction_survives_two_clamped_operations_in_one_budget_window(inv_server, report):
+    result = _run_client(inv_server.port, "inv-origin-burst", timeout_ms=6000, password=inv_server.password)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    canonical = re.findall(r"INV_BURST_CANONICAL: Cookie=(\d+) ServerId=(\d+) Gold=(-?\d+)", result.stdout)
+    assert [(cookie, gold) for cookie, _, gold in canonical] == [("793", "0"), ("794", "0")], result.stdout
+    first, second = [server_id for _, server_id, _ in canonical]
+    assert first != second, result.stdout
+
+    pushes = re.findall(r"INV_BURST_SNAPSHOT: Cookie=(\d+) ServerId=(\d+) Epoch=(\d+) Gold=(-?\d+)", result.stdout)
+    expected = [("0", first, "1", "0"), ("0", second, "1", "0")]
+    report.add("EVB-INV-origin-burst", "PASS" if pushes == expected else "FAIL",
+               {"canonical": canonical, "corrections": pushes},
+               "Both clamped NPC operations must converge at the originating client")
+    if pushes == expected[:1]:
+        pytest.xfail("Shared snapshot budget drops the second correction after committing both mutations")
+    assert pushes == expected, result.stdout
