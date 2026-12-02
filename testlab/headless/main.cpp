@@ -2,7 +2,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -206,9 +208,28 @@ public:
         m_profileTrace.emplace_back(aTick, aCounter);
     }
 
+    struct ProfileOwnershipSample
+    {
+        uint32_t actorId;
+        uint32_t epoch;
+        int64_t counter;
+        uint32_t ownerId = 0;
+    };
+
+    void ReleaseProfileActors()
+    {
+        m_profileReleased = true;
+        for (const auto& actor : m_assignResponses)
+        {
+            const int64_t cCounter = ReadProfileCounter();
+            ReleaseMovementActor(actor.serverId, actor.ownershipEpoch);
+            m_profileReleases.push_back({actor.serverId, actor.ownershipEpoch, cCounter});
+        }
+    }
+
     void SendProfileMovement()
     {
-        if (!GetClock().IsSynchronized())
+        if (m_profileReleased || !GetClock().IsSynchronized())
             return;
         ClientReferencesMoveRequest request;
         request.Tick = GetClock().GetCurrentTick();
@@ -220,7 +241,7 @@ public:
             request.OwnershipEpochs[actor.serverId] = actor.ownershipEpoch;
         }
         const int64_t cCounter = ReadProfileCounter();
-        if (SendMsg(request, kUnreliableNoNagle))
+        if (SendMsg(request, kUnreliableNoNagle) && m_mode == "replication-source")
             RecordProfileBatch(request.Tick, cCounter);
     }
 
@@ -484,12 +505,45 @@ public:
         }
 
         const auto opcode = pMessage->GetOpcode();
-        if (opcode == kServerReferencesMoveRequest && m_mode == "replication-observer")
+        if (opcode == kNotifyOwnershipTransfer && !m_profileReleaseFile.empty())
+        {
+            const int64_t cCounter = ReadProfileCounter();
+            const auto pGrant = CastUnique<NotifyOwnershipTransfer>(std::move(pMessage));
+            if (m_profileGrants.size() >= static_cast<size_t>(m_claimId))
+            {
+                m_profileTraceOverflow = true;
+                return;
+            }
+            m_profileGrants.push_back({pGrant->ServerId, pGrant->OwnershipEpoch, cCounter, pGrant->OwnerPlayerId});
+            if (pGrant->OwnerPlayerId == m_profilePlayerId)
+            {
+                m_assignResponses.push_back({pGrant->ServerId, pGrant->ServerId, pGrant->OwnershipEpoch, true});
+                m_profileGrantedThisUpdate = true;
+            }
+            return;
+        }
+
+        if (opcode == kServerReferencesMoveRequest && (m_mode == "replication-observer" || m_profileReleased))
         {
             const int64_t cDecodedAt = ReadProfileCounter();
             const auto pSnapshot = CastUnique<ServerReferencesMoveRequest>(std::move(pMessage));
-            if (pSnapshot->Updates.size() == static_cast<size_t>(m_claimId))
+            if (!m_profileReleased && pSnapshot->Updates.size() == static_cast<size_t>(m_claimId))
                 RecordProfileBatch(pSnapshot->Tick, cDecodedAt);
+            if (!m_profileReleaseFile.empty())
+            {
+                for (const auto& [id, epoch] : pSnapshot->OwnershipEpochs)
+                {
+                    // The profile registers new actors at epoch one, then asks for one transfer per actor.
+                    if (epoch <= 1)
+                        continue;
+                    if (m_profileFirstMoves.size() == kProfileTraceCapacity)
+                    {
+                        m_profileTraceOverflow = true;
+                        break;
+                    }
+                    m_profileFirstMoves.try_emplace(std::make_pair(id, epoch), cDecodedAt);
+                }
+            }
             if (!m_profileReady)
             {
                 for (const auto& [id, movement] : pSnapshot->Updates)
@@ -561,6 +615,7 @@ public:
                 EnterInteriorCellRequest enter{};
                 enter.CellId = {0, 0x9644u};
                 SendMsg(enter);
+                m_profilePlayerId = pResp->PlayerId;
                 if (m_mode == "replication-source")
                 {
                     for (uint32_t index = 0; index < static_cast<uint32_t>(m_claimId); ++index)
@@ -2114,6 +2169,13 @@ public:
     bool m_receivedShutdown{false};
     bool m_profileReady{false};
     bool m_profileTraceOverflow{false};
+    bool m_profileReleased{false};
+    bool m_profileGrantedThisUpdate{false};
+    uint32_t m_profilePlayerId{0};
+    std::filesystem::path m_profileReleaseFile;
+    std::vector<ProfileOwnershipSample> m_profileReleases;
+    std::vector<ProfileOwnershipSample> m_profileGrants;
+    std::map<std::pair<uint32_t, uint32_t>, int64_t> m_profileFirstMoves;
     std::vector<std::pair<uint64_t, int64_t>> m_profileTrace;
     std::unordered_set<uint32_t> m_profileSeen;
     bool m_gotAuthResponse{false};
@@ -2180,6 +2242,7 @@ int main(int argc, char** argv)
     long long claimId = -1;
     unsigned long long opId = 0;
     size_t forgeOffset = 0;
+    std::filesystem::path profileReleaseFile;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -2190,6 +2253,7 @@ int main(int argc, char** argv)
         else if (arg == "--mode" && i + 1 < argc) mode = argv[++i];
         else if (arg == "--claim-id" && i + 1 < argc) claimId = std::stoll(argv[++i]);
         else if (arg == "--op-id" && i + 1 < argc) opId = std::stoull(argv[++i]);
+        else if (arg == "--profile-release-file" && i + 1 < argc) profileReleaseFile = argv[++i];
         else if (arg == "--forge-offset" && i + 1 < argc) forgeOffset = std::stoul(argv[++i]);
         else if (arg == "--timeout-ms" && i + 1 < argc) timeoutMs = std::stoi(argv[++i]);
     }
@@ -2215,6 +2279,8 @@ int main(int argc, char** argv)
     client.m_forgeOffset = forgeOffset;
     client.m_claimId = claimId;
     client.m_dupOpId = opId;
+    if (cReplicationProfile)
+        client.m_profileReleaseFile = std::move(profileReleaseFile);
     if (!client.ConnectByIp(endpoint))
     {
         std::cerr << "[client] ConnectByIp failed for " << endpoint << "\n";
@@ -2228,6 +2294,12 @@ int main(int argc, char** argv)
     while (true)
     {
         client.Update();
+        if (client.m_profileGrantedThisUpdate)
+        {
+            client.m_profileGrantedThisUpdate = false;
+            client.SendProfileMovement();
+            nextMovement = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
 
         const auto now = std::chrono::steady_clock::now();
@@ -2242,9 +2314,15 @@ int main(int argc, char** argv)
             break;
         }
 
-        if (mode == "replication-source" && client.m_profileReady && now >= nextMovement)
+        if (cReplicationProfile && client.m_profileReady && !client.m_profileReleased &&
+            !client.m_assignResponses.empty() && now >= nextMovement)
         {
-            client.SendProfileMovement();
+            std::error_code error;
+            if (mode == "replication-source" && !client.m_profileReleaseFile.empty() &&
+                std::filesystem::exists(client.m_profileReleaseFile, error))
+                client.ReleaseProfileActors();
+            else
+                client.SendProfileMovement();
             nextMovement = now + std::chrono::milliseconds(100);
         }
 
@@ -2467,6 +2545,13 @@ int main(int argc, char** argv)
             std::cerr << "[client] replication profile trace reached capacity\n";
         for (const auto& [tick, counter] : client.m_profileTrace)
             std::cout << "[client] PROFILE_BATCH tick=" << tick << " counter=" << counter << '\n';
+        for (const auto& sample : client.m_profileReleases)
+            std::cout << "[client] PROFILE_RELEASE actor=" << sample.actorId << " epoch=" << sample.epoch << " counter=" << sample.counter << '\n';
+        for (const auto& sample : client.m_profileGrants)
+            std::cout << "[client] PROFILE_GRANT actor=" << sample.actorId << " epoch=" << sample.epoch << " owner=" << sample.ownerId
+                      << " counter=" << sample.counter << '\n';
+        for (const auto& [identity, counter] : client.m_profileFirstMoves)
+            std::cout << "[client] PROFILE_RESUMED actor=" << identity.first << " epoch=" << identity.second << " counter=" << counter << '\n';
         return client.m_profileReady && client.m_receivedShutdown && !client.m_profileTraceOverflow ? 0 : 1;
     }
 

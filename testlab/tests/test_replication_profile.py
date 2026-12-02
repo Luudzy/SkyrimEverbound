@@ -2,7 +2,7 @@
 
 import pytest
 
-from scripts.replication_profile import relay_latency
+from scripts.replication_profile import handoff_latency, relay_latency
 
 
 def write_batches(path, batches):
@@ -42,3 +42,50 @@ def test_relay_latency_rejects_negative_elapsed_time(tmp_path):
 
     with pytest.raises(RuntimeError, match="invalid source-to-relay measurements"):
         relay_latency(source, [observer], frequency=1000, start=1000, seconds=1)
+
+
+@pytest.mark.parametrize("failure", ["", "missing movement", "different successor"])
+def test_handoff_latency_requires_every_observer_and_correct_successor(tmp_path, failure):
+    grant_records = "PROFILE_GRANT actor=17 epoch=2 owner=21 counter=1010\n" \
+                    "PROFILE_GRANT actor=18 epoch=2 owner=31 counter=1110\n"
+    source = tmp_path / "source.log"
+    first = tmp_path / "first.log"
+    second = tmp_path / "second.log"
+    source.write_text(
+        "AuthenticationResponse: Type=kAccepted PlayerId=11\n" + grant_records
+        + "PROFILE_RELEASE actor=17 epoch=1 counter=1000\n"
+        + "PROFILE_RELEASE actor=18 epoch=1 counter=1100\n"
+        + "PROFILE_RESUMED actor=17 epoch=2 counter=1035\n"
+        + "PROFILE_RESUMED actor=18 epoch=2 counter=1120\n",
+        encoding="utf-8",
+    )
+    first.write_text(
+        "AuthenticationResponse: Type=kAccepted PlayerId=21\n" + grant_records
+        + "PROFILE_RESUMED actor=18 epoch=2 counter=1125\n",
+        encoding="utf-8",
+    )
+    second.write_text(
+        "AuthenticationResponse: Type=kAccepted PlayerId=31\n" + grant_records
+        + ("" if failure == "missing movement" else "PROFILE_RESUMED actor=17 epoch=2 counter=1040\n"),
+        encoding="utf-8",
+    )
+    if failure == "different successor":
+        data = second.read_text(encoding="utf-8")
+        second.write_text(data.replace("owner=21", "owner=31"), encoding="utf-8")
+
+    errors = {
+        "missing movement": "missing or unexpected resumed movement",
+        "different successor": "peers disagree about the new owner",
+    }
+    if failure:
+        with pytest.raises(RuntimeError, match=errors[failure]):
+            handoff_latency([first, second, source], actor_count=2, frequency=1000)
+        return
+
+    result = handoff_latency([first, second, source], actor_count=2, frequency=1000)
+    assert result["successors"] == 2
+    assert result["observers_per_actor"] == 2
+    assert result["release_to_grant"]["p95_ms"] == 10
+    assert result["release_to_observer_movement"]["median_ms"] == 30
+    assert result["release_to_observer_movement"]["p95_ms"] == 40
+    assert result["all_observers_resumed_ms"] == 125
