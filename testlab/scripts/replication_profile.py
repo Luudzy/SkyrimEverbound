@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+from contextlib import ExitStack
 import json
 import math
 from pathlib import Path
@@ -16,9 +17,20 @@ TESTLAB_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTLAB_ROOT))
 
 from lab.monitor import ResourceMonitor  # noqa: E402
+from lab.netsim import ChannelConfig  # noqa: E402
+from lab.udp_faults import LoopbackDatagrams  # noqa: E402
 from lab.server import DedicatedServer  # noqa: E402
 from scripts.server_soak import HEADLESS, _client_cmd, sample_replication_stats  # noqa: E402
 
+
+DATAGRAM_FAULTS = ChannelConfig(
+    latency_ms=30,
+    jitter_ms=15,
+    loss=0.04,
+    duplicate=0.03,
+    reorder=0.10,
+    reorder_extra_ms=90,
+)
 
 PROFILE_BATCH = re.compile(r"\[client\] PROFILE_BATCH tick=(\d+) counter=(\d+)")
 
@@ -171,17 +183,23 @@ def wait_for_clients(clients, markers) -> None:
     raise TimeoutError(f"profile client markers missing: {[out[-750:] for out in outputs]}")
 
 
-def run_profile(client_count: int, actor_count: int, seconds: int, out: Path, ownership_handoff: bool = False) -> dict:
+def run_profile(client_count: int, actor_count: int, seconds: int, out: Path,
+                ownership_handoff: bool = False, fault_seed: int | None = None) -> dict:
     if not HEADLESS.is_file():
         raise FileNotFoundError("Build the matching TestLab headless client")
     frequency = read_counter(ctypes.windll.kernel32.QueryPerformanceFrequency)
     clients = []
     peers_at_samples = []
     release_file = f"release-{uuid4().hex}" if ownership_handoff else None
-    with DedicatedServer(out / "server") as server:
+    with DedicatedServer(out / "server") as server, ExitStack() as resources:
+        relay = None
+        if fault_seed is not None:
+            relay = resources.enter_context(LoopbackDatagrams(server.port, client_count, fault_seed, DATAGRAM_FAULTS))
         def start(mode: str) -> None:
-            path = out / f"client-{len(clients)}.log"
-            command = _client_cmd(server.port, server.password, mode, (seconds + 35) * 1000)
+            index = len(clients)
+            path = out / f"client-{index}.log"
+            port = relay.links[index].port if relay else server.port
+            command = _client_cmd(port, server.password, mode, (seconds + 35) * 1000)
             command.extend(("--claim-id", str(actor_count)))
             if release_file:
                 command.extend(("--profile-release-file", release_file))
@@ -254,6 +272,13 @@ def run_profile(client_count: int, actor_count: int, seconds: int, out: Path, ow
     if release_file:
         result["ownership_handoff"] = handoff_latency(logs, actor_count, frequency)
         result["ownership_handoff"]["transport_after"] = handoff_peers
+    if relay:
+        faults = relay.summary()
+        directions = [direction for link in faults["links"] for direction in link.values()]
+        for field in ("dropped_loss", "duplicates_forwarded", "overtaken"):
+            if not any(direction[field] for direction in directions):
+                raise RuntimeError(f"fault profile did not observe any {field} events")
+        result["datagram_faults"] = faults
     (out / "replication_profile.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
 
@@ -265,10 +290,11 @@ def main() -> None:
     parser.add_argument("--seconds", type=int, default=8)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--ownership-handoff", action="store_true", help="Relinquish all actors after the steady window.")
+    parser.add_argument("--fault-seed", type=int, help="Apply seeded loss, duplication, jitter and reordering to loopback UDP.")
     args = parser.parse_args()
     if not 1 <= args.actors <= 128 or not 4 <= args.seconds <= 300 or args.seconds % 2:
         parser.error("use 1–128 actors and an even measurement duration of 4–300 seconds")
-    result = run_profile(args.clients, args.actors, args.seconds, args.out.resolve(), args.ownership_handoff)
+    result = run_profile(args.clients, args.actors, args.seconds, args.out.resolve(), args.ownership_handoff, args.fault_seed)
     print(json.dumps(result, indent=2))
 
 

@@ -1,8 +1,10 @@
-"""Validate the source-to-relay measurement independently of live transport."""
+"""Check the replication profile oracle and the seeded loopback fault path."""
 
 import pytest
 
-from scripts.replication_profile import handoff_latency, relay_latency
+from lab.netsim import ChannelConfig
+from lab.udp_faults import Direction
+from scripts.replication_profile import HEADLESS, handoff_latency, relay_latency, run_profile
 
 
 def write_batches(path, batches):
@@ -89,3 +91,40 @@ def test_handoff_latency_requires_every_observer_and_correct_successor(tmp_path,
     assert result["release_to_observer_movement"]["median_ms"] == 30
     assert result["release_to_observer_movement"]["p95_ms"] == 40
     assert result["all_observers_resumed_ms"] == 125
+
+
+def test_datagram_faults_distinguish_overtaking_from_duplicate_forwarding():
+    config = ChannelConfig(latency_ms=10, jitter_ms=3, loss=0.5, duplicate=0.5, reorder=0.5, reorder_extra_ms=30)
+    direction = Direction(seed=0, config=config)
+    forwarded = []
+
+    class Socket:
+        def sendto(self, payload, address):
+            forwarded.append((payload, address))
+
+    destination = ("127.0.0.1", 23456)
+    direction.send(0, b"delayed")
+    direction.send(1, b"duplicated")
+    direction.send(2, b"lost")
+    direction.forward(10, Socket(), destination)
+    assert forwarded == [(b"duplicated", destination)]
+    direction.forward(11, Socket(), destination)
+    direction.forward(50, Socket(), destination)
+    assert forwarded == [(b"duplicated", destination), (b"duplicated", destination), (b"delayed", destination)]
+
+    stats = direction.summary()
+    assert stats["dropped_loss"] == stats["duplicates_forwarded"] == stats["overtaken"] == 1
+    assert stats["in_flight"] == 0
+
+
+@pytest.mark.server
+def test_two_clients_resume_movement_after_handoff_with_seeded_datagram_faults(env, run_dir):
+    if not env.server_exe or not HEADLESS.is_file():
+        pytest.skip("BLOCKED: server and headless builds are required")
+
+    result = run_profile(2, 4, 6, run_dir / "replication-faults", ownership_handoff=True, fault_seed=377)
+    handoff = result["ownership_handoff"]
+    assert handoff["actors"] == 4
+    assert handoff["successors"] == handoff["observers_per_actor"] == 1
+    assert result["datagram_faults"]["seed"] == 377
+    assert len(result["datagram_faults"]["links"]) == 2
