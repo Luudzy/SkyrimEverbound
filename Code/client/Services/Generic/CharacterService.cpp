@@ -42,6 +42,7 @@
 #include <Structs/ActionEvent.h>
 #include <Messages/AssignCharacterRequest.h>
 #include <OwnershipEpoch.h>
+#include <ActorNativeGuard.h>
 #include <QuestEntityRegistry.h>
 #include <Messages/AssignCharacterResponse.h>
 #include <Messages/ServerReferencesMoveRequest.h>
@@ -1205,6 +1206,18 @@ void CharacterService::OnNotifyMount(const NotifyMount& acMessage) const noexcep
     if (!pMount)
         return;
 
+    const auto cMountReadiness = ActorNativeGuard::CheckRemoteMountReadiness(
+        pRider->IsDead(), pMount->IsDead(), pRider->GetNiNode() != nullptr, pMount->GetNiNode() != nullptr,
+        pRider->actorState.GetSitSleepState(), pRider->actorState.GetKnockState());
+    if (cMountReadiness != ActorNativeGuard::MountReadiness::Ready)
+    {
+        spdlog::debug(
+            "Deferred/skipped remote mount for rider {:X} onto mount {:X}: readiness={} sit={} knock={}",
+            acMessage.RiderId, acMessage.MountId, static_cast<uint32_t>(cMountReadiness),
+            pRider->actorState.GetSitSleepState(), pRider->actorState.GetKnockState());
+        return;
+    }
+
     pRider->InitiateMountPackage(pMount);
 }
 
@@ -2266,10 +2279,12 @@ void CharacterService::RunSpawnUpdates() const noexcept
             const TES* pTES = TES::Get();
             const auto playerCoords = GridCellCoords(pTES->centerGridX, pTES->centerGridY);
 
-            // TODO(cosideci): IsDragon probably shouldn't be straight up false here.
-            if (GridCellCoords::IsCellInGridCell(characterCoords, playerCoords, false))
+            auto* pCachedActor = Cast<Actor>(TESForm::GetById(remoteComponent.CachedRefId));
+            const bool cUseDragonGrid = pCachedActor &&
+                ActorNativeGuard::UseExtendedDragonGrid(pCachedActor->IsDragon(), pCachedActor->actorState.GetFlyState());
+            if (GridCellCoords::IsCellInGridCell(characterCoords, playerCoords, cUseDragonGrid))
             {
-                auto* pActor = Cast<Actor>(TESForm::GetById(remoteComponent.CachedRefId));
+                auto* pActor = pCachedActor;
                 if (!pActor)
                 {
                     pActor = CreateCharacterForEntity(entity);
@@ -2279,7 +2294,14 @@ void CharacterService::RunSpawnUpdates() const noexcept
                     remoteComponent.CachedRefId = pActor->formID;
                 }
 
-                pActor->MoveTo(PlayerCharacter::Get()->parentCell, interpolationComponent.Position);
+                TESObjectCELL* pTargetCell = PlayerCharacter::Get()->parentCell;
+                const glm::vec3 cDelta = interpolationComponent.Position - pActor->position;
+                const float cDistSq = cDelta.x * cDelta.x + cDelta.y * cDelta.y + cDelta.z * cDelta.z;
+                if (!ActorNativeGuard::ShouldSkipRemoteMoveToForFurniture(
+                        pActor->actorState.GetSitSleepState(), pActor->parentCell == pTargetCell, cDistSq))
+                {
+                    pActor->MoveTo(pTargetCell, interpolationComponent.Position);
+                }
             }
         }
     }

@@ -2,6 +2,7 @@
 
 #include "ActorBindingTracker.h"
 
+#include <AI/AIProcess.h>
 #include <Actor.h>
 #include <Components/FormIdComponent.h>
 #include <Components/LocalComponent.h>
@@ -78,8 +79,12 @@ ActorBindings::Verdict ActorBindingTracker::ExecuteRemoteDeathState(
     if (!pExtension || pExtension->IsPlayer())
         return ActorBindings::Verdict::Ok;
 
+    const bool cHas3D = pActor->GetNiNode() != nullptr;
+    // Verified 1.7.104.0 lock-free probe (EVB-ENG-06, ID 39856: middleHigh ? *(middleHigh + 0x250) : nullptr).
+    const bool cHasPhysics = pActor->currentProcess && pActor->currentProcess->GetCharController() != nullptr;
     m_registry.SetReady(aServerId, ActorBindings::kLocalBinding, true);
-    m_registry.SetReady(aServerId, ActorBindings::kHas3D, pActor->GetNiNode() != nullptr);
+    m_registry.SetReady(aServerId, ActorBindings::kHas3D, cHas3D);
+    m_registry.SetReady(aServerId, ActorBindings::kPhysics, cHasPhysics);
     m_registry.SetDead(aServerId, pActor->IsDead());
 
     const auto cPreVerdict = m_registry.Validate(*cTicket, cBindingOp);
@@ -94,8 +99,10 @@ ActorBindings::Verdict ActorBindingTracker::ExecuteRemoteDeathState(
     if (pActor->IsDead() != aIsDead)
     {
         spdlog::info(
-            "Applying death state {} to remote actor {:X}, server id: {:X}, epoch: {}, binding_gen: {}, position: ({:.0f}, {:.0f}, {:.0f})",
-            aIsDead, pActor->formID, aServerId, aExpectedEpoch, cTicket->BindingGeneration, pActor->position.x, pActor->position.y, pActor->position.z);
+            "Applying death state {} to remote actor {:X}, server id: {:X}, epoch: {}, binding_gen: {}, physics: {}, sit: {}, fly: {}, knock: {}, position: ({:.0f}, {:.0f}, {:.0f})",
+            aIsDead, pActor->formID, aServerId, aExpectedEpoch, cTicket->BindingGeneration, cHasPhysics ? 1 : 0,
+            pActor->actorState.GetSitSleepState(), pActor->actorState.GetFlyState(), pActor->actorState.GetKnockState(),
+            pActor->position.x, pActor->position.y, pActor->position.z);
 
         Lifecycle::Recorder::Get().Record(
             Lifecycle::Event::DeathState, Lifecycle::Phase::Point, aServerId, cFormId, aExpectedEpoch, aIsDead ? 1u : 0u, 1, cTicket->BindingGeneration);

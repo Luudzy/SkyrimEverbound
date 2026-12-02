@@ -7,6 +7,7 @@
 #include <Misc/MiddleProcess.h>
 
 #include <Games/References.h>
+#include <ActorNativeGuard.h>
 #include <World.h>
 
 namespace
@@ -96,7 +97,13 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
     if (!apActor)
         return;
 
-    apActor->ForcePosition(aInterpolationComponent.Position);
+    const glm::vec3 cPosDelta = aInterpolationComponent.Position - apActor->position;
+    const float cPosDistSq = cPosDelta.x * cPosDelta.x + cPosDelta.y * cPosDelta.y + cPosDelta.z * cPosDelta.z;
+    if (!ActorNativeGuard::ShouldSuppressFurnitureDriftPosition(
+            apActor->actorState.GetSitSleepState(), cIsTeleport, cPosDistSq))
+    {
+        apActor->ForcePosition(aInterpolationComponent.Position);
+    }
     apActor->LoadAnimationVariables(second.Variables);
 
     if (apActor->currentProcess && apActor->currentProcess->middleProcess)
