@@ -244,3 +244,37 @@ TEST_CASE("bindings: EcsBindingSync tracks patch epoch updates, dual-component h
     CHECK(bindings.Size() == 0);
     CHECK(bindings.Validate(*e2Ticket, Operation::ApplyDeathState) == Verdict::StaleSession);
 }
+
+TEST_CASE("EngineBridge dual-entity mount and reentrant MoveTo/SetInventory tickets detect mid-call invalidation", "[actor.bindings]")
+{
+    entt::registry ecs;
+    Registry bindings;
+    EngineBridge::EcsBindingSync<TestFormIdComponent, TestLocalComponent, TestRemoteComponent> sync(ecs, bindings);
+
+    const auto rider = ecs.create();
+    ecs.emplace<TestFormIdComponent>(rider, 0x301u);
+    ecs.emplace<TestRemoteComponent>(rider, 301u, 0x301u, 2u);
+
+    const auto mount = ecs.create();
+    ecs.emplace<TestFormIdComponent>(mount, 0x302u);
+    ecs.emplace<TestRemoteComponent>(mount, 302u, 0x302u, 1u);
+
+    const auto riderTicket = bindings.Capture(301u);
+    const auto mountTicket = bindings.Capture(302u);
+    REQUIRE(riderTicket.has_value());
+    REQUIRE(mountTicket.has_value());
+    CHECK(bindings.Validate(*riderTicket, Operation::MoveTo) == Verdict::Ok);
+    CHECK(bindings.Validate(*mountTicket, Operation::MoveTo) == Verdict::Ok);
+
+    // Simulated reentrant mount despawn during InitiateMountPackage: mount ticket becomes UnknownEntity while rider remains Ok.
+    ecs.destroy(mount);
+    CHECK(bindings.Validate(*riderTicket, Operation::MoveTo) == Verdict::Ok);
+    CHECK(bindings.Validate(*mountTicket, Operation::MoveTo) == Verdict::UnknownEntity);
+
+    // Simulated reentrant ownership epoch change during SetInventory/Equip loop voids subsequent iterations.
+    const auto equipTicket = bindings.Capture(301u);
+    REQUIRE(equipTicket.has_value());
+    CHECK(bindings.Validate(*equipTicket, Operation::SetInventory) == Verdict::Ok);
+    ecs.patch<TestRemoteComponent>(rider, [](auto& r) { r.OwnershipEpoch = 3u; });
+    CHECK(bindings.Validate(*equipTicket, Operation::SetInventory) == Verdict::StaleEpoch);
+}

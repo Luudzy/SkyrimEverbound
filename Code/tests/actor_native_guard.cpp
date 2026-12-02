@@ -39,4 +39,34 @@ TEST_CASE("ActorNativeGuard enables extended dragon grid when behavior or 1.7.10
     CHECK(UseExtendedDragonGrid(true, 0));
     CHECK(UseExtendedDragonGrid(false, 2)); // kCruising
     CHECK(UseExtendedDragonGrid(true, 4));  // kLanding
+
+    CHECK(TeleportDistanceForActor(false, 0) == Approx(1024.f));
+    CHECK(TeleportDistanceForActor(true, 0) == Approx(1024.f));
+    CHECK(TeleportDistanceForActor(true, 2) == Approx(4096.f));
+}
+
+TEST_CASE("ActorNativeGuard suppresses corpse/ragdoll jitter, dead ForceAction replay, and Respawn equipment wipe", "[actor.native]")
+{
+    // Living grounded actors accept pose updates normally.
+    CHECK_FALSE(ShouldSuppressCorpseOrRagdollPose(false, 0, false, 64.f * 64.f));
+
+    // Dead corpses and actively knocked/ragdolled actors suppress <=256u pose jitter, but allow teleports or >256u moves.
+    CHECK(ShouldSuppressCorpseOrRagdollPose(true, 0, false, 100.f * 100.f));
+    CHECK(ShouldSuppressCorpseOrRagdollPose(false, 2, false, 200.f * 200.f));
+    CHECK_FALSE(ShouldSuppressCorpseOrRagdollPose(true, 0, true, 16.f));
+    CHECK_FALSE(ShouldSuppressCorpseOrRagdollPose(true, 0, false, 300.f * 300.f));
+
+    // Remote ForceAction discards queued actions on confirmed corpses and defers when 3D/graph is not ready.
+    CHECK(CheckRemoteActionReadiness(true, true, true) == RemoteActionDecision::DiscardDead);
+    CHECK(CheckRemoteActionReadiness(false, false, true) == RemoteActionDecision::Defer);
+    CHECK(CheckRemoteActionReadiness(false, true, false) == RemoteActionDecision::Defer);
+    CHECK(CheckRemoteActionReadiness(false, true, true) == RemoteActionDecision::Apply);
+
+    // Death reconciliation orders Respawn BEFORE SetActorInventory for remote actors and Kill AFTER.
+    CHECK(GetDeathReconcileOrder(false, false, false) == DeathReconcileOrder::None);
+    CHECK(GetDeathReconcileOrder(true, true, false) == DeathReconcileOrder::None);
+    CHECK(GetDeathReconcileOrder(false, true, false) == DeathReconcileOrder::KillAfter);
+    CHECK(GetDeathReconcileOrder(false, true, true) == DeathReconcileOrder::KillAfter);
+    CHECK(GetDeathReconcileOrder(true, false, false) == DeathReconcileOrder::RespawnFirst);
+    CHECK(GetDeathReconcileOrder(true, false, true) == DeathReconcileOrder::None);
 }

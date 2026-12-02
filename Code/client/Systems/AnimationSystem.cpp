@@ -1,6 +1,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Systems/AnimationSystem.h>
+#include <ActorNativeGuard.h>
 #include <LifecycleRecorder.h>
 
 #include <Games/Animation/TESActionData.h>
@@ -31,19 +32,35 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
     const auto it = std::begin(actions);
     if (it != std::end(actions) && it->Tick <= aTick)
     {
-        // Check if animation graph is ready before attempting to play animations
-        if (!apActor->animationGraphHolder.IsReady())
+        const auto cDecision = ActorNativeGuard::CheckRemoteActionReadiness(
+            apActor->IsDead(), apActor->GetNiNode() != nullptr, apActor->animationGraphHolder.IsReady());
+        if (cDecision == ActorNativeGuard::RemoteActionDecision::DiscardDead)
         {
-            // Animation graph not ready, keep the action in queue and try again later
+            // Never overwrite lifeState/flags1 or replay queued actions onto a confirmed corpse.
+            actions.clear();
+            aAnimationComponent.ReplayCount = 0;
+            aAnimationComponent.ResetAnimationGraphForReplay = false;
             return;
         }
+        if (cDecision == ActorNativeGuard::RemoteActionDecision::Defer)
+        {
+            // Animation graph or 3D not ready, keep the action in queue and try again later
+            return;
+        }
+
         if (aAnimationComponent.ReplayCount > 0 && aAnimationComponent.ResetAnimationGraphForReplay)
         {
             apActor->animationGraphHolder.RevertAnimationGraphManager();
             aAnimationComponent.ResetAnimationGraphForReplay = false;
         }
 
-        const auto& first = *it;
+        // Copy and pop BEFORE the potentially reentrant ActorMediator::ForceAction call so ECS mutations
+        // inside ForceAction cannot invalidate aAnimationComponent references.
+        const ActionEvent first = *it;
+        aAnimationComponent.LastRanAction = first;
+        if (aAnimationComponent.ReplayCount > 0)
+            aAnimationComponent.ReplayCount--;
+        actions.pop_front();
 
         const auto actionId = first.ActionId;
         const auto targetId = first.TargetId;
@@ -63,24 +80,17 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
 
         apActor->LoadAnimationVariables(first.Variables);
 
-        aAnimationComponent.LastRanAction = first;
-
-        // Play the animation
-        TESActionData actionData(first.Type & 0x3, apActor, pAction, pTarget);
-        actionData.eventName = BSFixedString(first.EventName.c_str());
-        actionData.idleForm = Cast<TESIdleForm>(TESForm::GetById(first.IdleId));
-        actionData.someFlag = ((first.Type & 0x4) != 0) ? 1 : 0;
-
-        const auto result = [&]
+        if (auto* pMediator = ActorMediator::Get())
         {
+            // Play the animation
+            TESActionData actionData(first.Type & 0x3, apActor, pAction, pTarget);
+            actionData.eventName = BSFixedString(first.EventName.c_str());
+            actionData.idleForm = Cast<TESIdleForm>(TESForm::GetById(first.IdleId));
+            actionData.someFlag = ((first.Type & 0x4) != 0) ? 1 : 0;
+
             Lifecycle::NativeScope scope(Lifecycle::Operation::ForceAction, Lifecycle::kUnknown, apActor->formID);
-            return ActorMediator::Get()->ForceAction(&actionData);
-        }();
-
-        if (aAnimationComponent.ReplayCount > 0)
-            aAnimationComponent.ReplayCount--;
-
-        actions.pop_front();
+            pMediator->ForceAction(&actionData);
+        }
     }
 }
 

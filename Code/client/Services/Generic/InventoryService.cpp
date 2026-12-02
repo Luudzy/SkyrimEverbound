@@ -17,6 +17,7 @@
 #include <Events/EquipmentChangeEvent.h>
 
 #include <World.h>
+#include <EngineBridge/ActorBindingTracker.h>
 #include <Games/Skyrim/Interface/UI.h>
 #include <PlayerCharacter.h>
 #include <Forms/TESObjectCELL.h>
@@ -489,80 +490,107 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
     if (!pFormId)
         return;
 
-    Actor* pActor = Cast<Actor>(TESForm::GetById(pFormId->Id));
-    if (!pActor)
-        return;
+    const uint32_t cFormId = pFormId->Id;
+    const uint32_t cServerId = acMessage.ServerId;
+    const uint32_t cEpoch = acMessage.OwnershipEpoch;
 
     auto& modSystem = World::Get().GetModSystem();
 
-    uint32_t itemId = modSystem.GetGameId(acMessage.ItemId);
-    TESForm* pItem = TESForm::GetById(itemId);
-
-    if (!pItem)
+    const uint32_t cItemId = modSystem.GetGameId(acMessage.ItemId);
+    if (cItemId == 0 || !TESForm::GetById(cItemId))
     {
         spdlog::error("Could not find inventory item {:X}:{:X}", acMessage.ItemId.ModId, acMessage.ItemId.BaseId);
         return;
     }
 
-    uint32_t equipSlotId = modSystem.GetGameId(acMessage.EquipSlotId);
-    TESForm* pEquipSlot = TESForm::GetById(equipSlotId);
-
-    uint32_t slotId = 0;
-    if (pEquipSlot == DefaultObjectManager::Get().rightEquipSlot)
-        slotId = 1;
-
+    const uint32_t cEquipSlotId = modSystem.GetGameId(acMessage.EquipSlotId);
     auto* pEquipManager = EquipManager::Get();
-
-    if (acMessage.IsSpell)
-    {
-        if (acMessage.Unequip)
-            pEquipManager->UnEquipSpell(pActor, pItem, slotId);
-        else
-            pEquipManager->EquipSpell(pActor, pItem, slotId);
-
+    if (!pEquipManager)
         return;
-    }
-    else if (acMessage.IsShout)
-    {
-        if (acMessage.Unequip)
-            pEquipManager->UnEquipShout(pActor, pItem);
-        else
-            pEquipManager->EquipShout(pActor, pItem);
 
-        return;
-    }
-
-    // TODO: ExtraData necessary? probably
-    if (acMessage.Unequip)
-    {
-        pEquipManager->UnEquip(pActor, pItem, nullptr, acMessage.Count, pEquipSlot, false, true, false, false, nullptr);
-    }
-    else
-    {
-        // Unequip all armor first, since the game won't auto unequip armor
-        Inventory wornArmor{};
-        if (pItem->formType == FormType::Armor)
+    const uint32_t cGen = m_world.GetActorBindings().GetGeneration(cServerId);
+    m_world.GetActorBindings().ExecuteRemoteOperation(
+        cServerId, cEpoch, ActorBindings::Operation::SetInventory, Lifecycle::Operation::SetInventory,
+        [this, &acMessage, cFormId, cServerId, cEpoch, cGen, cItemId, cEquipSlotId, pEquipManager](Actor* apActor)
         {
-            wornArmor = pActor->GetWornArmor();
+            TESForm* pItem = TESForm::GetById(cItemId);
+            if (!pItem)
+                return;
+
+            TESForm* pEquipSlot = cEquipSlotId != 0 ? TESForm::GetById(cEquipSlotId) : nullptr;
+            uint32_t slotId = 0;
+            if (pEquipSlot == DefaultObjectManager::Get().rightEquipSlot)
+                slotId = 1;
+
+            if (acMessage.IsSpell)
+            {
+                if (acMessage.Unequip)
+                    pEquipManager->UnEquipSpell(apActor, pItem, slotId);
+                else
+                    pEquipManager->EquipSpell(apActor, pItem, slotId);
+
+                return;
+            }
+            if (acMessage.IsShout)
+            {
+                if (acMessage.Unequip)
+                    pEquipManager->UnEquipShout(apActor, pItem);
+                else
+                    pEquipManager->EquipShout(apActor, pItem);
+
+                return;
+            }
+
+            // TODO: ExtraData necessary? probably
+            if (acMessage.Unequip)
+            {
+                pEquipManager->UnEquip(apActor, pItem, nullptr, acMessage.Count, pEquipSlot, false, true, false, false, nullptr);
+                return;
+            }
+
+            // Unequip all armor first, since the game won't auto unequip armor. Re-resolve Actor* and check
+            // binding generation across each potentially reentrant UnEquip/Equip call.
+            auto& localModSystem = World::Get().GetModSystem();
+            Inventory wornArmor{};
+            if (pItem->formType == FormType::Armor)
+            {
+                wornArmor = apActor->GetWornArmor();
+                for (const auto& armor : wornArmor.Entries)
+                {
+                    if (!m_world.GetActorBindings().IsBindingCurrent(cServerId, cEpoch, cGen))
+                        return;
+                    Actor* pCurActor = Cast<Actor>(TESForm::GetById(cFormId));
+                    if (!pCurActor)
+                        return;
+                    const uint32_t cArmorId = localModSystem.GetGameId(armor.BaseId);
+                    TESForm* pArmor = cArmorId != 0 ? TESForm::GetById(cArmorId) : nullptr;
+                    if (pArmor)
+                        pEquipManager->UnEquip(pCurActor, pArmor, nullptr, 1, pEquipSlot, false, true, false, false, nullptr);
+                }
+            }
+
+            if (!m_world.GetActorBindings().IsBindingCurrent(cServerId, cEpoch, cGen))
+                return;
+            Actor* pEquipActor = Cast<Actor>(TESForm::GetById(cFormId));
+            pItem = TESForm::GetById(cItemId);
+            if (!pEquipActor || !pItem)
+                return;
+
+            pEquipManager->Equip(pEquipActor, pItem, nullptr, acMessage.Count, pEquipSlot, false, true, false, false);
+
             for (const auto& armor : wornArmor.Entries)
             {
-                uint32_t armorId = modSystem.GetGameId(armor.BaseId);
-                TESForm* pArmor = TESForm::GetById(armorId);
+                if (!m_world.GetActorBindings().IsBindingCurrent(cServerId, cEpoch, cGen))
+                    return;
+                Actor* pCurActor = Cast<Actor>(TESForm::GetById(cFormId));
+                if (!pCurActor)
+                    return;
+                const uint32_t cArmorId = localModSystem.GetGameId(armor.BaseId);
+                TESForm* pArmor = cArmorId != 0 ? TESForm::GetById(cArmorId) : nullptr;
                 if (pArmor)
-                    pEquipManager->UnEquip(pActor, pArmor, nullptr, 1, pEquipSlot, false, true, false, false, nullptr);
+                    pEquipManager->Equip(pCurActor, pArmor, nullptr, 1, pEquipSlot, false, true, false, false);
             }
-        }
-
-        pEquipManager->Equip(pActor, pItem, nullptr, acMessage.Count, pEquipSlot, false, true, false, false);
-
-        for (const auto& armor : wornArmor.Entries)
-        {
-            uint32_t armorId = modSystem.GetGameId(armor.BaseId);
-            TESForm* pArmor = TESForm::GetById(armorId);
-            if (pArmor)
-                pEquipManager->Equip(pActor, pArmor, nullptr, 1, pEquipSlot, false, true, false, false);
-        }
-    }
+        });
 }
 
 void InventoryService::RunWeaponStateUpdates() noexcept
