@@ -72,6 +72,8 @@ using System;
 using System.Runtime.InteropServices;
 public static class EverboundQaWindow {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int capacity);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int capacity);
     private delegate bool WindowCallback(IntPtr window, IntPtr state);
     [DllImport("user32.dll")]
@@ -85,6 +87,22 @@ public static class EverboundQaWindow {
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
+
+    public static string[] DescribeProcessWindows(int owner) {
+        var result = new System.Collections.Generic.List<string>();
+        EnumWindows((window, state) => {
+            int processId;
+            GetWindowThreadProcessId(window, out processId);
+            if (processId != owner || !IsWindowVisible(window)) return true;
+            var cls = new System.Text.StringBuilder(64);
+            var txt = new System.Text.StringBuilder(256);
+            GetClassName(window, cls, cls.Capacity);
+            GetWindowText(window, txt, txt.Capacity);
+            result.Add(cls.ToString() + ":" + txt.ToString());
+            return true;
+        }, IntPtr.Zero);
+        return result.ToArray();
+    }
 
     public static IntPtr Find(int owner) {
         IntPtr found = IntPtr.Zero;
@@ -192,6 +210,27 @@ try {
         Start-Sleep -Milliseconds 250
     }
     Write-Output "clients_observed=$($seen.Count) game_windows_observed=$($windows.Count) simultaneous_windows=$simultaneousWindows"
+    if ($seen.Count -lt $ClientCount) {
+        foreach ($parent in $parents) {
+            if ($parent.HasExited) {
+                Write-Output "organizer_diag pid=$($parent.Id) exited=true code=$($parent.ExitCode)"
+            } else {
+                $moWins = [EverboundQaWindow]::DescribeProcessWindows($parent.Id)
+                Write-Output "organizer_diag pid=$($parent.Id) exited=false visible_windows=$($moWins -join ' | ')"
+            }
+        }
+        $moLog = Join-Path $portable 'logs\mo_interface.log'
+        if (Test-Path -LiteralPath $moLog -PathType Leaf) {
+            Write-Output '--- mo_interface.log (tail) ---'
+            Get-Content -LiteralPath $moLog -Tail 20
+        }
+        $usvfsLog = Get-ChildItem -LiteralPath (Join-Path $portable 'logs') -Filter 'usvfs-*.log' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($usvfsLog) {
+            Write-Output "--- $($usvfsLog.Name) (tail) ---"
+            Get-Content -LiteralPath $usvfsLog.FullName -Tail 15
+        }
+    }
 }
 finally {
     foreach ($client in @(Get-QaClient)) {
