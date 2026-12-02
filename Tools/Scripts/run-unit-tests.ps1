@@ -47,7 +47,7 @@ $Required = @('TPTests', 'Console_Tests', 'Resources_Tests')
 
 # Tests that are known to fail. Keep the reasons accurate; remove an entry when the test is fixed.
 $KnownFail = [ordered]@{
-    'ESLoader_Tests'     = 'needs a Skyrim "Data\" dir plus loadorder.txt next to the binary (Code/components/es_loader/ESLoaderTest.cpp:6-7); not available in CI or on a clean checkout'
+    'ESLoader_Tests'     = 'needs Skyrim Data\ + loadorder.txt AND upstream ESLoader.cpp:49-54 commented out LoadFiles() returning an empty RecordCollection (null-assert guarded in ESLoaderTest.cpp)'
     'TiltedReverse_Tests' = 'Libraries/TiltedReverse/Code/tests/src/reverse.cpp loads DLL.dll/DLL_r.dll, which is not built, and calls GetProcAddress without a null check (SIGSEGV)'
 }
 

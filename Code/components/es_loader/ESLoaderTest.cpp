@@ -33,6 +33,7 @@ TEST_F(ESLoaderTest, BuildRecordCollection)
 TEST_F(ESLoaderTest, GetMapMarkerLandmark)
 {
     auto& pCollection = ESLoaderTest::GetCollection();
+    ASSERT_NE(pCollection, nullptr);
 
     REFR& mapMarker = pCollection->GetObjectRefById(0x105F3A);
 
@@ -44,6 +45,7 @@ TEST_F(ESLoaderTest, GetMapMarkerLandmark)
 TEST_F(ESLoaderTest, GetNpcFaendal)
 {
     auto& pCollection = ESLoaderTest::GetCollection();
+    ASSERT_NE(pCollection, nullptr);
 
     NPC& faendal = pCollection->GetNpcById(0x13480);
 
@@ -58,6 +60,7 @@ TEST_F(ESLoaderTest, GetNpcFaendal)
 TEST_F(ESLoaderTest, GetNpcDlcSerana)
 {
     auto& pCollection = ESLoaderTest::GetCollection();
+    ASSERT_NE(pCollection, nullptr);
 
     NPC& serana = pCollection->GetNpcById(0x2002B6C);
 
@@ -68,6 +71,7 @@ TEST_F(ESLoaderTest, GetNpcDlcSerana)
 TEST_F(ESLoaderTest, GetContainerPersonalChest)
 {
     auto& pCollection = ESLoaderTest::GetCollection();
+    ASSERT_NE(pCollection, nullptr);
 
     CONT& chest = pCollection->GetContainerById(0x9AF19);
 
@@ -80,6 +84,7 @@ TEST_F(ESLoaderTest, GetContainerPersonalChest)
 TEST_F(ESLoaderTest, GetClimateDlcApocrypha)
 {
     auto& pCollection = ESLoaderTest::GetCollection();
+    ASSERT_NE(pCollection, nullptr);
 
     CLMT& climate = pCollection->GetClimateById(0x401C48E);
 
@@ -100,6 +105,7 @@ TEST_F(ESLoaderTest, GetClimateDlcApocrypha)
 TEST_F(ESLoaderTest, GetGameSettingFloatBribeScale)
 {
     auto& pCollection = ESLoaderTest::GetCollection();
+    ASSERT_NE(pCollection, nullptr);
 
     GMST& bribeSetting = pCollection->GetGameSettingById(0xE63);
 
@@ -111,6 +117,7 @@ TEST_F(ESLoaderTest, GetGameSettingFloatBribeScale)
 TEST_F(ESLoaderTest, GetWorldTamriel)
 {
     const auto& pCollection = GetCollection();
+    ASSERT_NE(pCollection, nullptr);
 
     const WRLD& tamrielWorld = pCollection->GetWorldById(60);
 
