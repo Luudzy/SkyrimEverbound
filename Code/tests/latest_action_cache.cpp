@@ -4,11 +4,48 @@
 #include <LatestActionCache.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <thread>
 #include <vector>
 
 namespace
 {
+class CountingActionAllocator final : public TiltedPhoques::Allocator
+{
+public:
+    void* Allocate(size_t aSize) noexcept override
+    {
+        auto* pHeader = static_cast<Allocation*>(std::malloc(sizeof(Allocation) + aSize));
+        if (!pHeader)
+            return nullptr;
+        pHeader->Size = aSize;
+        LiveBytes += aSize;
+        return pHeader + 1;
+    }
+
+    void Free(void* apData) noexcept override
+    {
+        if (!apData)
+            return;
+        auto* pHeader = static_cast<Allocation*>(apData) - 1;
+        LiveBytes -= pHeader->Size;
+        std::free(pHeader);
+    }
+
+    size_t Size(void* apData) noexcept override
+    {
+        return (static_cast<Allocation*>(apData) - 1)->Size;
+    }
+
+    size_t LiveBytes{};
+
+private:
+    struct alignas(std::max_align_t) Allocation
+    {
+        size_t Size;
+    };
+};
+
 ActionEvent MakeAction(const uint32_t aActorId, const uint32_t aActionId, const uint64_t aTick, const char* apEventName)
 {
     ActionEvent ev{};
@@ -92,4 +129,54 @@ TEST_CASE("LatestActionCache stays bounded and race-free under concurrent churn 
     reader.join();
 
     CHECK(cache.Size() <= cache.Capacity());
+}
+
+
+TEST_CASE("LatestActionCache frees oversized buffers when the latest action is smaller", "[actor.extension]")
+{
+    CountingActionAllocator allocator;
+    CountingActionAllocator inputAllocator;
+    const TiltedPhoques::ScopedAllocator scopedAllocator(allocator);
+    ActorRuntime::LatestActionCache cache(2);
+    {
+        ActionEvent large = MakeAction(0x101, 1, 10, "Large");
+        large.Variables.Booleans.resize(8192, true);
+        large.Variables.Integers.resize(4096, 1);
+        large.Variables.Floats.resize(2048, 2.f);
+        large.EventName.assign(1000, 'a');
+        large.TargetEventName.assign(1000, 'b');
+        cache.Store(0x101, large);
+    }
+
+    const size_t cLargeBytes = allocator.LiveBytes;
+    CAPTURE(cLargeBytes);
+    REQUIRE(cLargeBytes >= 24 * 1024);
+    cache.Store(0x102, MakeAction(0x102, 3, 15, "Older"));
+
+    {
+        const TiltedPhoques::ScopedAllocator scopedInput(inputAllocator);
+        ActionEvent small = MakeAction(0x101, 2, 20, "Small");
+        small.Variables.Integers.assign(3, 7);
+        cache.Store(0x101, small);
+    }
+
+    CHECK(inputAllocator.LiveBytes == 0);
+    CHECK(allocator.LiveBytes >= 3 * sizeof(uint32_t));
+    CHECK(allocator.LiveBytes < 128);
+    cache.Store(0x103, MakeAction(0x103, 4, 30, "Newer"));
+    {
+        ActionEvent out{};
+        REQUIRE(cache.TryGet(0x101, out));
+        CHECK(out.ActionId == 2);
+        CHECK(out.EventName == "Small");
+        CHECK(out.Variables.Integers == TiltedPhoques::Vector<uint32_t>{7, 7, 7});
+        CHECK(out.Variables.Booleans.empty());
+        CHECK(out.Variables.Floats.empty());
+        CHECK(out.TargetEventName.empty());
+        CHECK_FALSE(cache.TryGet(0x102, out));
+        CHECK(cache.TryGet(0x103, out));
+    }
+
+    cache.Clear();
+    CHECK(allocator.LiveBytes == 0);
 }
