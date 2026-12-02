@@ -128,3 +128,12 @@ def test_two_clients_resume_movement_after_handoff_with_seeded_datagram_faults(e
     assert handoff["successors"] == handoff["observers_per_actor"] == 1
     assert result["datagram_faults"]["seed"] == 377
     assert len(result["datagram_faults"]["links"]) == 2
+
+
+@pytest.mark.server
+def test_shutdown_does_not_transfer_actors_when_owner_closes_first(env, run_dir):
+    if not env.server_exe or not HEADLESS.is_file():
+        pytest.skip("BLOCKED: server and headless builds are required")
+
+    result = run_profile(2, 4, 4, run_dir / "shutdown-ownership", shutdown_observer_hold_ms=250)
+    assert result["relay_latency"]["source_batches"] >= 24

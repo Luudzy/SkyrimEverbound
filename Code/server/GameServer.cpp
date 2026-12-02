@@ -602,7 +602,11 @@ void GameServer::OnConsume(const void* apData, const uint32_t aSize, const Conne
         return;
     }
 
-    m_messageHandlers[pMessage->GetOpcode()](pMessage, aConnectionId);
+    const auto cOpcode = pMessage->GetOpcode();
+    // Leave authentication to its existing shutdown rejection path.
+    if (m_requestStop && cOpcode != kAuthenticationRequest)
+        return;
+    m_messageHandlers[cOpcode](pMessage, aConnectionId);
 }
 
 void GameServer::OnConnection(const ConnectionId_t aHandle)
@@ -620,6 +624,11 @@ void GameServer::OnDisconnection(const ConnectionId_t aConnectionId, EDisconnect
     spdlog::info("Connection ended {:x} - '{}' disconnected", aConnectionId, (pPlayer != NULL ? pPlayer->GetUsername().c_str() : "NULL"));
 
     m_pWorld->GetScriptService().HandlePlayerQuit(aConnectionId, aReason);
+
+    // Keep ECS owner pointers valid until World teardown. Disconnects during the
+    // network drain must not transfer actors or fan out gameplay leave events.
+    if (m_requestStop)
+        return;
 
     if (pPlayer)
     {

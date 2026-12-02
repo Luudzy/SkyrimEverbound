@@ -563,6 +563,7 @@ public:
         {
             auto pNotice = CastUnique<NotifyServerShutdown>(std::move(pMessage));
             m_receivedShutdown = true;
+            m_profileShutdownUntil = std::chrono::steady_clock::now() + m_profileShutdownHold;
             std::cout << "[client] ServerShutdownNotice grace_ms=" << pNotice->GraceMs << '\n' << std::flush;
             return;
         }
@@ -2170,6 +2171,8 @@ public:
     bool m_profileReady{false};
     bool m_profileTraceOverflow{false};
     bool m_profileReleased{false};
+    std::chrono::milliseconds m_profileShutdownHold{};
+    std::chrono::steady_clock::time_point m_profileShutdownUntil{};
     bool m_profileGrantedThisUpdate{false};
     uint32_t m_profilePlayerId{0};
     std::filesystem::path m_profileReleaseFile;
@@ -2243,6 +2246,7 @@ int main(int argc, char** argv)
     unsigned long long opId = 0;
     size_t forgeOffset = 0;
     std::filesystem::path profileReleaseFile;
+    int profileShutdownHoldMs = 0;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -2254,6 +2258,7 @@ int main(int argc, char** argv)
         else if (arg == "--claim-id" && i + 1 < argc) claimId = std::stoll(argv[++i]);
         else if (arg == "--op-id" && i + 1 < argc) opId = std::stoull(argv[++i]);
         else if (arg == "--profile-release-file" && i + 1 < argc) profileReleaseFile = argv[++i];
+        else if (arg == "--profile-shutdown-hold-ms" && i + 1 < argc) profileShutdownHoldMs = std::stoi(argv[++i]);
         else if (arg == "--forge-offset" && i + 1 < argc) forgeOffset = std::stoul(argv[++i]);
         else if (arg == "--timeout-ms" && i + 1 < argc) timeoutMs = std::stoi(argv[++i]);
     }
@@ -2280,7 +2285,10 @@ int main(int argc, char** argv)
     client.m_claimId = claimId;
     client.m_dupOpId = opId;
     if (cReplicationProfile)
+    {
         client.m_profileReleaseFile = std::move(profileReleaseFile);
+        client.m_profileShutdownHold = std::chrono::milliseconds(profileShutdownHoldMs);
+    }
     if (!client.ConnectByIp(endpoint))
     {
         std::cerr << "[client] ConnectByIp failed for " << endpoint << "\n";
@@ -2294,7 +2302,7 @@ int main(int argc, char** argv)
     while (true)
     {
         client.Update();
-        if (client.m_profileGrantedThisUpdate)
+        if (client.m_profileGrantedThisUpdate && !client.m_receivedShutdown)
         {
             client.m_profileGrantedThisUpdate = false;
             client.SendProfileMovement();
@@ -2314,7 +2322,7 @@ int main(int argc, char** argv)
             break;
         }
 
-        if (cReplicationProfile && client.m_profileReady && !client.m_profileReleased &&
+        if (cReplicationProfile && client.m_profileReady && !client.m_receivedShutdown && !client.m_profileReleased &&
             !client.m_assignResponses.empty() && now >= nextMovement)
         {
             std::error_code error;
@@ -2326,7 +2334,8 @@ int main(int argc, char** argv)
             nextMovement = now + std::chrono::milliseconds(100);
         }
 
-        if ((cReplicationProfile || mode == "broadcast-sender" || mode == "broadcast-observer") && client.m_receivedShutdown)
+        if ((cReplicationProfile || mode == "broadcast-sender" || mode == "broadcast-observer") &&
+            client.m_receivedShutdown && now >= client.m_profileShutdownUntil)
         {
             client.Close();
             break;

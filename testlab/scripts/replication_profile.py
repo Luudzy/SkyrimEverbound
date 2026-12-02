@@ -184,7 +184,8 @@ def wait_for_clients(clients, markers) -> None:
 
 
 def run_profile(client_count: int, actor_count: int, seconds: int, out: Path,
-                ownership_handoff: bool = False, fault_seed: int | None = None) -> dict:
+                ownership_handoff: bool = False, fault_seed: int | None = None,
+                shutdown_observer_hold_ms: int = 0) -> dict:
     if not HEADLESS.is_file():
         raise FileNotFoundError("Build the matching TestLab headless client")
     frequency = read_counter(ctypes.windll.kernel32.QueryPerformanceFrequency)
@@ -203,6 +204,8 @@ def run_profile(client_count: int, actor_count: int, seconds: int, out: Path,
             command.extend(("--claim-id", str(actor_count)))
             if release_file:
                 command.extend(("--profile-release-file", release_file))
+            if mode == "replication-observer" and shutdown_observer_hold_ms:
+                command.extend(("--profile-shutdown-hold-ms", str(shutdown_observer_hold_ms)))
             with path.open("wb") as log:
                 proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=out)
             clients.append((proc, path))
@@ -251,6 +254,10 @@ def run_profile(client_count: int, actor_count: int, seconds: int, out: Path,
                 output = path.read_text("utf-8", "replace")
                 if code != 0 or "OnConsume: failed to parse packet" in output:
                     raise RuntimeError(f"{path.name}: invalid profile client result ({code}): {output[-1500:]}")
+                after_notice = output.partition("[client] ServerShutdownNotice")[2]
+                transfers = [line for line in after_notice.splitlines() if "NotifyOwnershipTransfer:" in line]
+                if transfers:
+                    raise RuntimeError(f"{path.name}: ownership transferred during shutdown: {transfers}")
             if "Couldn't parse" in server.log_text():
                 raise RuntimeError("server reported a packet parse error")
         finally:
