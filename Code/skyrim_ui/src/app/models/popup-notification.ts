@@ -8,6 +8,7 @@ export interface PopupNotification {
   icon?: IconDefinition;
   /** milliseconds */
   duration?: number;
+  partyInviterId?: number;
   actions?: PopupNotifactionAction[];
 }
 

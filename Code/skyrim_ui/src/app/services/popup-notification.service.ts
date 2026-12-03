@@ -5,7 +5,6 @@ import {
 } from '@fortawesome/free-solid-svg-icons';
 import { Subject } from 'rxjs';
 import { PopupNotification } from '../models/popup-notification';
-import { Sound, SoundService } from './sound.service';
 
 @Injectable({
   providedIn: 'root',
@@ -15,16 +14,16 @@ export class PopupNotificationService {
   public message$ = this.message.asObservable();
   private messagesCleared = new Subject<void>();
   public messagesCleared$ = this.messagesCleared.asObservable();
-
-  constructor(private readonly soundService: SoundService) {}
+  private partyInvitesDismissed = new Subject<number | undefined>();
+  public partyInvitesDismissed$ = this.partyInvitesDismissed.asObservable();
 
   public addMessage(notification: PopupNotification) {
     this.message.next(notification);
-    this.soundService.play(Sound.Focus);
   }
 
-  public addPartyInvite(from: string, callback: () => void) {
+  public addPartyInvite(inviterId: number, from: string, callback: () => void) {
     this.addMessage({
+      partyInviterId: inviterId,
       messageKey: 'SERVICE.PLAYER_LIST.PARTY_INVITE',
       messageParams: { from },
       icon: faHandshakeSimple,
@@ -59,6 +58,10 @@ export class PopupNotificationService {
         },
       ],
     });
+  }
+
+  public dismissPartyInvites(inviterId?: number) {
+    this.partyInvitesDismissed.next(inviterId);
   }
 
   public clearMessages() {

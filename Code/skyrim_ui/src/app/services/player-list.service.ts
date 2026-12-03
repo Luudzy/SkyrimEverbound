@@ -69,6 +69,7 @@ export class PlayerListService implements OnDestroy {
         this.isConnect = connect;
         this.clearInviteRetryTimers();
         this.playerList.next(undefined);
+        this.popupNotificationService.dismissPartyInvites();
 
         this.updatePlayerList();
       });
@@ -92,6 +93,7 @@ export class PlayerListService implements OnDestroy {
       this.clientService.playerDisconnectedChange.subscribe(
         (playerDisco: Player) => {
           this.clearInviteRetryTimer(playerDisco.id);
+          this.popupNotificationService.dismissPartyInvites(playerDisco.id);
           const playerList = this.getPlayerList();
 
           if (playerList) {
@@ -130,16 +132,27 @@ export class PlayerListService implements OnDestroy {
   private onPartyInviteReceived() {
     this.partyInviteReceivedSubscription =
       this.clientService.partyInviteReceivedChange.subscribe(
-        async (inviterId: number) => {
+        (inviterId: number) => {
+          if (!this.isConnect) {
+            return;
+          }
           const playerList = this.getPlayerList();
 
           if (playerList) {
             const invitingPlayer = this.getPlayerById(inviterId);
+            if (!invitingPlayer) {
+              return;
+            }
             invitingPlayer.hasInvitedLocalPlayer = true;
             this.playerList.next(playerList);
             this.popupNotificationService.addPartyInvite(
+              inviterId,
               invitingPlayer.name,
-              () => this.acceptPartyInvite(inviterId),
+              () => {
+                if (this.playerList.getValue()?.players.includes(invitingPlayer)) {
+                  this.acceptPartyInvite(inviterId);
+                }
+              },
             );
           }
         },
@@ -192,13 +205,14 @@ export class PlayerListService implements OnDestroy {
   public acceptPartyInvite(inviterId: number) {
     const playerList = this.getPlayerList();
 
-    if (playerList) {
-      this.getPlayerById(inviterId).hasInvitedLocalPlayer = false;
-
-      this.clientService.acceptPartyInvite(inviterId);
-
-      this.playerList.next(playerList);
+    const inviter = playerList?.players.find(player => player.id === inviterId);
+    if (!inviter) {
+      return;
     }
+
+    inviter.hasInvitedLocalPlayer = false;
+    this.clientService.acceptPartyInvite(inviterId);
+    this.playerList.next(playerList);
   }
 
   public getPlayerById(playerId: number): Player {

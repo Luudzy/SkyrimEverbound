@@ -94,6 +94,53 @@ test.describe('Group', () => {
     await expect.poll(() => sentInvitations).toEqual([player.id, player.id]);
   });
 
+  test('coalesces repeated incoming party invitations until dismissed', async ({ page }) => {
+    const inviter = await page.evaluate('skyrimtogether.addMockPlayer()') as MockPlayer;
+    const retryInvite = () => page.evaluate(
+      (id) => skyrimtogether.inviteToPlayerMockParty(id),
+      inviter.id,
+    );
+    const popup = page.locator('app-notification-popup').filter({
+      has: page.getByRole('button', { name: 'Accept', exact: true }),
+    });
+
+    await retryInvite();
+    await expect(popup).toHaveCount(1);
+    await retryInvite();
+    await expect(popup).toHaveCount(1);
+
+    await popup.locator('p').click();
+    await expect(popup).toHaveCount(0);
+    await retryInvite();
+    await expect(popup).toHaveCount(1);
+  });
+
+  test('clears incoming party invitations across connections', async ({ page }) => {
+    const inviter = await page.evaluate('skyrimtogether.addMockPlayer()') as MockPlayer;
+    const retryInvite = () => page.evaluate(
+      (id) => skyrimtogether.inviteToPlayerMockParty(id),
+      inviter.id,
+    );
+    const popup = page.locator('app-notification-popup').filter({
+      has: page.getByRole('button', { name: 'Accept', exact: true }),
+    });
+    const connectionButton = page.locator(
+      `//app-window${ createClassXPathSelector('app-root-menu') }/button[1]`,
+    );
+
+    await retryInvite();
+    await expect(popup).toHaveCount(1);
+
+    await page.evaluate('skyrimtogether.disconnect()');
+    await expect(connectionButton).toHaveText(/Connect/);
+    await expect(popup).toHaveCount(0);
+
+    await page.evaluate("skyrimtogether.connect('test', 10578, 'test')");
+    await expect(connectionButton).toHaveText(/Disconnect/);
+    await retryInvite();
+    await expect(popup).toHaveCount(1);
+  });
+
   test('Launch & Leave Party', async ({ page }) => {
     // open player manager
     await page.click(`//app-window${ createClassXPathSelector('app-root-menu') }/button[2]`);
