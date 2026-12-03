@@ -38,12 +38,13 @@ test.describe('Group', () => {
 
     // open playerlist and invite player
     await page.click(`//app-player-manager/div[1]/button[1]`);
-    await page.click(`//div${ createClassXPathSelector('player-list') }/table[1]/tbody[1]/tr[1]/td[4]/button[1]`);
-    await expect(page.locator(`//div${ createClassXPathSelector('player-list') }/table[1]/tbody[1]/tr[1]/td[4]/button[1]`)).toBeDisabled();
+    const inviteButton = page.locator('.player-list-table tbody tr').first().locator('button').first();
+    await inviteButton.click();
+    await expect(inviteButton).toBeDisabled();
 
     // accept invite
     await page.evaluate(`skyrimtogether.accteptMockPlayerInvite(${ player.id })`);
-    await expect(page.locator(`//div${ createClassXPathSelector('player-list') }/table[1]/tbody[1]/tr[1]/td[4]/button[1]`)).toBeDisabled();
+    await expect(inviteButton).toBeDisabled();
 
     // check member list
     await page.click(`//app-player-manager/div[1]/button[2]`);
@@ -58,7 +59,86 @@ test.describe('Group', () => {
 
     // check invite button
     await page.click(`//app-player-manager/div[1]/button[1]`);
-    await expect(page.locator(`//div${ createClassXPathSelector('player-list') }/table[1]/tbody[1]/tr[1]/td[4]/button[1]`)).toBeEnabled();
+    await expect(inviteButton).toBeEnabled();
+  });
+
+  test('allows retrying an unanswered party invitation', async ({ page }) => {
+    const player = await page.evaluate('skyrimtogether.addMockPlayer()') as MockPlayer;
+    const sentInvitations: number[] = [];
+    await page.exposeFunction('recordPartyInvitation', (id: number) => {
+      sentInvitations.push(id);
+    });
+    await page.evaluate(`
+      {
+        const send = skyrimtogether.createPartyInvite.bind(skyrimtogether);
+        skyrimtogether.createPartyInvite = id => {
+          window.recordPartyInvitation(id);
+          send(id);
+        };
+      }
+    `);
+
+    await page.click(`//app-window${ createClassXPathSelector('app-root-menu') }/button[2]`);
+    await page.click('//app-player-manager/div[1]/button[2]');
+    await page.click('//app-party-menu[1]/div[1]/button[1]');
+    await page.click('//app-player-manager/div[1]/button[1]');
+
+    const inviteButton = page.locator('.player-list-table tbody tr').first().locator('button').first();
+    await inviteButton.click();
+    await expect(inviteButton).toBeDisabled();
+    await expect.poll(() => sentInvitations).toEqual([player.id]);
+
+    // The first invite receives no acceptance or other response.
+    await expect(inviteButton).toBeEnabled({ timeout: 7000 });
+    await inviteButton.click();
+    await expect.poll(() => sentInvitations).toEqual([player.id, player.id]);
+  });
+
+  test('coalesces repeated incoming party invitations until dismissed', async ({ page }) => {
+    const inviter = await page.evaluate('skyrimtogether.addMockPlayer()') as MockPlayer;
+    const retryInvite = () => page.evaluate(
+      (id) => skyrimtogether.inviteToPlayerMockParty(id),
+      inviter.id,
+    );
+    const popup = page.locator('app-notification-popup').filter({
+      has: page.getByRole('button', { name: 'Accept', exact: true }),
+    });
+
+    await retryInvite();
+    await expect(popup).toHaveCount(1);
+    await retryInvite();
+    await expect(popup).toHaveCount(1);
+
+    await popup.locator('p').click();
+    await expect(popup).toHaveCount(0);
+    await retryInvite();
+    await expect(popup).toHaveCount(1);
+  });
+
+  test('clears incoming party invitations across connections', async ({ page }) => {
+    const inviter = await page.evaluate('skyrimtogether.addMockPlayer()') as MockPlayer;
+    const retryInvite = () => page.evaluate(
+      (id) => skyrimtogether.inviteToPlayerMockParty(id),
+      inviter.id,
+    );
+    const popup = page.locator('app-notification-popup').filter({
+      has: page.getByRole('button', { name: 'Accept', exact: true }),
+    });
+    const connectionButton = page.locator(
+      `//app-window${ createClassXPathSelector('app-root-menu') }/button[1]`,
+    );
+
+    await retryInvite();
+    await expect(popup).toHaveCount(1);
+
+    await page.evaluate('skyrimtogether.disconnect()');
+    await expect(connectionButton).toHaveText(/Connect/);
+    await expect(popup).toHaveCount(0);
+
+    await page.evaluate("skyrimtogether.connect('test', 10578, 'test')");
+    await expect(connectionButton).toHaveText(/Disconnect/);
+    await retryInvite();
+    await expect(popup).toHaveCount(1);
   });
 
   test('Launch & Leave Party', async ({ page }) => {
