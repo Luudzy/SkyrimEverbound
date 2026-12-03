@@ -183,6 +183,19 @@ def test_qer_registration_preserves_confirmed_actor_state(qer_server, report):
 
 
 @pytest.mark.server
+def test_qer_registration_reflects_signed_health_changes(qer_server, report):
+    result = _run(qer_server.port, "qer-health-state:25:ef0:a27cc")
+    responses = _responses(result.stdout)
+    health = re.findall(r"QER_HEALTH: Cookie=(\d+) Health=([-\d.]+)", result.stdout)
+    same_binding = len(responses) == 3 and all(response[1:] == responses[0][1:] for response in responses)
+    expected = [("501", "100"), ("502", "75"), ("503", "85")]
+    passed = result.returncode == 0 and same_binding and health == expected
+    report.add("QER-signed-health-mirror", "PASS" if passed else "FAIL",
+               {"responses": responses, "health": health}, "Damage subtracts and healing adds on the same actor binding")
+    assert passed, result.stdout + result.stderr
+
+
+@pytest.mark.server
 @pytest.mark.parametrize(
     "observer_enters_first, owner_kind",
     [

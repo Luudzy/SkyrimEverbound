@@ -394,8 +394,10 @@ public:
         req.QuestId = GameId{0, m_qerQuest};
         req.QuestAliasId = m_qerAlias;
         req.CurrentActorData.IsDead = dead;
-        if (IsQerReplicaOwner() || QerKind() == "interact-owner" || QerKind() == "party-lifecycle-host")
+        if (IsQerReplicaOwner() || QerKind() == "interact-owner" || QerKind() == "party-lifecycle-host" || QerKind() == "health-state")
             req.WorldSpaceId = {};
+        if (QerKind() == "health-state")
+            req.CurrentActorData.InitialActorValues.ActorValuesList[24] = 100.f;
         if (QerKind() == "state" || QerKind() == "interact-owner")
         {
             req.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
@@ -729,7 +731,7 @@ public:
             {
                 const std::string kind = QerKind();
                 if (IsQerReplicaOwner() || kind == "replica-observe" || kind == "interact-owner" || kind == "interact-intruder" ||
-                    kind == "party-lifecycle-host" || kind == "party-lifecycle-guest")
+                    kind == "party-lifecycle-host" || kind == "party-lifecycle-guest" || kind == "health-state")
                 {
                     EnterInteriorCellRequest enter;
                     enter.CellId = {0, 0x9644u};
@@ -1517,6 +1519,21 @@ public:
                     std::cout << "[client] QER_STATE: Gold=" << SumGold(pResp->CurrentInventory)
                               << " Health=" << (health != values.end() ? health->second : -1.f)
                               << " Dead=" << pResp->IsDead << '\n' << std::flush;
+                }
+            }
+            else if (IsQerMode() && QerKind() == "health-state" && pResp->Owner)
+            {
+                const auto& values = pResp->AllActorValues.ActorValuesList;
+                const auto health = values.find(24);
+                std::cout << "[client] QER_HEALTH: Cookie=" << pResp->Cookie
+                          << " Health=" << (health != values.end() ? health->second : -1.f) << '\n' << std::flush;
+                if (pResp->Cookie == 501 || pResp->Cookie == 502)
+                {
+                    RequestHealthChangeBroadcast change;
+                    change.Id = pResp->ServerId;
+                    change.DeltaHealth = pResp->Cookie == 501 ? -25.f : 10.f;
+                    SendMsg(change);
+                    SendMsg(MakeQerRequest(pResp->Cookie + 1, false));
                 }
             }
             else if (IsQerMode() && QerKind() == "restart" && m_assignResponses.size() == 1)

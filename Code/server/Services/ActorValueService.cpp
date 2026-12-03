@@ -111,8 +111,8 @@ void ActorValueService::OnHealthChangeBroadcast(const PacketEvent<RequestHealthC
     spdlog::debug("Applying health change of {} to server id {:x} for player {:X}", message.DeltaHealth, message.Id, acMessage.pPlayer->GetId());
 
     auto& actorValuesComponent = actorValuesView.get<ActorValuesComponent>(*it);
-    auto currentHealth = actorValuesComponent.CurrentActorValues.ActorValuesList[24];
-    actorValuesComponent.CurrentActorValues.ActorValuesList[24] = currentHealth - message.DeltaHealth;
+    // Damage is negative and healing is positive, matching the live client update.
+    actorValuesComponent.CurrentActorValues.ActorValuesList[24] += message.DeltaHealth;
 
     NotifyHealthChangeBroadcast notify;
     notify.Id = message.Id;
