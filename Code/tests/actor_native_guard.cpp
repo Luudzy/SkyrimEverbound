@@ -125,7 +125,7 @@ TEST_CASE("ActorNativeGuard skips redundant same-cell MoveTo, preserves engine f
     CHECK_FALSE(ShouldSkipRedundantSameCellMoveTo(true, false, 0, 0.f));
 
     // Remote action flags1 merge preserves local sitSleepState (bits 14..17) and knockState (bits 25..27)
-    // while still syncing locomotion, flyState, lifeState (bleedout), and meleeAttackState.
+    // while still syncing locomotion, flyState, bleedout lifeState (8), and meleeAttackState.
     const uint32_t cLocalFlags = (3u << 14) | (2u << 25) | 0x00000010u;
     const uint32_t cRemoteFlags = (7u << 14) | (6u << 25) | (8u << 21) | 0x00000080u;
     const uint32_t cMerged = MergeRemoteActionFlags1(cLocalFlags, cRemoteFlags);
@@ -134,15 +134,101 @@ TEST_CASE("ActorNativeGuard skips redundant same-cell MoveTo, preserves engine f
     CHECK(((cMerged >> 21) & 0xFu) == 8u);
     CHECK((cMerged & 0xFFu) == 0x80u);
 
-    // Stuck live knockdown ragdoll recovers after >= 1500 ms sustained drift (>= 24u), or immediately on > 256u / teleport.
+    // Remote action flags1 merge rejects kDying (1) and kDead (2) lifeState so actions never spoof IsDead() without KillImpl.
+    const uint32_t cMergedDying = MergeRemoteActionFlags1(0u, (1u << 21) | 0x00000040u);
+    CHECK(((cMergedDying >> 21) & 0xFu) == 0u);
+    CHECK((cMergedDying & 0xFFu) == 0x40u);
+    const uint32_t cMergedDead = MergeRemoteActionFlags1(0u, (2u << 21) | 0x00000020u);
+    CHECK(((cMergedDead >> 21) & 0xFu) == 0u);
+    CHECK((cMergedDead & 0xFFu) == 0x20u);
+
+    // Stale furniture ExitFurniture attempts enforce occupiedFurniture check, 2000ms cooldown, and max-2 attempt cap.
+    double furnCooldownMs = 0.0;
+    uint8_t furnAttempts = 0;
+    CHECK_FALSE(ShouldAttemptStaleFurnitureExit(3, false, 16.0, furnCooldownMs, furnAttempts));
+    CHECK(ShouldAttemptStaleFurnitureExit(3, true, 16.0, furnCooldownMs, furnAttempts));
+    CHECK(furnAttempts == 1);
+    // Repeated frames during cooldown must NOT re-trigger ExitFurniture.
+    CHECK_FALSE(ShouldAttemptStaleFurnitureExit(3, true, 250.0, furnCooldownMs, furnAttempts));
+    for (int i = 0; i < 6; ++i)
+        CHECK_FALSE(ShouldAttemptStaleFurnitureExit(3, true, 250.0, furnCooldownMs, furnAttempts));
+    CHECK(ShouldAttemptStaleFurnitureExit(3, true, 250.0, furnCooldownMs, furnAttempts));
+    CHECK(furnAttempts == 2);
+    // After kMaxFurnitureExitAttempts (2), never loop even once cooldown expires.
+    for (int i = 0; i < 10; ++i)
+        CHECK_FALSE(ShouldAttemptStaleFurnitureExit(3, true, 250.0, furnCooldownMs, furnAttempts));
+    // Clearing sitSleepState resets attempts and cooldown.
+    CHECK_FALSE(ShouldAttemptStaleFurnitureExit(0, false, 16.0, furnCooldownMs, furnAttempts));
+    CHECK(furnAttempts == 0);
+    CHECK(furnCooldownMs == 0.0);
+
+    // Stuck live knockdown ragdoll recovers after >= 1500 ms sustained drift (>= 24u), or immediately on > 256u / teleport,
+    // and enforces a 2000 ms cooldown so MoveTo can never fire every frame.
     double ragdollDriftMs = 0.0;
-    CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(true, 3, true, 400.f * 400.f, 250.0, ragdollDriftMs));
-    CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(false, 0, true, 400.f * 400.f, 250.0, ragdollDriftMs));
-    CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(false, 2, false, 12.f * 12.f, 250.0, ragdollDriftMs));
+    double ragdollCooldownMs = 0.0;
+    CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(true, 3, true, 400.f * 400.f, 250.0, ragdollDriftMs, ragdollCooldownMs));
+    CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(false, 0, true, 400.f * 400.f, 250.0, ragdollDriftMs, ragdollCooldownMs));
+    CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(false, 2, false, 12.f * 12.f, 250.0, ragdollDriftMs, ragdollCooldownMs));
     for (int i = 0; i < 5; ++i)
-        CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(false, 2, false, 64.f * 64.f, 250.0, ragdollDriftMs));
-    CHECK(ShouldRecoverStuckKnockdownRagdoll(false, 2, false, 64.f * 64.f, 250.0, ragdollDriftMs));
+        CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(false, 2, false, 64.f * 64.f, 250.0, ragdollDriftMs, ragdollCooldownMs));
+    CHECK(ShouldRecoverStuckKnockdownRagdoll(false, 2, false, 64.f * 64.f, 250.0, ragdollDriftMs, ragdollCooldownMs));
     CHECK(ragdollDriftMs == 0.0);
-    CHECK(ShouldRecoverStuckKnockdownRagdoll(false, 2, false, 300.f * 300.f, 16.0, ragdollDriftMs));
-    CHECK(ShouldRecoverStuckKnockdownRagdoll(false, 2, true, 16.f, 16.0, ragdollDriftMs));
+    // Immediate next frame even with >256u or teleport is blocked by cooldown.
+    CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(false, 2, false, 300.f * 300.f, 16.0, ragdollDriftMs, ragdollCooldownMs));
+    CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(false, 2, true, 300.f * 300.f, 250.0, ragdollDriftMs, ragdollCooldownMs));
+    // Once cooldown expires, >256u or teleport can trigger recovery again.
+    for (int i = 0; i < 7; ++i)
+        CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(false, 2, true, 300.f * 300.f, 250.0, ragdollDriftMs, ragdollCooldownMs));
+    CHECK(ShouldRecoverStuckKnockdownRagdoll(false, 2, false, 300.f * 300.f, 250.0, ragdollDriftMs, ragdollCooldownMs));
+    // Clearing knockState resets cooldown.
+    CHECK_FALSE(ShouldRecoverStuckKnockdownRagdoll(false, 0, false, 0.f, 16.0, ragdollDriftMs, ragdollCooldownMs));
+    CHECK(ragdollCooldownMs == 0.0);
+    CHECK(ShouldRecoverStuckKnockdownRagdoll(false, 2, true, 16.f, 16.0, ragdollDriftMs, ragdollCooldownMs));
+}
+
+TEST_CASE("ActorNativeGuard enforces #69 loadedCellData, #645 essential zero-HP, and #334 mounted teleport guards", "[actor.native]")
+{
+    // #69: Non-player MoveTo requires a non-null, loaded target cell (loadedCellData != nullptr);
+    // PlayerCharacter (0x14) routes through FastTravel and may target unloaded cells if non-null.
+    CHECK_FALSE(CanMoveActorToCell(false, false, false));
+    CHECK_FALSE(CanMoveActorToCell(false, true, false));
+    CHECK(CanMoveActorToCell(false, true, true));
+    CHECK_FALSE(CanMoveActorToCell(true, false, false));
+    CHECK(CanMoveActorToCell(true, true, false));
+    CHECK(CanMoveActorToCell(true, true, true));
+
+    // #645: Zero-health broadcast must never invoke Kill() on players, essential NPCs, or already-dead actors,
+    // and ClampRemoteHealthBeforeForce must keep essential/player remote health > 0 before ForceActorValue.
+    CHECK(ShouldKillRemoteOnZeroHealth(false, false, false, 0.f));
+    CHECK(ShouldKillRemoteOnZeroHealth(false, false, false, -25.f));
+    CHECK_FALSE(ShouldKillRemoteOnZeroHealth(false, false, false, 1.f));
+    CHECK_FALSE(ShouldKillRemoteOnZeroHealth(true, false, false, 0.f));
+    CHECK_FALSE(ShouldKillRemoteOnZeroHealth(false, true, false, 0.f));
+    CHECK_FALSE(ShouldKillRemoteOnZeroHealth(false, false, true, 0.f));
+    CHECK(ClampRemoteHealthBeforeForce(false, true, false, 0.f) == 1.f);
+    CHECK(ClampRemoteHealthBeforeForce(false, true, false, -40.f) == 1.f);
+    CHECK(ClampRemoteHealthBeforeForce(true, false, false, -10.f) == 1.f);
+    CHECK(ClampRemoteHealthBeforeForce(false, true, false, 25.f) == 25.f);
+    CHECK(ClampRemoteHealthBeforeForce(false, false, false, 0.f) == 0.f);
+    CHECK(ClampRemoteHealthBeforeForce(false, false, true, 0.f) == 0.f);
+
+    // EVB-NAT-06: Deferred spawn worldspace/cell gating allows unloaded exterior cells in the same worldspace
+    // while rejecting interior cells and mismatched worldspaces.
+    CHECK(ShouldSpawnDeferredRemoteActor(false, 0u, 0x9644u, 0u, true, 0u, 0x9644u, false));
+    CHECK_FALSE(ShouldSpawnDeferredRemoteActor(false, 0u, 0x9644u, 0u, true, 0u, 0x9645u, false));
+    // Exterior player (0x3C): reject resolved interior cell (worldspace 0) and resolved other worldspace (0x3D).
+    CHECK_FALSE(ShouldSpawnDeferredRemoteActor(true, 0x3Cu, 0x9644u, 0u, true, 0u, 0x100u, true));
+    CHECK_FALSE(ShouldSpawnDeferredRemoteActor(true, 0x3Cu, 0x9644u, 0u, true, 0x3Du, 0x200u, true));
+    // Exterior player (0x3C): reject unloaded cell with known mismatched movement worldspace (0x3D).
+    CHECK_FALSE(ShouldSpawnDeferredRemoteActor(true, 0x3Cu, 0x9644u, 0x3Du, false, 0u, 0x300u, true));
+    // Exterior player (0x3C): allow unloaded exterior cell when in loaded grid and worldspace matches or is unknown.
+    CHECK(ShouldSpawnDeferredRemoteActor(true, 0x3Cu, 0x9644u, 0x3Cu, false, 0u, 0x300u, true));
+    CHECK(ShouldSpawnDeferredRemoteActor(true, 0x3Cu, 0x9644u, 0u, false, 0u, 0x300u, true));
+    CHECK_FALSE(ShouldSpawnDeferredRemoteActor(true, 0x3Cu, 0x9644u, 0x3Cu, false, 0u, 0x300u, false));
+
+    // #334: Peer teleportation requires a valid unmounted player and resolved target cell.
+    CHECK(CanPlayerTeleportToPeer(true, false, true));
+    CHECK_FALSE(CanPlayerTeleportToPeer(true, true, true));
+    CHECK_FALSE(CanPlayerTeleportToPeer(false, false, true));
+    CHECK_FALSE(CanPlayerTeleportToPeer(true, false, false));
 }

@@ -12,13 +12,19 @@ inline constexpr float kFurnitureDriftRadiusSq = 128.f * 128.f;
 inline constexpr float kFurnitureStaleDriftMinSq = 24.f * 24.f;
 inline constexpr double kFurnitureStaleSeatRecoveryMs = 1500.0;
 inline constexpr double kFurnitureStaleSeatMaxStepMs = 250.0;
+inline constexpr double kFurnitureExitCooldownMs = 2000.0;
+inline constexpr uint8_t kMaxFurnitureExitAttempts = 2;
 inline constexpr float kRedundantMoveToRadiusSq = 24.f * 24.f;
 inline constexpr float kCorpseRagdollDriftRadiusSq = 256.f * 256.f;
 inline constexpr double kKnockdownStaleRecoveryMs = 1500.0;
+inline constexpr double kRagdollRecoveryCooldownMs = 2000.0;
 inline constexpr float kGroundTeleportDistance = 1024.f;
 inline constexpr float kDragonFlightTeleportDistance = 4096.f;
 // Engine-managed ActorState::flags1 bitfields (1.7.104.0): sitSleepState (bits 14..17) | knockState (bits 25..27).
 inline constexpr uint32_t kEngineManagedFlags1Mask = 0x0003C000u | 0x0E000000u;
+inline constexpr uint32_t kLifeStateFlags1Mask = 0x01E00000u;
+inline constexpr uint32_t kLifeStateDying = 1u;
+inline constexpr uint32_t kLifeStateDead = 2u;
 
 enum class RemoteActionDecision : uint8_t
 {
@@ -208,33 +214,81 @@ enum class MountReadiness : uint8_t
 
 /**
  * @brief Merges remote ActionEvent::State1 into local ActorState::flags1 while preserving engine-managed
- * sitSleepState (bits 14..17) and knockState (bits 25..27) so stale network action snapshots cannot spoof
- * Havok ragdoll or furniture occupancy without the matching local controller state.
+ * sitSleepState (bits 14..17) and knockState (bits 25..27), and rejecting remote kDying/kDead lifeState
+ * bits (1 or 2) so network actions cannot spoof IsDead() == true without KillImpl/ragdoll.
  */
 [[nodiscard]] inline constexpr uint32_t MergeRemoteActionFlags1(
     const uint32_t aLocalFlags1, const uint32_t aRemoteFlags1) noexcept
 {
-    return (aLocalFlags1 & kEngineManagedFlags1Mask) | (aRemoteFlags1 & ~kEngineManagedFlags1Mask);
+    uint32_t preserveMask = kEngineManagedFlags1Mask;
+    const uint32_t cRemoteLifeState = (aRemoteFlags1 & kLifeStateFlags1Mask) >> 21u;
+    if (cRemoteLifeState == kLifeStateDying || cRemoteLifeState == kLifeStateDead)
+        preserveMask |= kLifeStateFlags1Mask;
+    return (aLocalFlags1 & preserveMask) | (aRemoteFlags1 & ~preserveMask);
+}
+
+/**
+ * @brief Gates stale-furniture ExitFurniture(true) attempts with a cooldown and attempt cap so
+ * InterpolationSystem never enters a 60Hz native-call loop if a replica's sitSleepState does not
+ * synchronously clear (e.g. non-furniture ambush or deferred exit).
+ */
+[[nodiscard]] inline constexpr bool ShouldAttemptStaleFurnitureExit(
+    const uint32_t aSitSleepState, const bool aHasOccupiedFurniture, const double aDeltaMs,
+    double& aCooldownMs, uint8_t& aAttempts) noexcept
+{
+    if (aSitSleepState == 0)
+    {
+        aCooldownMs = 0.0;
+        aAttempts = 0;
+        return false;
+    }
+
+    const double cClampedDeltaMs = aDeltaMs > 0.0 ? (aDeltaMs < kFurnitureStaleSeatMaxStepMs ? aDeltaMs : kFurnitureStaleSeatMaxStepMs) : 0.0;
+    if (aCooldownMs > 0.0)
+    {
+        aCooldownMs -= cClampedDeltaMs;
+        if (aCooldownMs < 0.0)
+            aCooldownMs = 0.0;
+    }
+
+    if (!aHasOccupiedFurniture || aCooldownMs > 0.0 || aAttempts >= kMaxFurnitureExitAttempts)
+        return false;
+
+    aCooldownMs = kFurnitureExitCooldownMs;
+    ++aAttempts;
+    return true;
 }
 
 /**
  * @brief Detects when a LIVE remote actor (e.g. a player knocked down by a dungeon trap) is stuck in
  * Havok knockdown (knockState != 0) after the owner has stood up and moved away (>= 24u for >= 1500 ms,
- * > 256u, or teleported). Never fires on dead corpses.
+ * > 256u, or teleported), enforced by a cooldown so MoveTo recovery can never loop every frame.
+ * Never fires on dead corpses.
  */
 [[nodiscard]] inline constexpr bool ShouldRecoverStuckKnockdownRagdoll(
     const bool aIsDead, const uint32_t aKnockState, const bool aIsTeleport, const float aDistanceSq,
-    const double aDeltaMs, double& aAccumulatedDriftMs) noexcept
+    const double aDeltaMs, double& aAccumulatedDriftMs, double& aCooldownMs) noexcept
 {
     if (aIsDead || aKnockState == 0)
     {
         aAccumulatedDriftMs = 0.0;
+        aCooldownMs = 0.0;
+        return false;
+    }
+
+    const double cClampedDeltaMs = aDeltaMs > 0.0 ? (aDeltaMs < kFurnitureStaleSeatMaxStepMs ? aDeltaMs : kFurnitureStaleSeatMaxStepMs) : 0.0;
+    if (aCooldownMs > 0.0)
+    {
+        aCooldownMs -= cClampedDeltaMs;
+        if (aCooldownMs < 0.0)
+            aCooldownMs = 0.0;
         return false;
     }
 
     if (aIsTeleport || aDistanceSq > kCorpseRagdollDriftRadiusSq)
     {
         aAccumulatedDriftMs = 0.0;
+        aCooldownMs = kRagdollRecoveryCooldownMs;
         return true;
     }
 
@@ -244,14 +298,89 @@ enum class MountReadiness : uint8_t
         return false;
     }
 
-    const double cClampedDeltaMs = aDeltaMs > 0.0 ? (aDeltaMs < kFurnitureStaleSeatMaxStepMs ? aDeltaMs : kFurnitureStaleSeatMaxStepMs) : 0.0;
     aAccumulatedDriftMs += cClampedDeltaMs;
     if (aAccumulatedDriftMs >= kKnockdownStaleRecoveryMs)
     {
         aAccumulatedDriftMs = 0.0;
+        aCooldownMs = kRagdollRecoveryCooldownMs;
         return true;
     }
 
     return false;
+}
+
+/**
+ * @brief Verified 1.7.104.0 TESObjectCELL::IncQueuedRefCount (ID 19151, VA 0x1402c9740) unconditionally
+ * dereferences cell->loadedCellData (+0x130) + 0x170, and IOManager::QueueTaskForRef (0x140195c90) invokes
+ * it without checking loadedCellData != nullptr (#69). Player MoveTo (ID 56626) routes through FastTravel
+ * and safely loads unloaded target cells, whereas non-player actors must only MoveTo a loaded target cell.
+ */
+[[nodiscard]] inline constexpr bool CanMoveActorToCell(
+    const bool aIsPlayer, const bool aHasTargetCell, const bool aTargetCellLoaded) noexcept
+{
+    return aHasTargetCell && (aIsPlayer || aTargetCellLoaded);
+}
+
+/**
+ * @brief Verified 1.7.104.0 Actor::KillImpl (0x1406a9e50) puts essential actors into bleedout while remote
+ * HookActorProcess suppresses Skyrim's local bleedout recovery tick (#645). Never invoke Kill() from a
+ * zero-health broadcast on players or essential NPCs; let owner bleedout/recovery and authoritative
+ * NotifyDeathStateChange govern essential actors.
+ */
+[[nodiscard]] inline constexpr bool ShouldKillRemoteOnZeroHealth(
+    const bool aIsPlayer, const bool aIsEssential, const bool aIsDead, const float aHealth) noexcept
+{
+    return !aIsPlayer && !aIsEssential && !aIsDead && aHealth <= 0.f;
+}
+
+/**
+ * @brief Verified 1.7.104.0 Actor::RestoreActorValue (0x1406c5220, via Actor::ActorValueOwner::ForceCurrent
+ * vtable[+0xB8] slot 6 = 0x1406c51f0) calls Actor::HandleHealthDamage (vtable[+0x820] = 0x1406cc3d0 ->
+ * 0x1406cef50 / 0x1406779c0 KillQueued) whenever ForceMode::DAMAGE lowers kHealth (0x18). For remote
+ * essential NPCs and remote players where ShouldKillRemoteOnZeroHealth is false, clamp target health
+ * above zero before ForceActorValue so the engine cannot enter unrecoverable remote bleedout (#645).
+ */
+[[nodiscard]] inline constexpr float ClampRemoteHealthBeforeForce(
+    const bool aIsPlayer, const bool aIsEssential, const bool aIsDead, const float aTargetHealth) noexcept
+{
+    if (!aIsDead && aTargetHealth <= 0.f && !ShouldKillRemoteOnZeroHealth(aIsPlayer, aIsEssential, aIsDead, aTargetHealth))
+        return 1.f;
+    return aTargetHealth;
+}
+
+/**
+ * @brief Gates deferred remote spawns in RunSpawnUpdates without dropping unloaded exterior cells.
+ * Exterior TESObjectCELL forms are lazy-loaded in Skyrim SE so TESForm::GetById may return nullptr;
+ * reject interior cells (resolved worldspace == 0) and any known worldspace mismatch, while allowing
+ * unloaded same-worldspace exterior cells once inside the loaded exterior grid.
+ */
+[[nodiscard]] inline constexpr bool ShouldSpawnDeferredRemoteActor(
+    const bool aPlayerIsExterior, const uint32_t aPlayerWorldSpaceId, const uint32_t aPlayerCellId,
+    const uint32_t aKnownWorldSpaceId, const bool aSpawnCellResolved, const uint32_t aResolvedSpawnCellWorldSpaceId,
+    const uint32_t aSpawnCellId, const bool aInExteriorGrid) noexcept
+{
+    if (!aPlayerIsExterior)
+        return aSpawnCellId != 0u && aSpawnCellId == aPlayerCellId;
+
+    if (!aInExteriorGrid || aPlayerWorldSpaceId == 0u)
+        return false;
+
+    if (aSpawnCellResolved && aResolvedSpawnCellWorldSpaceId != aPlayerWorldSpaceId)
+        return false;
+
+    if (aKnownWorldSpaceId != 0u && aKnownWorldSpaceId != aPlayerWorldSpaceId)
+        return false;
+
+    return true;
+}
+
+/**
+ * @brief Verified 1.7.104.0 Actor::IsOnMount (ID 54949, VA 0x140a0d710). Calling MoveTo on a mounted player
+ * leaves the player trapped underground (#334); require the player to dismount before peer teleportation.
+ */
+[[nodiscard]] inline constexpr bool CanPlayerTeleportToPeer(
+    const bool aHasPlayer, const bool aIsOnMount, const bool aHasTargetCell) noexcept
+{
+    return aHasPlayer && !aIsOnMount && aHasTargetCell;
 }
 } // namespace ActorNativeGuard

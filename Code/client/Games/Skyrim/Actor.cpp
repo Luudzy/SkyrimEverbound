@@ -216,12 +216,18 @@ void Actor::QueueUpdate() noexcept
 
 GamePtr<Actor> Actor::Create(TESNPC* apBaseForm) noexcept
 {
+    const auto pPlayer = static_cast<Actor*>(GetById(0x14));
+    if (!pPlayer || !pPlayer->parentCell || !pPlayer->parentCell->loadedCellData)
+    {
+        spdlog::warn("Actor::Create: skipped spawn because player parent cell is null or unloaded (#69)");
+        return nullptr;
+    }
+
     auto pActor = New();
     // Prevent saving
     pActor->SetSkipSaveFlag(true);
     pActor->GetExtension()->SetRemote(true);
 
-    const auto pPlayer = static_cast<Actor*>(GetById(0x14));
     auto pCell = pPlayer->parentCell;
     const auto pWorldSpace = pPlayer->GetWorldSpace();
 
@@ -312,9 +318,11 @@ void Actor::SetWeaponDrawnEx(bool aDraw) noexcept
         spdlog::debug("Setting weapon drawn after update: {:X}:{}, current state: {}", formID, aDraw, actorState.IsWeaponDrawn());
     }
 
-    g_forceAnimation = true;
+    const bool cPrevForceAnimation = g_forceAnimation;
+    if (const auto* pExt = GetExtension(); pExt && pExt->IsRemote())
+        g_forceAnimation = true;
     SetWeaponDrawn(aDraw);
-    g_forceAnimation = false;
+    g_forceAnimation = cPrevForceAnimation;
 }
 
 static thread_local bool s_execInitPackage = false;
@@ -860,11 +868,12 @@ void Actor::ExitFurniture(bool aInstant) noexcept
 {
     // Verified 1.7.104.0 Actor::ExitFurniture (ID 38697, VA 0x1406d2a40) dispatches furniture-exit
     // TESActionData through ActorMediator::PerformAction (ID 38949) and clears occupiedFurniture/sitSleepState.
-    // Scope g_forceAnimation so HookPerformAction allows the exit animation on remote actors (e.g. Draugrs)
-    // without echoing a network ActionEvent.
+    // Scope g_forceAnimation ONLY for remote actors so HookPerformAction allows the exit animation without
+    // suppressing upstream actions on local actors.
     ScopedReferencesOverride recursionGuard;
     const bool cPrevForceAnimation = g_forceAnimation;
-    g_forceAnimation = true;
+    if (const auto* pExt = GetExtension(); pExt && pExt->IsRemote())
+        g_forceAnimation = true;
 
     TP_THIS_FUNCTION(TExitFurniture, void, Actor, bool);
     POINTER_SKYRIMSE(TExitFurniture, s_exitFurniture, 38697);
@@ -897,6 +906,21 @@ bool Actor::IsDragon() const noexcept
     return BehaviorVar::IsDragon(pExtension->GraphDescriptorHash);
 }
 
+bool Actor::IsOnMount() const noexcept
+{
+    PAPYRUS_FUNCTION(bool, Actor, IsOnMount);
+    return s_pIsOnMount(this);
+}
+
+bool Actor::IsEssentialEx() const noexcept
+{
+    if (IsEssential())
+        return true;
+
+    const TESNPC* pBase = Cast<TESNPC>(baseForm);
+    return pBase && pBase->actorData.IsEssential();
+}
+
 void Actor::Kill() noexcept
 {
     // Never kill players
@@ -907,10 +931,11 @@ void Actor::Kill() noexcept
     LogWeaponEntries("kill-to-match", formID, GetActorInventory());
 
     // 1.7.104.0 Actor::KillImpl (vtable 0x10E, 0x1406a9e50) dispatches internal TESActionData through
-    // ActorMediator::PerformAction; enable g_forceAnimation so HookPerformAction allows it on remote actors
-    // without echoing a network ActionEvent.
+    // ActorMediator::PerformAction; enable g_forceAnimation ONLY for remote actors so HookPerformAction
+    // allows it on remote replicas while local actors still emit upstream death actions normally.
     const bool cPrevForceAnimation = g_forceAnimation;
-    g_forceAnimation = true;
+    if (pExtension->IsRemote())
+        g_forceAnimation = true;
     KillImpl(nullptr, 100.f, true, true);
     g_forceAnimation = cPrevForceAnimation;
 

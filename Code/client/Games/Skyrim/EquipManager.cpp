@@ -100,10 +100,11 @@ void* EquipManager::Equip(Actor* apActor, TESForm* apItem, ExtraDataList* apExtr
 
     ScopedEquipOverride equipOverride;
     // 1.7.104.0 ID 38929 calls Actor::DrawWeaponMagicHands (vtable +0x590) when equipping a weapon onto an actor
-    // with weapon drawn; scope g_forceAnimation so HookPerformAction allows 3D hand attachment on remote actors
-    // without echoing a network ActionEvent.
+    // with weapon drawn; scope g_forceAnimation ONLY for remote actors so HookPerformAction allows 3D hand
+    // attachment without suppressing upstream actions on local actors.
     const bool cPrevForceAnimation = g_forceAnimation;
-    g_forceAnimation = true;
+    if (apActor && apActor->GetExtension() && apActor->GetExtension()->IsRemote())
+        g_forceAnimation = true;
 
     spdlog::debug("Call Actor[{:X}]::Equip(), item id: {:X}, extra data? {}, count: {}", apActor->formID, apItem->formID, (bool)apExtraDataList, aCount);
 
@@ -119,7 +120,8 @@ void* EquipManager::UnEquip(Actor* apActor, TESForm* apItem, ExtraDataList* apEx
 
     ScopedEquipOverride equipOverride;
     const bool cPrevForceAnimation = g_forceAnimation;
-    g_forceAnimation = true;
+    if (apActor && apActor->GetExtension() && apActor->GetExtension()->IsRemote())
+        g_forceAnimation = true;
 
     spdlog::debug("Call Actor[{:X}]::UnEquip(), item id: {:X}, extra data? {}, count: {}", apActor->formID, apItem->formID, (bool)apExtraDataList, aCount);
 

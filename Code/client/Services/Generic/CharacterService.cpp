@@ -171,12 +171,84 @@ void LogActorLifecycle(const char* apEvent, const uint32_t aFormId, const uint32
         Lifecycle::Recorder::Get().Record(event, Lifecycle::Phase::Point, aServerId, aFormId, aEpoch, aOwnerId, 0, cBindingGen);
     }
 }
+
+struct ReconciliationBinding
+{
+    static std::optional<ReconciliationBinding> Capture(World& aWorld, const entt::entity aEntity, const uint32_t aEpoch) noexcept
+    {
+        const auto* pForm = aWorld.try_get<FormIdComponent>(aEntity);
+        const auto* pLocal = aWorld.try_get<LocalComponent>(aEntity);
+        const auto* pRemote = aWorld.try_get<RemoteComponent>(aEntity);
+        if (!pForm || (pLocal != nullptr) == (pRemote != nullptr))
+            return std::nullopt;
+
+        const uint32_t cServerId = pLocal ? pLocal->Id : pRemote->Id;
+        const uint32_t cEpoch = pLocal ? pLocal->OwnershipEpoch : pRemote->OwnershipEpoch;
+        auto& bindings = aWorld.GetActorBindings();
+        const uint32_t cGeneration = bindings.GetGeneration(cServerId);
+        if (cEpoch == 0 || cEpoch != aEpoch || cGeneration == 0)
+            return std::nullopt;
+
+        return ReconciliationBinding{aEntity, pForm->Id, cServerId, cEpoch, cGeneration, bindings.GetSession(), pLocal != nullptr};
+    }
+
+    Actor* Resolve(World& aWorld) const noexcept
+    {
+        auto& bindings = aWorld.GetActorBindings();
+        if (!aWorld.valid(Entity) || bindings.GetSession() != Session || !bindings.IsBindingCurrent(ServerId, Epoch, Generation))
+            return nullptr;
+
+        const auto* pForm = aWorld.try_get<FormIdComponent>(Entity);
+        const auto* pLocal = aWorld.try_get<LocalComponent>(Entity);
+        const auto* pRemote = aWorld.try_get<RemoteComponent>(Entity);
+        if (!pForm || pForm->Id != FormId)
+            return nullptr;
+        if (Local ? (!pLocal || pRemote || pLocal->Id != ServerId || pLocal->OwnershipEpoch != Epoch)
+                  : (!pRemote || pLocal || pRemote->Id != ServerId || pRemote->OwnershipEpoch != Epoch))
+            return nullptr;
+        return Cast<Actor>(TESForm::GetById(FormId));
+    }
+
+    entt::entity Entity;
+    uint32_t FormId;
+    uint32_t ServerId;
+    uint32_t Epoch;
+    uint32_t Generation;
+    uint32_t Session;
+    bool Local;
+};
+
+ActorValues SanitizeActorValuesBeforeKill(const ActorValues& acValues, const bool aClampLethalHealth) noexcept
+{
+    if (!aClampLethalHealth)
+        return acValues;
+
+    ActorValues sanitized = acValues;
+    const auto it = sanitized.ActorValuesList.find(ActorValueInfo::kHealth);
+    if (it != sanitized.ActorValuesList.end() && it->second <= 0.f)
+        sanitized.ActorValuesList[ActorValueInfo::kHealth] = 1.f;
+    return sanitized;
+}
 } // namespace
 
 void CharacterService::ReconcileActorData(
     const entt::entity aEntity, Actor* apActor, const uint32_t aOwnershipEpoch, const ActorData& acActorData, const bool aApplyInventory, const bool aIsLocalOwner) noexcept
 {
-    if (auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(aEntity))
+    WaitingFor3D* pWaitingFor3D = m_world.try_get<WaitingFor3D>(aEntity);
+    if (!pWaitingFor3D && !aIsLocalOwner && apActor && acActorData.IsDead && !apActor->GetNiNode())
+    {
+        const auto* pRemote = m_world.try_get<RemoteComponent>(aEntity);
+        if (!pRemote || pRemote->OwnershipEpoch != aOwnershipEpoch)
+            return;
+
+        CharacterSpawnRequest pending;
+        pending.ServerId = pRemote->Id;
+        pending.OwnershipEpoch = aOwnershipEpoch;
+        // Assignment supplies values and inventory. Factions stay native until a faction update arrives.
+        pWaitingFor3D = &m_world.emplace<WaitingFor3D>(aEntity, pending, false);
+    }
+
+    if (pWaitingFor3D)
     {
         if (pWaitingFor3D->SpawnRequest.OwnershipEpoch != aOwnershipEpoch)
         {
@@ -189,6 +261,7 @@ void CharacterService::ReconcileActorData(
         pWaitingFor3D->SpawnRequest.IsDead = acActorData.IsDead;
         pWaitingFor3D->SpawnRequest.IsWeaponDrawn = acActorData.IsWeaponDrawn;
         pWaitingFor3D->SpawnRequest.OwnershipEpoch = aOwnershipEpoch;
+        pWaitingFor3D->MarkSnapshotChanged();
     }
 
     if (!apActor)
@@ -196,12 +269,23 @@ void CharacterService::ReconcileActorData(
 
     // STAB-029/030/031 instrumentation: the actor state seen at every reconciliation (spawn, ownership transfer),
     // so a seated/lying/unequipped actor can be matched to the exact step. No engine call beyond existing wrappers.
+    const bool cHas3D = apActor->GetNiNode() != nullptr;
     spdlog::info(
         "[ActorState] {:X} epoch {} owner {} dead {} (server {}) weaponDrawn {} (server {}) has3D {} cell {:X} reconciliation {} waitingFor3D {} serverInventory {} entries",
         apActor->formID, aOwnershipEpoch, aIsLocalOwner, apActor->IsDead(), acActorData.IsDead, apActor->actorState.IsWeaponDrawn(), acActorData.IsWeaponDrawn,
-        apActor->GetNiNode() != nullptr, apActor->parentCell ? apActor->parentCell->formID : 0u, static_cast<int>(apActor->GetExtension()->Reconciliation),
-        m_world.try_get<WaitingFor3D>(aEntity) != nullptr, acActorData.InitialInventory.Entries.size());
+        cHas3D, apActor->parentCell ? apActor->parentCell->formID : 0u, static_cast<int>(apActor->GetExtension()->Reconciliation),
+        pWaitingFor3D != nullptr, acActorData.InitialInventory.Entries.size());
 
+    // For remote actors still waiting on 3D, WaitingFor3D already absorbed the canonical state above.
+    // Do not fall through and call SetActorValues(kHealth <= 0) or Kill() without 3D (skips Havok ragdoll).
+    if (!aIsLocalOwner && pWaitingFor3D)
+        return;
+
+    const auto cBinding = ReconciliationBinding::Capture(m_world, aEntity, aOwnershipEpoch);
+    if (!cBinding || cBinding->Resolve(m_world) != apActor)
+        return;
+
+    GamePtr<Actor> actorRef(apActor);
     const uint32_t cActorFormId = apActor->formID;
     const auto cDeathOrder = ActorNativeGuard::GetDeathReconcileOrder(apActor->IsDead(), acActorData.IsDead, aIsLocalOwner);
 
@@ -211,8 +295,8 @@ void CharacterService::ReconcileActorData(
         LogActorLifecycle("respawn_to_match", cActorFormId, kLifecycleUnknown, aOwnershipEpoch, 0u);
         spdlog::info("Respawning actor {:X} to match server state", cActorFormId);
         apActor->Respawn();
-        apActor = Cast<Actor>(TESForm::GetById(cActorFormId));
-        if (!apActor)
+        apActor = cBinding->Resolve(m_world);
+        if (apActor != *actorRef)
             return;
     }
     else if (apActor->IsDead() && !acActorData.IsDead && aIsLocalOwner)
@@ -222,17 +306,27 @@ void CharacterService::ReconcileActorData(
         spdlog::warn("Keeping actor {:X} dead although the server has it alive", cActorFormId);
     }
 
-    apActor->SetActorValues(acActorData.InitialActorValues);
+    // Clamp lethal health before SetActorInventory/Kill() so ForceActorValue cannot invoke KillImpl prematurely,
+    // and never push a remote essential NPC or remote player to <= 0 HP via ForceActorValue (#645).
+    const bool cDeferLethalHealthToKill = cDeathOrder == ActorNativeGuard::DeathReconcileOrder::KillAfter;
+    const bool cProtectRemoteZeroHealth = !aIsLocalOwner && !apActor->IsDead() &&
+        (apActor->GetExtension()->IsPlayer() || apActor->IsEssentialEx());
+    apActor->SetActorValues(SanitizeActorValuesBeforeKill(acActorData.InitialActorValues, cDeferLethalHealthToKill || cProtectRemoteZeroHealth));
+    apActor = cBinding->Resolve(m_world);
+    if (apActor != *actorRef)
+        return;
 
     if (aApplyInventory)
     {
         const Inventory currentInventory = apActor->GetActorInventory();
+        if (cBinding->Resolve(m_world) != *actorRef)
+            return;
         if (!currentInventory.MatchesSnapshot(acActorData.InitialInventory) ||
             currentInventory.CurrentMagicEquipment != acActorData.InitialInventory.CurrentMagicEquipment)
         {
             apActor->SetActorInventory(acActorData.InitialInventory);
-            apActor = Cast<Actor>(TESForm::GetById(cActorFormId));
-            if (!apActor)
+            apActor = cBinding->Resolve(m_world);
+            if (apActor != *actorRef)
                 return;
         }
     }
@@ -242,8 +336,8 @@ void CharacterService::ReconcileActorData(
         LogActorLifecycle("kill_to_match", cActorFormId, kLifecycleUnknown, aOwnershipEpoch, aIsLocalOwner ? 1u : 0u);
         spdlog::info("Killing actor {:X} to match server state, local owner: {}", cActorFormId, aIsLocalOwner);
         apActor->Kill();
-        apActor = Cast<Actor>(TESForm::GetById(cActorFormId));
-        if (!apActor)
+        apActor = cBinding->Resolve(m_world);
+        if (apActor != *actorRef)
             return;
     }
 
@@ -577,6 +671,9 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
 
         m_weaponDrawUpdates.erase(pActor->formID);
 
+        // Enforce strict LocalComponent vs RemoteComponent mutual exclusion (#214) while preserving PlayerComponent.
+        m_world.remove<FaceGenComponent, InterpolationComponent, RemoteAnimationComponent, RemoteComponent, CacheComponent, WaitingFor3D>(cEntity);
+
         auto& localAnimationComponent = m_world.emplace_or_replace<LocalAnimationComponent>(cEntity);
 
         if (auto* pEarlyAnimComponent = m_world.try_get<EarlyAnimationBufferComponent>(cEntity))
@@ -597,6 +694,8 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
     {
         spdlog::info("Received remote actor, form id: {:X}, isweapondrawn: {}", pActor->formID, acMessage.IsWeaponDrawn);
 
+        // Enforce strict LocalComponent vs RemoteComponent mutual exclusion (#214).
+        m_world.remove<LocalAnimationComponent, LocalComponent>(cEntity);
         m_world.emplace_or_replace<RemoteComponent>(cEntity, acMessage.ServerId, formIdComponent->Id, acMessage.OwnershipEpoch);
 
         pActor->GetExtension()->SetRemote(true);
@@ -611,13 +710,35 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         m_world.emplace_or_replace<ReplayedActionsDebugComponent>(cEntity, acMessage.ActionsToReplay);
 #endif
 
+        GamePtr<Actor> assignedActorRef(pActor);
+        const uint32_t cAssignedFormId = pActor->formID;
+        auto& bindings = m_world.GetActorBindings();
+        const uint32_t cGeneration = bindings.GetGeneration(acMessage.ServerId);
+        const uint32_t cSession = bindings.GetSession();
+        const auto cResolveAssignedActor = [&]() noexcept -> Actor* {
+            if (!m_world.valid(cEntity) || bindings.GetSession() != cSession ||
+                !bindings.IsBindingCurrent(acMessage.ServerId, acMessage.OwnershipEpoch, cGeneration) ||
+                m_world.all_of<LocalComponent>(cEntity))
+                return nullptr;
+            const auto* pCurrentForm = m_world.try_get<FormIdComponent>(cEntity);
+            const auto* pCurrentRemote = m_world.try_get<RemoteComponent>(cEntity);
+            if (!pCurrentForm || pCurrentForm->Id != cAssignedFormId || !pCurrentRemote || pCurrentRemote->Id != acMessage.ServerId)
+                return nullptr;
+            Actor* pCurrent = Cast<Actor>(TESForm::GetById(cAssignedFormId));
+            return pCurrent == *assignedActorRef ? pCurrent : nullptr;
+        };
+
         ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, actorData, true, false);
+        pActor = cResolveAssignedActor();
+        if (!pActor)
+            return;
 
         if (!MoveActor(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position))
-            spdlog::warn(__FUNCTION__ ": actor {:X} was not moved to its assigned position, the destination cell could not be resolved", pActor->formID);
+            spdlog::warn(__FUNCTION__ ": actor {:X} was not moved to its assigned position, the destination cell could not be resolved", cAssignedFormId);
 
-        // The owner's leveled pick rides the assignment response for actors we discovered ourselves
-        ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
+        // The owner's leveled pick rides the assignment response for actors we discovered ourselves.
+        if (Actor* pAssignedActor = cResolveAssignedActor())
+            ApplyLeveledNpcPick(pAssignedActor, acMessage.LeveledNpcPickId);
     }
 }
 
@@ -641,6 +762,8 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     Actor* pActor = nullptr;
 
     std::optional<entt::entity> entity;
+    bool createdEntity = false;
+    bool createdTempActor = false;
 
     // Custom forms
     if (acMessage.FormId == GameId{})
@@ -662,20 +785,29 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
                 return;
             }
 
-            pNpc->Deserialize(acMessage.AppearanceBuffer, acMessage.ChangeFlags);
         }
-        else
+
+        const PlayerCharacter* pPlayer = PlayerCharacter::Get();
+        if (!pPlayer || !pPlayer->parentCell || !pPlayer->parentCell->loadedCellData)
         {
-            // Players and npcs with temporary ref ids and base ids (usually random events)
-            pNpc = TESNPC::Create(acMessage.AppearanceBuffer, acMessage.ChangeFlags);
+            // Keep the reliable spawn and subsequent updates while the native destination is unavailable.
+            InitializeRemoteSpawn(m_world.create(), acMessage, 0);
+            return;
         }
+
+        if (pNpc)
+            pNpc->Deserialize(acMessage.AppearanceBuffer, acMessage.ChangeFlags);
+        else
+            pNpc = TESNPC::Create(acMessage.AppearanceBuffer, acMessage.ChangeFlags);
 
         if (pNpc)
             pActor = Actor::Create(pNpc);
 
         if (pActor)
         {
+            createdTempActor = true;
             entity = m_world.create();
+            createdEntity = true;
             if (acMessage.BaseId == GameId{})
                 FaceGenSystem::Setup(m_world, *entity, acMessage.FaceTints);
         }
@@ -714,9 +846,16 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         const auto itor = std::find_if(std::begin(view), std::end(view), [cActorId, view](entt::entity entity) { return view.get<FormIdComponent>(entity).Id == cActorId; });
 
         if (itor != std::end(view))
+        {
             entity = *itor;
+            // Strip local ownership components BEFORE mutating the actor as remote (#214 / EVB-NAT-09).
+            m_world.remove<LocalAnimationComponent, LocalComponent, WaitingForAssignmentComponent>(*entity);
+        }
         else
+        {
             entity = m_world.create();
+            createdEntity = true;
+        }
     }
 
     if (!pActor)
@@ -725,23 +864,71 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         return;
     }
 
-    LogActorLifecycle("spawn_request", pActor->formID, acMessage.ServerId, acMessage.OwnershipEpoch, acMessage.PlayerId);
+    GamePtr<Actor> actorRef(pActor);
+    const uint32_t cSpawnedFormId = pActor->formID;
+    const auto cCleanupAbortedSpawn = [&]() noexcept {
+        if (createdTempActor && cSpawnedFormId != 0u)
+            CharacterService::DeleteTempActor(cSpawnedFormId);
+        if (createdEntity && entity && m_world.valid(*entity))
+            m_world.destroy(*entity);
+    };
+    const auto cResolveSpawnedActor = [&]() noexcept -> Actor* {
+        if (!m_world.valid(*entity))
+            return nullptr;
+        Actor* pCurrent = Cast<Actor>(TESForm::GetById(cSpawnedFormId));
+        return pCurrent == *actorRef ? pCurrent : nullptr;
+    };
+
+    LogActorLifecycle("spawn_request", cSpawnedFormId, acMessage.ServerId, acMessage.OwnershipEpoch, acMessage.PlayerId);
     spdlog::info("CharacterSpawnRequest, server id: {:X}, form id: {:X}, dead: {}", acMessage.ServerId, pActor->formID, acMessage.IsDead);
 
     // Pending reconciliation re-enables the actor after applying the owner's pick.
     if (pActor->IsDisabled() && pActor->GetExtension()->Reconciliation != ActorExtension::ReconciliationStage::WaitingForDisable)
     {
-        spdlog::warn("Disabled actor is being re-enabled: {:X}", pActor->formID);
+        spdlog::warn("Disabled actor is being re-enabled: {:X}", cSpawnedFormId);
         pActor->EnableImpl();
+        pActor = cResolveSpawnedActor();
+        if (!pActor)
+        {
+            cCleanupAbortedSpawn();
+            return;
+        }
     }
 
     pActor->GetExtension()->SetRemote(true);
 
     pActor->rotation.x = acMessage.Rotation.x;
     pActor->rotation.z = acMessage.Rotation.y;
-    if (PlayerCharacter* pPlayer = PlayerCharacter::Get(); pPlayer && pPlayer->parentCell)
-        pActor->MoveTo(pPlayer->parentCell, acMessage.Position);
-    pActor->SetActorValues(acMessage.InitialActorValues);
+    if (PlayerCharacter* pPlayer = PlayerCharacter::Get();
+        pPlayer && pPlayer->parentCell && pPlayer->parentCell->loadedCellData)
+    {
+        const float cDx = acMessage.Position.x - pActor->position.x;
+        const float cDy = acMessage.Position.y - pActor->position.y;
+        const float cDz = acMessage.Position.z - pActor->position.z;
+        const float cDistSq = cDx * cDx + cDy * cDy + cDz * cDz;
+        if (!ActorNativeGuard::ShouldSkipRedundantSameCellMoveTo(
+                pActor->parentCell == pPlayer->parentCell, pActor->GetNiNode() != nullptr,
+                pActor->actorState.GetSitSleepState(), cDistSq))
+        {
+            pActor->MoveTo(pPlayer->parentCell, acMessage.Position);
+            pActor = cResolveSpawnedActor();
+            if (!pActor)
+            {
+                cCleanupAbortedSpawn();
+                return;
+            }
+        }
+    }
+    // Clamp lethal health until WaitingFor3D observes loaded 3D, and protect remote essential/player actors (#645).
+    const bool cClampSpawnHealth = acMessage.IsDead || pActor->GetNiNode() == nullptr ||
+        acMessage.IsPlayer || pActor->IsEssentialEx();
+    pActor->SetActorValues(SanitizeActorValuesBeforeKill(acMessage.InitialActorValues, cClampSpawnHealth));
+    pActor = cResolveSpawnedActor();
+    if (!pActor)
+    {
+        cCleanupAbortedSpawn();
+        return;
+    }
 
     pActor->GetExtension()->SetPlayer(acMessage.IsPlayer);
     if (acMessage.IsPlayer)
@@ -754,7 +941,15 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     // Defer Kill()/Respawn() to WaitingFor3D: 1.7.104.0 Actor::KillImpl skips Havok ragdoll if Get3D() == nullptr,
     // which would leave dead remote actors standing upright with "[E] Search".
     if (!acMessage.IsDead && pActor->IsDead() && !ActorNativeGuard::ShouldDeferKillUntil3D(pActor->GetNiNode() != nullptr))
+    {
         pActor->Respawn();
+        pActor = cResolveSpawnedActor();
+        if (!pActor)
+        {
+            cCleanupAbortedSpawn();
+            return;
+        }
+    }
 
     spdlog::info("Spawn Request Is summon {}", acMessage.IsPlayerSummon);
 
@@ -766,24 +961,37 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
     // Static references arrive with their own locally rolled leveled pick; conform to the owner's.
     if (acMessage.FormId != GameId{})
-        ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
+    {
+        if (Actor* pCurrent = cResolveSpawnedActor())
+            ApplyLeveledNpcPick(pCurrent, acMessage.LeveledNpcPickId);
+    }
 
-    m_world.emplace_or_replace<RemoteComponent>(*entity, acMessage.ServerId, pActor->formID, acMessage.OwnershipEpoch);
+    if (cResolveSpawnedActor())
+        InitializeRemoteSpawn(*entity, acMessage, cSpawnedFormId);
+    else
+        cCleanupAbortedSpawn();
+}
 
-    auto& interpolationComponent = InterpolationSystem::Setup(m_world, *entity);
+void CharacterService::InitializeRemoteSpawn(
+    const entt::entity aEntity, const CharacterSpawnRequest& acMessage, const uint32_t aCachedFormId) const noexcept
+{
+    // A reused entity must leave the local simulation before joining the remote one.
+    m_world.remove<LocalAnimationComponent, LocalComponent, WaitingForAssignmentComponent>(aEntity);
+    m_world.emplace_or_replace<RemoteComponent>(aEntity, acMessage.ServerId, aCachedFormId, acMessage.OwnershipEpoch);
+
+    auto& interpolationComponent = InterpolationSystem::Setup(m_world, aEntity);
     interpolationComponent.Position = acMessage.Position;
 
-    AnimationSystem::Setup(m_world, *entity);
+    AnimationSystem::Setup(m_world, aEntity);
+    m_world.emplace_or_replace<WaitingFor3D>(aEntity, acMessage);
 
-    m_world.emplace_or_replace<WaitingFor3D>(*entity, acMessage);
-
-    auto& remoteAnimationComponent = m_world.get<RemoteAnimationComponent>(*entity);
+    auto& remoteAnimationComponent = m_world.get<RemoteAnimationComponent>(aEntity);
 
     if (!acMessage.IsDead)
         AnimationSystem::AddActionsForReplay(remoteAnimationComponent, acMessage.ActionsToReplay);
 
 #if (!IS_MASTER)
-    m_world.emplace_or_replace<ReplayedActionsDebugComponent>(*entity, acMessage.ActionsToReplay);
+    m_world.emplace_or_replace<ReplayedActionsDebugComponent>(aEntity, acMessage.ActionsToReplay);
 #endif
 }
 
@@ -807,6 +1015,14 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         const auto epoch = acMessage.OwnershipEpochs.find(serverId);
         if (epoch == acMessage.OwnershipEpochs.end() ? cRequireEpoch : (epoch->second == 0 || epoch->second != cEpoch))
             continue;
+
+        if (auto* pWaiting = m_world.try_get<WaitingFor3D>(*itor))
+        {
+            if (movement.WorldSpaceId != GameId{})
+                pWaiting->LastKnownWorldSpaceId = movement.WorldSpaceId;
+            if (movement.CellId != GameId{})
+                pWaiting->LastKnownCellId = movement.CellId;
+        }
 
         auto& interpolationComponent = view.get<InterpolationComponent>(*itor);
 
@@ -869,7 +1085,7 @@ void CharacterService::OnActionEvent(const ActionEvent& acActionEvent) const noe
 
 void CharacterService::OnFactionsChanges(const NotifyFactionsChanges& acEvent) const noexcept
 {
-    auto view = m_world.view<RemoteComponent, FormIdComponent, CacheComponent>();
+    auto view = m_world.view<RemoteComponent>();
 
     for (const auto& [id, factions] : acEvent.Changes)
     {
@@ -877,16 +1093,24 @@ void CharacterService::OnFactionsChanges(const NotifyFactionsChanges& acEvent) c
 
         if (itor != std::end(view))
         {
-            auto& formIdComponent = view.get<FormIdComponent>(*itor);
+            if (auto* pWaiting = m_world.try_get<WaitingFor3D>(*itor))
+            {
+                pWaiting->SpawnRequest.FactionsContent = factions;
+                pWaiting->HasFactions = true;
+                pWaiting->MarkSnapshotChanged();
+                continue;
+            }
 
-            auto* const pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
+            const auto* pForm = m_world.try_get<FormIdComponent>(*itor);
+            auto* pCache = m_world.try_get<CacheComponent>(*itor);
+            if (!pForm || !pCache)
+                continue;
+            Actor* pActor = Cast<Actor>(TESForm::GetById(pForm->Id));
             if (!pActor)
-                return;
+                continue;
 
-            auto& cacheComponent = view.get<CacheComponent>(*itor);
-            cacheComponent.FactionsContent = factions;
-
-            pActor->SetFactions(cacheComponent.FactionsContent);
+            pCache->FactionsContent = factions;
+            pActor->SetFactions(factions);
         }
     }
 }
@@ -987,8 +1211,19 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         m_world.remove<LocalAnimationComponent, LocalComponent>(cEntity);
         m_world.emplace_or_replace<RemoteComponent>(cEntity, acMessage.ServerId, pFormIdComponent->Id, acMessage.OwnershipEpoch);
 
+        const auto cBinding = ReconciliationBinding::Capture(m_world, cEntity, acMessage.OwnershipEpoch);
+        if (!cBinding || cBinding->Resolve(m_world) != pActor)
+            return;
+
+        GamePtr<Actor> actorRef(pActor);
         ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, acMessage.CurrentActorData, true, true);
+        pActor = cBinding->Resolve(m_world);
+        if (pActor != *actorRef)
+            return;
         ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
+        pActor = cBinding->Resolve(m_world);
+        if (pActor != *actorRef)
+            return;
 
         DeleteRemoteEntityComponents(cEntity);
         CacheSystem::Setup(m_world, cEntity, pActor);
@@ -1046,9 +1281,14 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         }
     }
 
+    const auto cRemoteBinding = pActor ? ReconciliationBinding::Capture(m_world, cEntity, acMessage.OwnershipEpoch) : std::nullopt;
+    GamePtr<Actor> remoteActorRef(pActor);
     ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, acMessage.CurrentActorData, pActor && pActor->GetNiNode(), false);
-    if (pActor)
+    pActor = cRemoteBinding ? cRemoteBinding->Resolve(m_world) : nullptr;
+    if (pActor && pActor == *remoteActorRef)
         ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
+    else
+        pActor = nullptr;
 
     LogActorLifecycle("owner_changed", pActor ? pActor->formID : kLifecycleUnknown, acMessage.ServerId, acMessage.OwnershipEpoch, acMessage.OwnerPlayerId);
     spdlog::info("Actor {:X} is now owned by player {:X} at epoch {}", acMessage.ServerId, acMessage.OwnerPlayerId, acMessage.OwnershipEpoch);
@@ -1532,9 +1772,9 @@ bool CharacterService::MoveActor(const Actor* apActor, const GameId& acWorldSpac
         }
     }
 
-    if (!pCell)
+    if (!ActorNativeGuard::CanMoveActorToCell(apActor->formID == 0x14, pCell != nullptr, pCell && pCell->loadedCellData != nullptr))
     {
-        spdlog::error(__FUNCTION__ ": failed to fetch cell to teleport, actor: {:X}, worldspace: {:X}, cell: {:X}, position: {}, {}, {}", apActor->formID, acWorldSpaceId.BaseId, acCellId.BaseId, acPosition.x, acPosition.y, acPosition.z);
+        spdlog::warn(__FUNCTION__ ": skipped move for actor {:X} because destination cell {:X} is null or unloaded (#69), worldspace: {:X}, cell: {:X}, position: {}, {}, {}", apActor->formID, pCell ? pCell->formID : 0u, acWorldSpaceId.BaseId, acCellId.BaseId, acPosition.x, acPosition.y, acPosition.z);
         return false;
     }
 
@@ -1852,7 +2092,31 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
         return nullptr;
     }
 
-    auto& acMessage = pWaitingFor3D->SpawnRequest;
+    const auto* pRemote = m_world.try_get<RemoteComponent>(aEntity);
+    const PlayerCharacter* pSpawnPlayer = PlayerCharacter::Get();
+    if (!pRemote || !pSpawnPlayer || !pSpawnPlayer->parentCell || !pSpawnPlayer->parentCell->loadedCellData)
+        return nullptr;
+
+    const CharacterSpawnRequest acMessage = pWaitingFor3D->SpawnRequest;
+    const glm::vec3 cTargetPos = pInterpolationComponent->Position;
+    const uint32_t cRemoteServerId = pRemote->Id;
+    const uint32_t cEpoch = pRemote->OwnershipEpoch;
+    auto& bindings = m_world.GetActorBindings();
+    const uint32_t cSession = bindings.GetSession();
+    const uint64_t cSnapshotVersion = pWaitingFor3D->SnapshotVersion;
+    const auto cIsBindingCurrent = [&]() noexcept {
+        if (!m_world.valid(aEntity) || bindings.GetSession() != cSession)
+            return false;
+        const auto* pCurrentRemote = m_world.try_get<RemoteComponent>(aEntity);
+        return pCurrentRemote && pCurrentRemote->Id == cRemoteServerId && pCurrentRemote->OwnershipEpoch == cEpoch &&
+               m_world.all_of<WaitingFor3D>(aEntity);
+    };
+    const auto cIsSnapshotCurrent = [&]() noexcept {
+        if (!cIsBindingCurrent())
+            return false;
+        const auto* pCurrentWaiting = m_world.try_get<WaitingFor3D>(aEntity);
+        return pCurrentWaiting && pCurrentWaiting->SnapshotVersion == cSnapshotVersion;
+    };
 
     Actor* pActor = nullptr;
 
@@ -1881,14 +2145,14 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
         else
         {
             pNpc = TESNPC::Create(acMessage.AppearanceBuffer, acMessage.ChangeFlags);
+            if (!cIsBindingCurrent())
+                return nullptr;
             FaceGenSystem::Setup(m_world, aEntity, acMessage.FaceTints);
         }
 
-        pActor = Actor::Create(pNpc);
+        if (pNpc && cIsBindingCurrent())
+            pActor = Actor::Create(pNpc);
     }
-
-    const uint32_t cRemoteServerId = m_world.get<RemoteComponent>(aEntity).Id;
-    const glm::vec3 cTargetPos = pInterpolationComponent ? pInterpolationComponent->Position : glm::vec3(acMessage.Position.x, acMessage.Position.y, acMessage.Position.z);
 
     if (!pActor)
     {
@@ -1896,30 +2160,95 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
         return nullptr;
     }
 
+    const uint32_t cSpawnedFormId = pActor->formID;
+    GamePtr<Actor> actorRef(pActor);
+    // Immediately bind CachedRefId if the entity/binding is still current, or delete the newly created
+    // temporary actor right away so reentrancy can never leak an orphan or spawn duplicates (EVB-NAT-07).
+    if (!cIsBindingCurrent())
+    {
+        CharacterService::DeleteTempActor(cSpawnedFormId);
+        return nullptr;
+    }
+    m_world.get<RemoteComponent>(aEntity).CachedRefId = cSpawnedFormId;
+
+    const auto cResolveCurrentActor = [&]() noexcept -> Actor* {
+        Actor* pCurrent = Cast<Actor>(TESForm::GetById(cSpawnedFormId));
+        return pCurrent == *actorRef ? pCurrent : nullptr;
+    };
+
+    // If a benign same-epoch update bumped SnapshotVersion during Actor::Create, stop applying the stale
+    // copy here but keep CachedRefId bound so RunRemoteUpdates applies the fresh WaitingFor3D snapshot.
+    if (!cIsSnapshotCurrent())
+        return cResolveCurrentActor();
+
     pActor->GetExtension()->SetRemote(true);
     pActor->rotation.x = acMessage.Rotation.x;
     pActor->rotation.z = acMessage.Rotation.y;
-    if (PlayerCharacter* pPlayer = PlayerCharacter::Get(); pPlayer && pPlayer->parentCell)
-        pActor->MoveTo(pPlayer->parentCell, cTargetPos);
-    pActor->SetActorValues(acMessage.InitialActorValues);
+    if (PlayerCharacter* pPlayer = PlayerCharacter::Get();
+        pPlayer && pPlayer->parentCell && pPlayer->parentCell->loadedCellData)
+    {
+        const float cDx = cTargetPos.x - pActor->position.x;
+        const float cDy = cTargetPos.y - pActor->position.y;
+        const float cDz = cTargetPos.z - pActor->position.z;
+        const float cDistSq = cDx * cDx + cDy * cDy + cDz * cDz;
+        if (!ActorNativeGuard::ShouldSkipRedundantSameCellMoveTo(
+                pActor->parentCell == pPlayer->parentCell, pActor->GetNiNode() != nullptr,
+                pActor->actorState.GetSitSleepState(), cDistSq))
+        {
+            pActor->MoveTo(pPlayer->parentCell, cTargetPos);
+            if (!cIsBindingCurrent())
+            {
+                CharacterService::DeleteTempActor(cSpawnedFormId);
+                return nullptr;
+            }
+            pActor = cResolveCurrentActor();
+            if (!pActor || !cIsSnapshotCurrent())
+                return pActor;
+        }
+    }
+    // Clamp lethal health until WaitingFor3D observes loaded 3D, and protect remote essential/player actors (#645).
+    const bool cClampSpawnHealth = acMessage.IsDead || pActor->GetNiNode() == nullptr ||
+        acMessage.IsPlayer || pActor->IsEssentialEx();
+    pActor->SetActorValues(SanitizeActorValuesBeforeKill(acMessage.InitialActorValues, cClampSpawnHealth));
+    if (!cIsBindingCurrent())
+    {
+        CharacterService::DeleteTempActor(cSpawnedFormId);
+        return nullptr;
+    }
+    pActor = cResolveCurrentActor();
+    if (!pActor || !cIsSnapshotCurrent())
+        return pActor;
 
     pActor->GetExtension()->SetPlayer(acMessage.IsPlayer);
     if (acMessage.IsPlayer)
     {
         pActor->SetIgnoreFriendlyHit(true);
         pActor->SetPlayerRespawnMode();
-        if (m_world.valid(aEntity))
+        if (cIsBindingCurrent())
             m_world.emplace_or_replace<PlayerComponent>(aEntity, acMessage.PlayerId);
+    }
+
+    if (acMessage.IsPlayerSummon)
+    {
+        if (PlayerCharacter* pPlayer = PlayerCharacter::Get())
+            pActor->SetCommandingActor(pPlayer->GetHandle());
     }
 
     // Defer Kill()/Respawn() to WaitingFor3D: 1.7.104.0 Actor::KillImpl skips Havok ragdoll if Get3D() == nullptr,
     // which would leave dead remote actors standing upright with "[E] Search".
     if (!acMessage.IsDead && pActor->IsDead() && !ActorNativeGuard::ShouldDeferKillUntil3D(pActor->GetNiNode() != nullptr))
+    {
         pActor->Respawn();
+        if (!cIsBindingCurrent())
+        {
+            CharacterService::DeleteTempActor(cSpawnedFormId);
+            return nullptr;
+        }
+    }
 
     spdlog::info("Spawned character for entity, server id: {:X}", cRemoteServerId);
 
-    return pActor;
+    return cResolveCurrentActor();
 }
 
 ActorData CharacterService::BuildActorData(Actor* apActor) const noexcept
@@ -2159,13 +2488,20 @@ void CharacterService::RunRemoteUpdates() noexcept
     // Playback can only rely on snapshots that have been handled, so it runs on the time they were last picked up at.
     const double cNow = m_transport.GetLastPollTime();
 
-    // Interpolation has to keep running even if the actor is not in view, otherwise we will never know if we need to spawn it
-    auto interpolatedEntities = m_world.view<RemoteComponent, InterpolationComponent>();
+    // Interpolation has to keep running even if the actor is not in view, otherwise we will never know if we need to spawn it.
+    // Snapshot entity IDs before iterating because InterpolationSystem::Update can invoke reentrant MoveTo/ExitFurniture.
+    auto interpolatedView = m_world.view<RemoteComponent, InterpolationComponent>();
+    Vector<entt::entity> interpolatedCandidates(interpolatedView.begin(), interpolatedView.end());
 
-    for (auto entity : interpolatedEntities)
+    for (auto entity : interpolatedCandidates)
     {
+        if (!m_world.valid(entity))
+            continue;
+        auto* pInterpolationComponent = m_world.try_get<InterpolationComponent>(entity);
+        if (!pInterpolationComponent || !m_world.all_of<RemoteComponent>(entity))
+            continue;
+
         auto* pFormIdComponent = m_world.try_get<FormIdComponent>(entity);
-        auto& interpolationComponent = interpolatedEntities.get<InterpolationComponent>(entity);
 
         Actor* pActor = nullptr;
         if (pFormIdComponent)
@@ -2174,25 +2510,31 @@ void CharacterService::RunRemoteUpdates() noexcept
             pActor = Cast<Actor>(pForm);
         }
 
-        InterpolationSystem::Update(pActor, interpolationComponent, cNow);
+        InterpolationSystem::Update(m_world, entity, pActor, *pInterpolationComponent, cNow);
     }
 
     auto animatedView = m_world.view<RemoteComponent, RemoteAnimationComponent, InterpolationComponent, FormIdComponent>();
+    Vector<entt::entity> animatedCandidates(animatedView.begin(), animatedView.end());
 
-    for (auto entity : animatedView)
+    for (auto entity : animatedCandidates)
     {
-        auto& animationComponent = animatedView.get<RemoteAnimationComponent>(entity);
-        auto& formIdComponent = animatedView.get<FormIdComponent>(entity);
+        if (!m_world.valid(entity))
+            continue;
+        auto* pAnimationComponent = m_world.try_get<RemoteAnimationComponent>(entity);
+        auto* pInterpolationComponent = m_world.try_get<InterpolationComponent>(entity);
+        auto* pFormIdComponent = m_world.try_get<FormIdComponent>(entity);
+        if (!pAnimationComponent || !pInterpolationComponent || !pFormIdComponent || !m_world.all_of<RemoteComponent>(entity))
+            continue;
 
-        auto* pForm = TESForm::GetById(formIdComponent.Id);
+        auto* pForm = TESForm::GetById(pFormIdComponent->Id);
         auto* pActor = Cast<Actor>(pForm);
         if (!pActor)
             continue;
 
         // Actions run on the clock the interpolation pass above just advanced, so the body and its animations stay in step
-        const auto cTick = InterpolationSystem::GetPlaybackTick(animatedView.get<InterpolationComponent>(entity));
+        const auto cTick = InterpolationSystem::GetPlaybackTick(*pInterpolationComponent);
 
-        AnimationSystem::Update(m_world, pActor, animationComponent, cTick);
+        AnimationSystem::Update(m_world, pActor, *pAnimationComponent, cTick);
     }
 
     auto facegenView = m_world.view<FormIdComponent, FaceGenComponent>();
@@ -2210,76 +2552,95 @@ void CharacterService::RunRemoteUpdates() noexcept
         FaceGenSystem::Update(m_world, pActor, faceGenComponent);
     }
 
-    auto waitingView = m_world.view<FormIdComponent, WaitingFor3D>();
-    Vector<entt::entity> waitingCandidates(waitingView.begin(), waitingView.end());
+    auto waitingView = m_world.view<FormIdComponent, RemoteComponent, WaitingFor3D>();
+    const Vector<entt::entity> waitingCandidates(waitingView.begin(), waitingView.end());
 
-    Vector<entt::entity> readyEntities;
-    for (auto entity : waitingCandidates)
+    auto& bindings = m_world.GetActorBindings();
+    for (const auto entity : waitingCandidates)
     {
         if (!m_world.valid(entity))
             continue;
 
-        const auto* pFormIdComp = m_world.try_get<FormIdComponent>(entity);
-        const auto* pWaitingComp = m_world.try_get<WaitingFor3D>(entity);
-        if (!pFormIdComp || !pWaitingComp)
+        const auto* pForm = m_world.try_get<FormIdComponent>(entity);
+        const auto* pRemote = m_world.try_get<RemoteComponent>(entity);
+        const auto* pWaiting = m_world.try_get<WaitingFor3D>(entity);
+        if (!pForm || !pRemote || !pWaiting)
             continue;
 
-        const uint32_t cFormId = pFormIdComp->Id;
-        Actor* pActor = Cast<Actor>(TESForm::GetById(cFormId));
+        const uint32_t cFormId = pForm->Id;
+        const uint32_t cServerId = pRemote->Id;
+        const uint32_t cEpoch = pRemote->OwnershipEpoch;
+        const uint32_t cBindingGen = bindings.GetGeneration(cServerId);
+        const uint32_t cSession = bindings.GetSession();
+        const uint64_t cSnapshotVersion = pWaiting->SnapshotVersion;
+
+        const auto cIsCurrentBinding = [&]() noexcept {
+            if (!m_world.valid(entity) || bindings.GetSession() != cSession || !bindings.IsBindingCurrent(cServerId, cEpoch, cBindingGen))
+                return false;
+            const auto* pCurrentForm = m_world.try_get<FormIdComponent>(entity);
+            const auto* pCurrentRemote = m_world.try_get<RemoteComponent>(entity);
+            return pCurrentForm && pCurrentForm->Id == cFormId &&
+                   pCurrentRemote && pCurrentRemote->Id == cServerId && pCurrentRemote->OwnershipEpoch == cEpoch;
+        };
+        const auto cResolvePendingActor = [&]() noexcept -> Actor* {
+            if (!cIsCurrentBinding())
+                return nullptr;
+            const auto* pCurrentWaiting = m_world.try_get<WaitingFor3D>(entity);
+            if (!pCurrentWaiting || pCurrentWaiting->SnapshotVersion != cSnapshotVersion)
+                return nullptr;
+            return Cast<Actor>(TESForm::GetById(cFormId));
+        };
+
+        Actor* pActor = cResolvePendingActor();
         if (!pActor || !pActor->GetNiNode())
             continue;
 
-        // Snapshot data by value before reentrant native calls (SetActorInventory/SetFactions/Kill/Respawn)
-        // which can mutate EnTT component pools or trigger ActorRemoved.
-        const CharacterSpawnRequest cSpawnRequest = pWaitingComp->SpawnRequest;
-        uint32_t serverId = kLifecycleUnknown;
-        uint32_t epoch = kLifecycleUnknown;
-        uint32_t bindingGen = 0;
-        if (const auto* pRemote = m_world.try_get<RemoteComponent>(entity))
-        {
-            serverId = pRemote->Id;
-            epoch = pRemote->OwnershipEpoch;
-            bindingGen = m_world.GetActorBindings().GetGeneration(serverId);
-        }
-
-        // By now, the actor has materialized in the world and is ready for further setup.
-        // If reviving a locally dead remote actor, Respawn() must run BEFORE SetActorInventory because
-        // Respawn() invokes Reset() and would wipe synced equipment; Kill() runs AFTER so corpses keep loot.
+        // Copy only the pending data used by this pass. Native calls can replace or mutate the ECS component.
+        const CharacterSpawnRequest cSpawnRequest = pWaiting->SpawnRequest;
+        const bool cHasFactions = pWaiting->HasFactions;
         const auto cDeathOrder = ActorNativeGuard::GetDeathReconcileOrder(pActor->IsDead(), cSpawnRequest.IsDead, false);
         if (cDeathOrder == ActorNativeGuard::DeathReconcileOrder::RespawnFirst)
         {
-            if (serverId != kLifecycleUnknown && epoch != kLifecycleUnknown && epoch != 0)
-            {
-                m_world.GetActorBindings().ExecuteRemoteDeathState(
-                    serverId, epoch, false, [](Actor* apActor) { apActor->Respawn(); });
-            }
-            else
-            {
-                pActor->Respawn();
-            }
-
-            pActor = Cast<Actor>(TESForm::GetById(cFormId));
-            if (!pActor || !m_world.valid(entity))
+            bindings.ExecuteRemoteDeathState(cServerId, cEpoch, false, [](Actor* apActor) { apActor->Respawn(); });
+            pActor = cResolvePendingActor();
+            if (!pActor || !pActor->GetNiNode())
                 continue;
         }
 
+        // Reset clears values and equipment. Apply the snapshot after revival, delay lethal health until KillAfter,
+        // and never drive remote essential NPCs or remote players to <= 0 HP via ForceActorValue (#645).
+        const bool cProtectZeroHealth = cSpawnRequest.IsDead ||
+            (!pActor->IsDead() && (pActor->GetExtension()->IsPlayer() || pActor->IsEssentialEx()));
+        pActor->SetActorValues(SanitizeActorValuesBeforeKill(cSpawnRequest.InitialActorValues, cProtectZeroHealth));
+        pActor = cResolvePendingActor();
+        if (!pActor || !pActor->GetNiNode())
+            continue;
+
         {
-            Lifecycle::NativeScope scope(Lifecycle::Operation::SetInventory, serverId, cFormId, epoch, bindingGen);
+            Lifecycle::NativeScope scope(Lifecycle::Operation::SetInventory, cServerId, cFormId, cEpoch, cBindingGen);
             pActor->SetActorInventory(cSpawnRequest.InventoryContent);
         }
 
-        // Re-resolve Actor* and check entity validity after reentrant SetActorInventory.
-        pActor = Cast<Actor>(TESForm::GetById(cFormId));
-        if (!pActor || !m_world.valid(entity))
+        pActor = cResolvePendingActor();
+        if (!pActor || !pActor->GetNiNode())
             continue;
 
-        pActor->SetFactions(cSpawnRequest.FactionsContent);
+        if (cHasFactions)
+        {
+            pActor->SetFactions(cSpawnRequest.FactionsContent);
+            pActor = cResolvePendingActor();
+            if (!pActor || !pActor->GetNiNode())
+                continue;
+        }
 
         if (ActorNativeGuard::ShouldApplyWeaponDraw(pActor->IsDead(), cSpawnRequest.IsDead))
         {
             if (!cSpawnRequest.ActionsToReplay.Actions.empty())
             {
                 pActor->LoadAnimationVariables(cSpawnRequest.ActionsToReplay.Actions[0].Variables);
+                pActor = cResolvePendingActor();
+                if (!pActor)
+                    continue;
             }
 
             m_weaponDrawUpdates[cFormId] = {cSpawnRequest.IsWeaponDrawn};
@@ -2291,59 +2652,43 @@ void CharacterService::RunRemoteUpdates() noexcept
 
         if (cDeathOrder == ActorNativeGuard::DeathReconcileOrder::KillAfter && !pActor->IsDead())
         {
-            if (serverId != kLifecycleUnknown && epoch != kLifecycleUnknown && epoch != 0)
-            {
-                m_world.GetActorBindings().ExecuteRemoteDeathState(
-                    serverId, epoch, true, [](Actor* apActor) { apActor->Kill(); });
-            }
-            else
-            {
-                pActor->Kill();
-            }
+            bindings.ExecuteRemoteDeathState(cServerId, cEpoch, true, [](Actor* apActor) { apActor->Kill(); });
+            pActor = cResolvePendingActor();
+            if (!pActor)
+                continue;
         }
-
-        pActor = Cast<Actor>(TESForm::GetById(cFormId));
-        if (!pActor || !m_world.valid(entity))
-            continue;
 
         if (pActor->IsVampireLord())
-            pActor->FixVampireLordModel();
-
-        readyEntities.push_back(entity);
-
-        spdlog::info("Applied 3D for actor, form id: {:X}, server id: {:X}, dead: {}", cFormId, serverId, pActor->IsDead());
-        Lifecycle::Recorder::Get().Record(
-            Lifecycle::Event::Ready3D, Lifecycle::Phase::Point, serverId, cFormId, epoch, pActor->IsDead() ? 1u : 0u, 0, bindingGen);
-    }
-
-    for (auto entity : readyEntities)
-    {
-        if (!m_world.valid(entity))
-            continue;
-
-        Vector<NotifyEquipmentChanges> deferredEquipment;
-        if (auto* pWaiting = m_world.try_get<WaitingFor3D>(entity))
         {
-            if (pWaiting->DeferredEquipmentOverflowed)
-                spdlog::error("[Deferred] actor {:X} became ready after its equipment queue overflowed: equipment may be stale until the next authoritative snapshot", m_world.get<FormIdComponent>(entity).Id);
-            else
-                deferredEquipment = std::move(pWaiting->DeferredEquipment);
+            pActor->FixVampireLordModel();
+            pActor = cResolvePendingActor();
+            if (!pActor)
+                continue;
         }
 
+        const bool cIsDead = pActor->IsDead();
+        auto& waiting = m_world.get<WaitingFor3D>(entity);
+        Vector<NotifyEquipmentChanges> deferredEquipment;
+        if (waiting.DeferredEquipmentOverflowed)
+            spdlog::error("[Deferred] actor {:X} became ready after its equipment queue overflowed: equipment may be stale until the next authoritative snapshot", cFormId);
+        else
+            deferredEquipment = std::move(waiting.DeferredEquipment);
         m_world.remove<WaitingFor3D>(entity);
 
-        // Equipment received while the 3D was loading is replayed on top of the applied snapshot, in arrival order.
+        spdlog::info("Applied 3D for actor, form id: {:X}, server id: {:X}, dead: {}", cFormId, cServerId, cIsDead);
+        Lifecycle::Recorder::Get().Record(
+            Lifecycle::Event::Ready3D, Lifecycle::Phase::Point, cServerId, cFormId, cEpoch, cIsDead ? 1u : 0u, 0, cBindingGen);
+
         for (const auto& equipment : deferredEquipment)
         {
+            if (!cIsCurrentBinding() || m_world.all_of<WaitingFor3D>(entity))
+                break;
             spdlog::info("[Deferred] replaying equipment change for actor {:X} (epoch {})", equipment.ServerId, equipment.OwnershipEpoch);
             m_dispatcher.trigger(equipment);
         }
 
-        if (!m_world.valid(entity) || !m_world.all_of<FormIdComponent>(entity))
-            continue;
-
-        // Reprocess the remote actor now that an ownership grant can be accepted without immediately declining it.
-        ProcessNewEntity(entity);
+        if (cIsCurrentBinding() && !m_world.all_of<WaitingFor3D>(entity))
+            ProcessNewEntity(entity);
     }
 }
 
@@ -2391,14 +2736,20 @@ void CharacterService::RunFactionsUpdates() const noexcept
 void CharacterService::RunSpawnUpdates() const noexcept
 {
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
-    const TES* pTES = TES::Get();
-    if (!pPlayer || !pTES || !pPlayer->GetWorldSpace())
+    if (!pPlayer || !pPlayer->parentCell || !pPlayer->parentCell->loadedCellData)
         return;
 
+    const TES* pTES = TES::Get();
+    const TESWorldSpace* pWorldSpace = pPlayer->GetWorldSpace();
+    const bool cExterior = pWorldSpace != nullptr;
+    if (cExterior && !pTES)
+        return;
+
+    const uint32_t cPlayerCellId = pPlayer->parentCell->formID;
     auto invisibleView = m_world.view<RemoteComponent, InterpolationComponent, RemoteAnimationComponent, WaitingFor3D>(entt::exclude<FormIdComponent>);
     Vector<entt::entity> entities(invisibleView.begin(), invisibleView.end());
 
-    const auto playerCoords = GridCellCoords(pTES->centerGridX, pTES->centerGridY);
+    const auto playerCoords = cExterior ? GridCellCoords(pTES->centerGridX, pTES->centerGridY) : GridCellCoords{};
 
     for (const auto entity : entities)
     {
@@ -2407,44 +2758,75 @@ void CharacterService::RunSpawnUpdates() const noexcept
 
         const auto* pRemoteComp = m_world.try_get<RemoteComponent>(entity);
         const auto* pInterpComp = m_world.try_get<InterpolationComponent>(entity);
-        if (!pRemoteComp || !pInterpComp)
+        auto* pWaiting = m_world.try_get<WaitingFor3D>(entity);
+        if (!pRemoteComp || !pInterpComp || !pWaiting)
             continue;
 
         const glm::vec3 cTargetPos = pInterpComp->Position;
         const uint32_t cCachedRefId = pRemoteComp->CachedRefId;
+        const GameId cEffectiveCellId = pWaiting->LastKnownCellId != GameId{} ? pWaiting->LastKnownCellId : pWaiting->SpawnRequest.CellId;
+        const uint32_t cSpawnCellId = m_world.GetModSystem().GetGameId(cEffectiveCellId);
+        const uint32_t cKnownWorldSpaceId = pWaiting->LastKnownWorldSpaceId != GameId{}
+            ? m_world.GetModSystem().GetGameId(pWaiting->LastKnownWorldSpaceId)
+            : 0u;
+        const auto* pSpawnCell = cSpawnCellId != 0u ? Cast<TESObjectCELL>(TESForm::GetById(cSpawnCellId)) : nullptr;
+        const uint32_t cResolvedSpawnCellWsId = (pSpawnCell && pSpawnCell->worldspace) ? pSpawnCell->worldspace->formID : 0u;
+
         const auto characterCoords = GridCellCoords::CalculateGridCellCoords(cTargetPos.x, cTargetPos.y);
 
         auto* pCachedActor = Cast<Actor>(TESForm::GetById(cCachedRefId));
         const bool cUseDragonGrid = pCachedActor &&
             ActorNativeGuard::UseExtendedDragonGrid(pCachedActor->IsDragon(), pCachedActor->actorState.GetFlyState());
-        if (GridCellCoords::IsCellInGridCell(characterCoords, playerCoords, cUseDragonGrid))
+        const bool cInExteriorGrid = cExterior && GridCellCoords::IsCellInGridCell(characterCoords, playerCoords, cUseDragonGrid);
+        const bool cInLoadedArea = cCachedRefId != 0
+            ? (cExterior ? cInExteriorGrid : cSpawnCellId == cPlayerCellId)
+            : ActorNativeGuard::ShouldSpawnDeferredRemoteActor(
+                  cExterior, pWorldSpace ? pWorldSpace->formID : 0u, cPlayerCellId,
+                  cKnownWorldSpaceId, pSpawnCell != nullptr, cResolvedSpawnCellWsId,
+                  cSpawnCellId, cInExteriorGrid);
+        if (cInLoadedArea)
         {
             uint32_t actorFormId = pCachedActor ? pCachedActor->formID : 0;
             if (!pCachedActor)
             {
+                constexpr uint8_t kMaxDeferredCreateAttempts = 5;
+                if (pWaiting->FailedCreateAttempts >= kMaxDeferredCreateAttempts)
+                    continue;
+
                 Actor* pCreated = CreateCharacterForEntity(entity);
                 if (!pCreated)
+                {
+                    if (auto* pPostWaiting = m_world.try_get<WaitingFor3D>(entity))
+                        ++pPostWaiting->FailedCreateAttempts;
                     continue;
+                }
+
+                if (auto* pPostWaiting = m_world.try_get<WaitingFor3D>(entity))
+                    pPostWaiting->FailedCreateAttempts = 0;
 
                 actorFormId = pCreated->formID;
                 if (!m_world.valid(entity))
                     continue;
                 if (auto* pPostRemote = m_world.try_get<RemoteComponent>(entity))
                     pPostRemote->CachedRefId = actorFormId;
+
+                // Creation already positioned the new reference.
+                continue;
             }
 
             Actor* pActor = Cast<Actor>(TESForm::GetById(actorFormId));
             PlayerCharacter* pCurPlayer = PlayerCharacter::Get();
             TESObjectCELL* pTargetCell = pCurPlayer ? pCurPlayer->parentCell : nullptr;
-            if (!pActor || !pTargetCell)
+            if (!pActor || !pTargetCell || !pTargetCell->loadedCellData)
                 continue;
 
             const auto* pPostInterp = m_world.try_get<InterpolationComponent>(entity);
             const glm::vec3 cFinalPos = pPostInterp ? pPostInterp->Position : cTargetPos;
             const glm::vec3 cDelta = cFinalPos - pActor->position;
             const float cDistSq = cDelta.x * cDelta.x + cDelta.y * cDelta.y + cDelta.z * cDelta.z;
-            if (!ActorNativeGuard::ShouldSkipRemoteMoveToForFurniture(
-                    pActor->actorState.GetSitSleepState(), pActor->parentCell == pTargetCell, cDistSq))
+            if (!ActorNativeGuard::ShouldSkipRedundantSameCellMoveTo(
+                    pActor->parentCell == pTargetCell, pActor->GetNiNode() != nullptr,
+                    pActor->actorState.GetSitSleepState(), cDistSq))
             {
                 pActor->MoveTo(pTargetCell, cFinalPos);
             }

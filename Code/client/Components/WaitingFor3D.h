@@ -9,12 +9,21 @@
 
 struct WaitingFor3D
 {
-    WaitingFor3D(const CharacterSpawnRequest& aSpawnRequest)
-        : SpawnRequest(aSpawnRequest)
+    WaitingFor3D(const CharacterSpawnRequest& acSpawnRequest, bool aHasFactions = true)
+        : SpawnRequest(acSpawnRequest)
+        , HasFactions(aHasFactions)
     {
     }
 
+    // Spawn state is mutated on the update thread. A fresh version fences both replacement and edits.
+    void MarkSnapshotChanged() noexcept { SnapshotVersion = ++s_nextSnapshotVersion; }
+
     CharacterSpawnRequest SpawnRequest{};
+    GameId LastKnownWorldSpaceId{};
+    GameId LastKnownCellId{};
+    bool HasFactions;
+    uint8_t FailedCreateAttempts{0};
+    uint64_t SnapshotVersion{++s_nextSnapshotVersion};
 
     // Equipment changes of the current ownership epoch that arrived before the 3D was ready. SpawnRequest.InventoryContent
     // is applied wholesale (RemoveAllItems + re-add) when the 3D appears, so anything applied earlier would be wiped.
@@ -24,4 +33,7 @@ struct WaitingFor3D
     // Set when more distinct equipment changes than the bounded queue holds were pending: the queue was cleared and the
     // actor's equipment may be stale until an authoritative snapshot is applied.
     bool DeferredEquipmentOverflowed{false};
+
+private:
+    inline static uint64_t s_nextSnapshotVersion{};
 };

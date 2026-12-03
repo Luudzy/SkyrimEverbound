@@ -22,46 +22,43 @@ thread_local bool g_forceAnimation = false;
 
 uint8_t TP_MAKE_THISCALL(HookPerformAction, ActorMediator, TESActionData* apAction)
 {
-    auto pActor = apAction->actor;
-    const auto pExtension = pActor->GetExtension();
-
-    if (!pExtension->IsRemote() || g_forceAnimation)
+    Actor* pActor = apAction->actor;
+    if (pActor->GetExtension()->IsRemote())
     {
-        ActionEvent action;
-        action.State1 = pActor->actorState.flags1;
-        action.State2 = pActor->actorState.flags2;
-        action.Type = apAction->unkInput | (apAction->someFlag ? 0x4 : 0);
-        action.Tick = World::Get().GetTick();
-        action.ActorId = pActor->formID;
-        action.ActionId = apAction->action->formID;
-        action.TargetId = apAction->target ? apAction->target->formID : 0;
-
-        pActor->SaveAnimationVariables(action.Variables);
-
-        const auto res = TiltedPhoques::ThisCall(RealPerformAction, apThis, apAction);
-
-        // spdlog::debug("Action event name: {}, target name: {}", apAction->eventName.AsAscii(), apAction->targetEventName.AsAscii());
-
-        // This is a weird case where it gets spammed and doesn't do much, not sure if it still needs to be sent over the network
-        if (apAction->someFlag == 1 || g_forceAnimation)
-            return res;
-
-        action.EventName = apAction->eventName.AsAscii();
-        action.TargetEventName = apAction->targetEventName.AsAscii();
-        action.IdleId = apAction->idleForm ? apAction->idleForm->formID : 0;
-
-        // Save for later (thread-safe bounded cache; keeps ActorExtension trivially destructible)
-        if (res)
-        {
-            ActorLatestAction::Store(pActor->formID, action);
-        }
-
-        World::Get().GetRunner().Trigger(action);
-
-        return res;
+        // Native actions on replicas may run under the override, but must never be published.
+        if (g_forceAnimation)
+            return TiltedPhoques::ThisCall(RealPerformAction, apThis, apAction);
+        return 0;
     }
 
-    return 0;
+    // The original can reenter the engine. Retain the native reference while capturing its output.
+    GamePtr<Actor> actor = apAction->actor;
+    ActionEvent action;
+    action.State1 = actor->actorState.flags1;
+    action.State2 = actor->actorState.flags2;
+    action.Type = apAction->unkInput | (apAction->someFlag ? 0x4 : 0);
+    action.Tick = World::Get().GetTick();
+    action.ActorId = actor->formID;
+    action.ActionId = apAction->action->formID;
+    action.TargetId = apAction->target ? apAction->target->formID : 0;
+
+    actor->SaveAnimationVariables(action.Variables);
+
+    const uint8_t cResult = TiltedPhoques::ThisCall(RealPerformAction, apThis, apAction);
+
+    // A nested action may change which actor is current or relinquish local ownership.
+    if (*apAction->actor != *actor || actor->formID != action.ActorId || actor->GetExtension()->IsRemote() || apAction->someFlag == 1)
+        return cResult;
+
+    action.EventName = apAction->eventName.AsAscii();
+    action.TargetEventName = apAction->targetEventName.AsAscii();
+    action.IdleId = apAction->idleForm ? apAction->idleForm->formID : 0;
+
+    if (cResult)
+        ActorLatestAction::Store(action.ActorId, action);
+
+    World::Get().GetRunner().Trigger(action);
+    return cResult;
 }
 
 ActorMediator* ActorMediator::Get() noexcept

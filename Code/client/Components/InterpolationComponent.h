@@ -30,7 +30,10 @@ struct InterpolationComponent
     // Left over from correcting an extrapolation, decays over a few frames instead of popping the actor into place
     glm::vec3 PositionError{};
     double FurnitureDriftMs{0.0};
+    double FurnitureExitCooldownMs{0.0};
     double RagdollDriftMs{0.0};
+    double RagdollRecoveryCooldownMs{0.0};
+    uint8_t FurnitureExitAttempts{0};
     bool IsExtrapolating{false};
     bool HasNewTimePoint{false};
 };

@@ -157,6 +157,7 @@ void InventoryService::OnInventorySnapshot(const NotifyInventorySnapshot& acMess
                 // Authoritative snapshot supersedes earlier queued equipment deltas; drop them so old
                 // deltas cannot replay over the newer snapshot when 3D finishes loading.
                 pWaiting->SpawnRequest.InventoryContent = acMessage.CurrentInventory;
+                pWaiting->MarkSnapshotChanged();
                 pWaiting->DeferredEquipment.clear();
                 pWaiting->DeferredEquipmentOverflowed = false;
                 remote.EquipmentRecoveryEpoch = 0;
@@ -408,6 +409,7 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
         if (auto* pWaiting = m_world.try_get<WaitingFor3D>(actorEntity))
         {
             pWaiting->SpawnRequest.InventoryContent.AddOrRemoveEntry(acMessage.Item);
+            pWaiting->MarkSnapshotChanged();
             spdlog::info("[Deferred] inventory change for actor {:X} folded into the pending spawn snapshot (epoch {})", acMessage.ServerId, acMessage.OwnershipEpoch);
             return;
         }
@@ -578,12 +580,14 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
             if (!pEquipActor || !pItem)
                 return;
 
+            const bool cIsWeapon = pItem->formType == FormType::Weapon;
             const bool cWasWeaponDrawn = pEquipActor->actorState.IsWeaponDrawn();
             pEquipManager->Equip(pEquipActor, pItem, nullptr, cApplyCount, pEquipSlot, false, true, false, cIsWeaponOrAmmo);
 
-            if (pItem->formType == FormType::Weapon && cWasWeaponDrawn && m_world.GetActorBindings().IsBindingCurrent(cServerId, cEpoch, cGen))
+            if (cIsWeapon && cWasWeaponDrawn && m_world.GetActorBindings().IsBindingCurrent(cServerId, cEpoch, cGen))
             {
-                if (Actor* pPostWeaponActor = Cast<Actor>(TESForm::GetById(cFormId)); pPostWeaponActor && !pPostWeaponActor->IsDead())
+                if (Actor* pPostWeaponActor = Cast<Actor>(TESForm::GetById(cFormId));
+                    pPostWeaponActor && !pPostWeaponActor->IsDead())
                     pPostWeaponActor->SetWeaponDrawnEx(true);
             }
 

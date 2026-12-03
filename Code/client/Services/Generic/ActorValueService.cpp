@@ -3,6 +3,7 @@
 #include <cmath>
 #include <Services/ActorValueService.h>
 #include <EngineBridge/ActorBindingTracker.h>
+#include <ActorNativeGuard.h>
 #include <LifecycleRecorder.h>
 #include <World.h>
 #include <Forms/ActorValueInfo.h>
@@ -303,77 +304,156 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
     Actor* pActor = Utils::GetByServerId<Actor>(acMessage.Id);
     if (!pActor)
     {
+        auto pendingView = m_world.view<RemoteComponent, WaitingFor3D>();
+        for (const auto entity : pendingView)
+        {
+            if (pendingView.get<RemoteComponent>(entity).Id != acMessage.Id)
+                continue;
+
+            auto& waiting = pendingView.get<WaitingFor3D>(entity);
+            auto& values = waiting.SpawnRequest.InitialActorValues.ActorValuesList;
+            const auto health = values.find(ActorValueInfo::kHealth);
+            if (health != values.end())
+            {
+                const float cNextHealth = health->second + acMessage.DeltaHealth;
+                if (std::isfinite(cNextHealth))
+                {
+                    values[ActorValueInfo::kHealth] = cNextHealth;
+                    waiting.MarkSnapshotChanged();
+                }
+            }
+            return;
+        }
+
         spdlog::error("{}: could not find actor server id {:X}", __FUNCTION__, acMessage.Id);
         return;
     }
 
     const uint32_t cFormId = pActor->formID;
-    const float newHealth = pActor->GetActorValue(ActorValueInfo::kHealth) + acMessage.DeltaHealth;
+    const float cCurrentHealth = pActor->GetActorValue(ActorValueInfo::kHealth);
+    const float newHealth = cCurrentHealth + acMessage.DeltaHealth;
     if (!std::isfinite(newHealth))
         return;
 
-    // If ForceActorValue(DAMAGE, kHealth, <= 0) invokes KillImpl directly inside the engine on a remote actor,
-    // allow ActionRagdollInstant through HookPerformAction without echoing a network ActionEvent.
+    // Capture pre-call identity and remote role before any potentially reentrant ForceActorValue call.
+    GamePtr<Actor> actorRef(pActor);
+    ActorExtension* pPreExt = pActor->GetExtension();
+    const bool cWasRemote = pPreExt && pPreExt->IsRemote();
+    const bool cWasPlayer = pPreExt && pPreExt->IsPlayer();
+    const bool cWasEssential = pActor->IsEssentialEx();
+    const bool cWasDead = pActor->IsDead();
+    auto& bindings = m_world.GetActorBindings();
+    const uint32_t cPreSession = bindings.GetSession();
+    const uint32_t cPreGen = bindings.GetGeneration(acMessage.Id);
+    uint32_t preEpoch = 0;
+
+    // Check WaitingFor3D BEFORE ForceActorValue: calling ForceActorValue(DAMAGE, kHealth, <= 0)
+    // before 3D is loaded invokes KillImpl with Get3D() == nullptr (skipping Havok ragdoll and
+    // leaving the corpse standing upright). Fold delta into WaitingFor3D instead.
+    if (cWasRemote)
+    {
+        auto remoteView = m_world.view<RemoteComponent>();
+        for (const auto entity : remoteView)
+        {
+            const auto& remote = remoteView.get<RemoteComponent>(entity);
+            if (remote.Id == acMessage.Id)
+            {
+                preEpoch = remote.OwnershipEpoch;
+                if (WaitingFor3D* pWaiting = m_world.try_get<WaitingFor3D>(entity))
+                {
+                    auto& avList = pWaiting->SpawnRequest.InitialActorValues.ActorValuesList;
+                    const auto it = avList.find(ActorValueInfo::kHealth);
+                    const float cBaseHealth = it != avList.end() ? it->second : cCurrentHealth;
+                    const float cDeferredHealth = cBaseHealth + acMessage.DeltaHealth;
+                    if (std::isfinite(cDeferredHealth))
+                    {
+                        avList[ActorValueInfo::kHealth] = ActorNativeGuard::ClampRemoteHealthBeforeForce(
+                            cWasPlayer, cWasEssential, cWasDead, cDeferredHealth);
+                        pWaiting->MarkSnapshotChanged();
+                        if (ActorNativeGuard::ShouldKillRemoteOnZeroHealth(
+                                cWasPlayer, cWasEssential, cWasDead, cDeferredHealth))
+                        {
+                            pWaiting->SpawnRequest.IsDead = true;
+                        }
+                    }
+                    return;
+                }
+                break;
+            }
+        }
+    }
+
+    // Verified 1.7.104.0 Actor::RestoreActorValue (0x1406c5220) invokes Actor::HandleHealthDamage (0x1406cc3d0)
+    // whenever ForceMode::DAMAGE lowers kHealth. Clamp essential remote NPCs and remote players above 0 before
+    // ForceActorValue so the engine cannot put them into unrecoverable remote bleedout (#645), and only open
+    // g_forceAnimation when a remote kill is explicitly authorized.
+    const float cForceHealth = cWasRemote
+        ? ActorNativeGuard::ClampRemoteHealthBeforeForce(cWasPlayer, cWasEssential, cWasDead, newHealth)
+        : newHealth;
     extern thread_local bool g_forceAnimation;
     const bool cPrevForceAnimation = g_forceAnimation;
-    if (newHealth <= 0.f && pActor->GetExtension() && pActor->GetExtension()->IsRemote())
+    if (cWasRemote && ActorNativeGuard::ShouldKillRemoteOnZeroHealth(cWasPlayer, cWasEssential, cWasDead, cForceHealth))
         g_forceAnimation = true;
-    pActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, newHealth);
+    pActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, cForceHealth);
     g_forceAnimation = cPrevForceAnimation;
 
     // Re-resolve after potentially reentrant ForceActorValue before touching Actor* or killing.
     pActor = Cast<Actor>(TESForm::GetById(cFormId));
-    if (!pActor)
+    if (!pActor || pActor != *actorRef)
         return;
 
     const float health = pActor->GetActorValue(ActorValueInfo::kHealth);
-    if (!pActor->IsDead() && health <= 0.f)
-    {
-        ActorExtension* pExtension = pActor->GetExtension();
-        // Players should never be killed
-        if (!pExtension || pExtension->IsPlayer())
-            return;
+    ActorExtension* pExtension = pActor->GetExtension();
+    if (!pExtension || pExtension->IsRemote() != cWasRemote)
+        return;
 
-        if (pExtension->IsRemote())
+    // Players and essential NPCs must never be force-killed by a zero-HP broadcast (#645).
+    if (ActorNativeGuard::ShouldKillRemoteOnZeroHealth(
+            pExtension->IsPlayer(), pActor->IsEssentialEx(), pActor->IsDead(), health))
+    {
+        if (cWasRemote)
         {
-            uint32_t epoch = 0;
+            if (preEpoch == 0 || bindings.GetSession() != cPreSession ||
+                !bindings.IsBindingCurrent(acMessage.Id, preEpoch, cPreGen))
+                return;
+
             entt::entity matchedEntity = entt::null;
             auto view = m_world.view<RemoteComponent>();
             for (const auto entity : view)
             {
                 const auto& remote = view.get<RemoteComponent>(entity);
-                if (remote.Id == acMessage.Id)
+                if (remote.Id == acMessage.Id && remote.OwnershipEpoch == preEpoch)
                 {
-                    epoch = remote.OwnershipEpoch;
                     matchedEntity = entity;
                     break;
                 }
             }
-            if (matchedEntity != entt::null)
+            if (matchedEntity == entt::null)
+                return;
+
+            if (WaitingFor3D* pWaiting = m_world.try_get<WaitingFor3D>(matchedEntity))
             {
-                if (WaitingFor3D* pWaiting = m_world.try_get<WaitingFor3D>(matchedEntity))
-                {
-                    pWaiting->SpawnRequest.IsDead = true;
-                    return;
-                }
-            }
-            if (epoch != 0)
-            {
-                m_world.GetActorBindings().ExecuteRemoteDeathState(
-                    acMessage.Id, epoch, true, [](Actor* apActor) { apActor->Kill(); });
+                pWaiting->SpawnRequest.IsDead = true;
+                pWaiting->MarkSnapshotChanged();
                 return;
             }
+
+            bindings.ExecuteRemoteDeathState(
+                acMessage.Id, preEpoch, true, [](Actor* apActor) { apActor->Kill(); });
+            return;
         }
 
-        const uint32_t cGen = m_world.GetActorBindings().GetGeneration(acMessage.Id);
-        Lifecycle::NativeScope scope(Lifecycle::Operation::Kill, acMessage.Id, cFormId, Lifecycle::kUnknown, cGen);
+        if (bindings.GetSession() != cPreSession || (cPreGen != 0 && bindings.GetGeneration(acMessage.Id) != cPreGen))
+            return;
+
+        Lifecycle::NativeScope scope(Lifecycle::Operation::Kill, acMessage.Id, cFormId, Lifecycle::kUnknown, cPreGen);
         pActor->Kill();
     }
 }
 
 void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMessage) const noexcept
 {
-    auto view = m_world.view<FormIdComponent, RemoteComponent>();
+    auto view = m_world.view<RemoteComponent>();
 
     const auto itor = std::find_if(std::begin(view), std::end(view), [&acMessage, view](entt::entity entity)
     {
@@ -384,7 +464,11 @@ void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMes
     if (itor == std::end(view))
         return;
 
-    const uint32_t cFormId = view.get<FormIdComponent>(*itor).Id;
+    auto* pWaiting = m_world.try_get<WaitingFor3D>(*itor);
+    const auto* pForm = m_world.try_get<FormIdComponent>(*itor);
+    if (!pWaiting && !pForm)
+        return;
+    const uint32_t cFormId = pForm ? pForm->Id : 0;
     const uint32_t cGeneration = m_world.GetActorBindings().GetGeneration(acMessage.Id);
 
     for (const auto& [key, value] : acMessage.Values)
@@ -397,7 +481,13 @@ void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMes
             spdlog::warn("{}: ignoring invalid actor value key={} value={} for server id {:X}", __FUNCTION__, key, value, acMessage.Id);
             continue;
         }
-        if (cGeneration != 0 && !m_world.GetActorBindings().IsBindingCurrent(acMessage.Id, cGeneration, acMessage.OwnershipEpoch))
+        if (pWaiting)
+        {
+            pWaiting->SpawnRequest.InitialActorValues.ActorValuesList[key] = value;
+            pWaiting->MarkSnapshotChanged();
+            continue;
+        }
+        if (cGeneration != 0 && !m_world.GetActorBindings().IsBindingCurrent(acMessage.Id, acMessage.OwnershipEpoch, cGeneration))
             return;
 
         Actor* const pActor = Cast<Actor>(TESForm::GetById(cFormId));
@@ -417,7 +507,7 @@ void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMes
 
 void ActorValueService::OnActorMaxValueChanges(const NotifyActorMaxValueChanges& acMessage) const noexcept
 {
-    auto view = m_world.view<FormIdComponent, RemoteComponent>();
+    auto view = m_world.view<RemoteComponent>();
 
     const auto it = std::find_if(std::begin(view), std::end(view), [&acMessage, view](entt::entity entity)
     {
@@ -428,7 +518,11 @@ void ActorValueService::OnActorMaxValueChanges(const NotifyActorMaxValueChanges&
     if (it == std::end(view))
         return;
 
-    const uint32_t cFormId = view.get<FormIdComponent>(*it).Id;
+    auto* pWaiting = m_world.try_get<WaitingFor3D>(*it);
+    const auto* pForm = m_world.try_get<FormIdComponent>(*it);
+    if (!pWaiting && !pForm)
+        return;
+    const uint32_t cFormId = pForm ? pForm->Id : 0;
     const uint32_t cGeneration = m_world.GetActorBindings().GetGeneration(acMessage.Id);
 
     for (const auto& [key, value] : acMessage.Values)
@@ -440,7 +534,13 @@ void ActorValueService::OnActorMaxValueChanges(const NotifyActorMaxValueChanges&
             spdlog::warn("{}: ignoring invalid max actor value key={} value={} for server id {:X}", __FUNCTION__, key, value, acMessage.Id);
             continue;
         }
-        if (cGeneration != 0 && !m_world.GetActorBindings().IsBindingCurrent(acMessage.Id, cGeneration, acMessage.OwnershipEpoch))
+        if (pWaiting)
+        {
+            pWaiting->SpawnRequest.InitialActorValues.ActorMaxValuesList[key] = value;
+            pWaiting->MarkSnapshotChanged();
+            continue;
+        }
+        if (cGeneration != 0 && !m_world.GetActorBindings().IsBindingCurrent(acMessage.Id, acMessage.OwnershipEpoch, cGeneration))
             return;
 
         Actor* pActor = Cast<Actor>(TESForm::GetById(cFormId));
@@ -455,7 +555,7 @@ void ActorValueService::OnActorMaxValueChanges(const NotifyActorMaxValueChanges&
 
 void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessage) const noexcept
 {
-    auto view = m_world.view<FormIdComponent, RemoteComponent>();
+    auto view = m_world.view<RemoteComponent>();
 
     const auto it = std::find_if(std::begin(view), std::end(view), [&acMessage, view](entt::entity entity)
     {
@@ -481,6 +581,14 @@ void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessa
     {
         // Defer Kill()/Respawn() until 3D is loaded so 1.7.104.0 Actor::KillImpl activates Havok ragdoll.
         pWaiting->SpawnRequest.IsDead = acMessage.IsDead;
+        if (!acMessage.IsDead)
+        {
+            auto& values = pWaiting->SpawnRequest.InitialActorValues.ActorValuesList;
+            const auto health = values.find(ActorValueInfo::kHealth);
+            if (health != values.end() && health->second <= 0.f)
+                values.erase(health);
+        }
+        pWaiting->MarkSnapshotChanged();
         return;
     }
 

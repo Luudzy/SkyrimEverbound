@@ -2,11 +2,13 @@
 
 #include <Systems/InterpolationSystem.h>
 #include <Components.h>
+#include <EngineBridge/ActorBindingTracker.h>
 
 #include <AI/AIProcess.h>
 #include <Misc/MiddleProcess.h>
 
 #include <Games/References.h>
+#include <Forms/TESObjectCELL.h>
 #include <ActorNativeGuard.h>
 #include <World.h>
 
@@ -23,7 +25,8 @@ constexpr double cPositionCorrectionTime = 50.0;
 constexpr size_t cMaxTimePoints = 64;
 } // namespace
 
-void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterpolationComponent, const double aNow) noexcept
+void InterpolationSystem::Update(
+    World& aWorld, const entt::entity aEntity, Actor* apActor, InterpolationComponent& aInterpolationComponent, const double aNow) noexcept
 {
     auto& clock = aInterpolationComponent.Clock;
     const double cDeltaTime = clock.Advance(aNow);
@@ -100,21 +103,54 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
     if (!apActor)
         return;
 
-    const glm::vec3 cPosDelta = aInterpolationComponent.Position - apActor->position;
+    const auto* pRemote = aWorld.try_get<RemoteComponent>(aEntity);
+    if (!pRemote || aWorld.all_of<LocalComponent>(aEntity) || !apActor->GetExtension()->IsRemote())
+        return;
+
+    const uint32_t cFormId = apActor->formID;
+    const uint32_t cServerId = pRemote->Id;
+    const uint32_t cEpoch = pRemote->OwnershipEpoch;
+    auto& bindings = aWorld.GetActorBindings();
+    const uint32_t cGeneration = bindings.GetGeneration(cServerId);
+    const uint32_t cSession = bindings.GetSession();
+    if (cEpoch == 0 || cGeneration == 0)
+        return;
+
+    GamePtr<Actor> actorRef(apActor);
+    const auto cResolveReplica = [&]() noexcept -> Actor* {
+        if (!aWorld.valid(aEntity) || bindings.GetSession() != cSession ||
+            !bindings.IsBindingCurrent(cServerId, cEpoch, cGeneration) || aWorld.all_of<LocalComponent>(aEntity))
+            return nullptr;
+
+        const auto* pCurrentForm = aWorld.try_get<FormIdComponent>(aEntity);
+        const auto* pCurrentRemote = aWorld.try_get<RemoteComponent>(aEntity);
+        if (!pCurrentForm || pCurrentForm->Id != cFormId || !pCurrentRemote ||
+            pCurrentRemote->Id != cServerId || pCurrentRemote->OwnershipEpoch != cEpoch)
+            return nullptr;
+
+        Actor* pCurrent = Cast<Actor>(TESForm::GetById(cFormId));
+        return pCurrent == *actorRef && pCurrent->GetExtension()->IsRemote() ? pCurrent : nullptr;
+    };
+
+    const glm::vec3 cTargetPosition = aInterpolationComponent.Position;
+    const glm::vec3 cPosDelta = cTargetPosition - apActor->position;
     const float cPosDistSq = cPosDelta.x * cPosDelta.x + cPosDelta.y * cPosDelta.y + cPosDelta.z * cPosDelta.z;
     const bool cIsDead = apActor->IsDead();
     const uint32_t cKnockState = apActor->actorState.GetKnockState();
 
     // If a LIVE remote actor (e.g. a player knocked down by a dungeon trap) remains stuck in Havok knockdown
     // after the owner has stood up and moved away, recover via MoveTo (ID 56626 -> ForceState ID 37313)
-    // instead of dragging a half-ragdolled skeleton underground with ForcePosition.
+    // with a cooldown instead of dragging a half-ragdolled skeleton underground with ForcePosition.
     if (ActorNativeGuard::ShouldRecoverStuckKnockdownRagdoll(
-            cIsDead, cKnockState, cIsTeleport, cPosDistSq, cDeltaTime, aInterpolationComponent.RagdollDriftMs))
+            cIsDead, cKnockState, cIsTeleport, cPosDistSq, cDeltaTime,
+            aInterpolationComponent.RagdollDriftMs, aInterpolationComponent.RagdollRecoveryCooldownMs))
     {
-        if (apActor->parentCell)
+        if (ActorNativeGuard::CanMoveActorToCell(cFormId == 0x14, apActor->parentCell != nullptr, apActor->parentCell && apActor->parentCell->loadedCellData != nullptr))
         {
-            apActor->MoveTo(apActor->parentCell, aInterpolationComponent.Position);
-            apActor->actorState.flags1 &= ~0x0E000000u;
+            spdlog::info("Recovering stuck knockdown ragdoll for remote actor {:X} (knockState {}, distSq {:.0f})", cFormId, cKnockState, cPosDistSq);
+            apActor->MoveTo(apActor->parentCell, cTargetPosition);
+            if (Actor* pPostActor = cResolveReplica(); pPostActor && !pPostActor->IsDead())
+                pPostActor->actorState.flags1 &= ~0x0E000000u;
             return;
         }
     }
@@ -125,27 +161,29 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
         return;
 
     const uint32_t cSitSleepState = apActor->actorState.GetSitSleepState();
-    if (!ActorNativeGuard::ShouldSuppressFurnitureDriftPositionWithRecovery(
-            cSitSleepState, cIsTeleport, cPosDistSq, cDeltaTime,
-            aInterpolationComponent.FurnitureDriftMs))
+    const bool cHasOccupiedFurniture = apActor->currentProcess && apActor->currentProcess->middleProcess &&
+        apActor->currentProcess->middleProcess->occupiedFurniture.handle.iBits != 0;
+    const bool cUpdatePosition = !ActorNativeGuard::ShouldSuppressFurnitureDriftPositionWithRecovery(
+        cSitSleepState, cIsTeleport, cPosDistSq, cDeltaTime,
+        aInterpolationComponent.FurnitureDriftMs);
+    if (cUpdatePosition && ActorNativeGuard::ShouldAttemptStaleFurnitureExit(
+            cSitSleepState, cHasOccupiedFurniture, cDeltaTime,
+            aInterpolationComponent.FurnitureExitCooldownMs, aInterpolationComponent.FurnitureExitAttempts))
     {
         // When a remote actor leaves its furniture/ambush marker (e.g. a waking sarcophagus Draugr),
-        // call Actor::ExitFurniture (ID 38697) before ForcePosition so the behavior graph drops its
-        // seated/crossed-arms sleep pose instead of sliding across the dungeon in furniture posture.
-        if (cSitSleepState != 0)
-            apActor->ExitFurniture(true);
-
-        apActor->ForcePosition(aInterpolationComponent.Position);
-    }
-    apActor->LoadAnimationVariables(second.Variables);
-
-    if (apActor->currentProcess && apActor->currentProcess->middleProcess)
-    {
-        apActor->currentProcess->middleProcess->direction = second.Direction;
+        // call Actor::ExitFurniture (ID 38697) with a cooldown + attempt cap before ForcePosition so
+        // the behavior graph drops its seated/crossed-arms sleep pose without risking a 60Hz loop.
+        apActor->ExitFurniture(true);
+        // Capture a fresh actor and seat state on the next tick.
+        return;
     }
 
-    auto rotA = first.Rotation;
-    auto rotB = second.Rotation;
+    // Copy snapshot values by value BEFORE any potentially reentrant native call (ForcePosition / LoadAnimationVariables)
+    // so ECS or TimePoints mutations cannot leave dangling references.
+    const AnimationVariables cVariables = second.Variables;
+    const float cDirection = second.Direction;
+    const auto rotA = first.Rotation;
+    const auto rotB = second.Rotation;
 
     const auto deltaX = TiltedPhoques::DeltaAngle(rotA.x, rotB.x, true) * delta;
     const auto deltaY = TiltedPhoques::DeltaAngle(rotA.y, rotB.y, true) * delta;
@@ -157,6 +195,24 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
 
     const auto finalY = TiltedPhoques::Mod(rotA.y + deltaY, float(TiltedPhoques::Pi * 2));
     const auto finalZ = TiltedPhoques::Mod(rotA.z + deltaZ, float(TiltedPhoques::Pi * 2));
+
+    if (cUpdatePosition)
+    {
+        apActor->ForcePosition(cTargetPosition);
+        apActor = cResolveReplica();
+        if (!apActor)
+            return;
+    }
+
+    apActor->LoadAnimationVariables(cVariables);
+    apActor = cResolveReplica();
+    if (!apActor)
+        return;
+
+    if (apActor->currentProcess && apActor->currentProcess->middleProcess)
+    {
+        apActor->currentProcess->middleProcess->direction = cDirection;
+    }
 
     apActor->SetRotation(finalX, finalY, finalZ);
 }

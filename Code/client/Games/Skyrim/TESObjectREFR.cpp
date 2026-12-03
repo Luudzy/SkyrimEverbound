@@ -35,6 +35,7 @@
 
 #include <Structs/AnimationGraphDescriptorManager.h>
 #include <Structs/AnimationVariables.h>
+#include <ActorNativeGuard.h>
 
 extern const AnimationGraphDescriptor* BehaviorVarPatch(BSAnimationGraphManager* pManager, Actor* pActor);
 
@@ -401,15 +402,27 @@ extern thread_local bool g_forceAnimation;
 
 void TESObjectREFR::MoveTo(TESObjectCELL* apCell, const NiPoint3& acPosition) const noexcept
 {
+    // Verified 1.7.104.0 TESObjectCELL::IncQueuedRefCount (ID 19151, VA 0x1402c9740) dereferences
+    // loadedCellData (+0x130) + 0x170 without a null check when IOManager queues 3D (#69).
+    if (!ActorNativeGuard::CanMoveActorToCell(formID == 0x14, apCell != nullptr, apCell && apCell->loadedCellData != nullptr))
+    {
+        spdlog::warn("TESObjectREFR::MoveTo: skipped move for {:X} because target cell {:X} is null or unloaded (#69)", formID, apCell ? apCell->formID : 0u);
+        return;
+    }
+
     ScopedReferencesOverride recursionGuard;
 
     // 1.7.104.0 InternalMoveTo (ID 56626) -> ForceState (ID 37313) -> Actor::ExitFurniture (ID 38697)
     // dispatches furniture-exit TESActionData through ActorMediator::PerformAction (ID 38949).
-    // Scope g_forceAnimation for actors so HookPerformAction does not drop the exit animation on remote
-    // replicas (e.g. sarcophagus Draugrs) while still suppressing any network echo.
+    // Scope g_forceAnimation ONLY for remote actors so HookPerformAction allows the exit animation
+    // without suppressing upstream actions on local actors (e.g. PlayerCharacter::RespawnPlayer).
     const bool cPrevForceAnimation = g_forceAnimation;
     if (formType == Actor::Type)
-        g_forceAnimation = true;
+    {
+        const auto* pActor = static_cast<const Actor*>(this);
+        if (const auto* pExt = const_cast<Actor*>(pActor)->GetExtension(); pExt && pExt->IsRemote())
+            g_forceAnimation = true;
+    }
 
     TP_THIS_FUNCTION(TInternalMoveTo, bool, const TESObjectREFR, uint32_t*&, TESObjectCELL*, TESWorldSpace*, const NiPoint3&, const NiPoint3&);
 

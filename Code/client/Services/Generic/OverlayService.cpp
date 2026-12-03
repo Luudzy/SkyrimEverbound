@@ -39,6 +39,7 @@
 #include <Forms/TESWorldSpace.h>
 #include <Forms/TESObjectCELL.h>
 #include <Games/ActorExtension.h>
+#include <ActorNativeGuard.h>
 
 using TiltedPhoques::OverlayRenderHandler;
 using TiltedPhoques::OverlayRenderHandlerD3D11;
@@ -419,6 +420,17 @@ void OverlayService::OnPlayerCellChanged(const NotifyPlayerCellChanged& acMessag
 
 void OverlayService::OnNotifyTeleport(const NotifyTeleport& acMessage) noexcept
 {
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!pPlayer)
+        return;
+
+    if (pPlayer->IsOnMount())
+    {
+        spdlog::warn("Refused peer teleport while player is mounted (#334)");
+        m_world.GetOverlayService().SendSystemMessage("Cannot teleport while mounted. Dismount first.");
+        return;
+    }
+
     auto& modSystem = m_world.GetModSystem();
 
     const uint32_t cellId = modSystem.GetGameId(acMessage.CellId);
@@ -441,7 +453,11 @@ void OverlayService::OnNotifyTeleport(const NotifyTeleport& acMessage) noexcept
         }
     }
 
-    PlayerCharacter::Get()->MoveTo(pCell, acMessage.Position);
+    pPlayer = PlayerCharacter::Get();
+    if (!ActorNativeGuard::CanPlayerTeleportToPeer(pPlayer != nullptr, pPlayer && pPlayer->IsOnMount(), pCell != nullptr))
+        return;
+
+    pPlayer->MoveTo(pCell, acMessage.Position);
 }
 
 void OverlayService::OnNotifyPlayerHealthUpdate(const NotifyPlayerHealthUpdate& acMessage) noexcept

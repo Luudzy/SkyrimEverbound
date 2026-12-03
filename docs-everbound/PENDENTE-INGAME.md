@@ -41,3 +41,12 @@ Cada seção abaixo é acrescentada quando o marco tem código ou análise pront
 | P-INV-2 | Dois pegam o mesmo item ao mesmo tempo | só um fica com ele | não rodado |
 | P-INV-3 | Pegar e soltar rápido, várias vezes; depois desconectar e reconectar | contagem igual nos dois lados | não rodado |
 | P-INV-4 | Log do servidor | sem `Ignored duplicate inventory operation` em uso normal (aparece só se houver reenvio) | não rodado |
+
+### Upstream Issue Intelligence — Lote Verificado 1.7.104.0 (`UPSTREAM-ISSUE-INTELLIGENCE.md`)
+| Id | O que rodar em jogo | Esperado | Estado |
+| --- | --- | --- | --- |
+| P-UP-69 | Convidado desconecta e reconecta imediatamente após teleporte de quest entre células (`#69`) | zero CTD em `TESObjectCELL::IncQueuedRefCount` (`1.7.104.0 ID 19151`); log `skipped move ... unloaded` se aplicável | implementado/unit-testado, não verificado em jogo |
+| P-UP-645 | Host + convidado no Palácio dos Reis derrubam NPC essencial (Ulfric) a 0 HP (`#645`) | Ulfric entra em bleedout e levanta normalmente nos dois clientes, sem deslizar deitado no convidado | implementado/unit-testado, não verificado em jogo |
+| P-UP-214 | Dois jogadores com seguidores atravessam portas de célula repetidamente (`#214`) | nenhum ator acumula `LocalComponent` + `RemoteComponent` simultâneos | implementado, não verificado em jogo |
+| P-UP-334 | Jogador montado em cavalo tenta teleportar para membro do grupo (`#334`) | teleporte recusado com aviso `Cannot teleport while mounted. Dismount first.`, sem ficar preso sob o chão | implementado/unit-testado, não verificado em jogo |
+| P-UP-922 | Launcher `SkyrimTogether.exe` com `dwmapi.dll` não-sistema em diretório extra + plugin SKSE (`#922`) | System32 `dwmapi.dll` pré-vinculado; zero erro 193 no carregamento de plugins SKSE | implementado/compilado, não verificado em jogo |

@@ -70,12 +70,13 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
 
         // STAB-027: record when a replayed action changes the remote actor's state flags (such as bleedout or knockdown)
         // together with where the actor is, so a remote actor that sinks or spins in place can be correlated with the owner.
-        if (apActor->actorState.flags1 != first.State1 || apActor->actorState.flags2 != first.State2)
+        const uint32_t cMergedFlags1 = ActorNativeGuard::MergeRemoteActionFlags1(apActor->actorState.flags1, first.State1);
+        if (apActor->actorState.flags1 != cMergedFlags1 || apActor->actorState.flags2 != first.State2)
             spdlog::debug("actor_lifecycle event=state_flags form={:X} flags1={:X}->{:X} flags2={:X}->{:X} action={} pos=({:.0f}, {:.0f}, {:.0f})", apActor->formID,
-                          apActor->actorState.flags1, first.State1, apActor->actorState.flags2, first.State2, first.EventName.c_str(), apActor->position.x, apActor->position.y,
+                          apActor->actorState.flags1, cMergedFlags1, apActor->actorState.flags2, first.State2, first.EventName.c_str(), apActor->position.x, apActor->position.y,
                           apActor->position.z);
 
-        apActor->actorState.flags1 = ActorNativeGuard::MergeRemoteActionFlags1(apActor->actorState.flags1, first.State1);
+        apActor->actorState.flags1 = cMergedFlags1;
         apActor->actorState.flags2 = first.State2;
 
         apActor->LoadAnimationVariables(first.Variables);

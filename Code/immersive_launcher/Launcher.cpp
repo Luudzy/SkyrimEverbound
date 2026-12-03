@@ -68,6 +68,15 @@ void SetMaxstdio()
     setmaxstdioFunc(8192);
 }
 
+void PreloadSystemDlls()
+{
+    // Pre-bind System32 dwmapi.dll before InstallPathRouting/steam::Load adds extra DLL search directories.
+    // Prevents third-party proxy dwmapi.dll files (e.g. in the Steam directory) from shadowing System32
+    // and causing SKSE plugin load failures with Windows error 193 (#922). Intentionally excludes
+    // graphics proxy DLLs (d3d11.dll, dxgi.dll, etc.) that mods legitimately hook.
+    LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+
 int StartUp(int argc, char** argv)
 {
     bool askSelect = (GetAsyncKeyState(VK_SPACE) & 0x8000);
@@ -82,6 +91,7 @@ int StartUp(int argc, char** argv)
 #endif
 
     SetMaxstdio();
+    PreloadSystemDlls();
 
     if (!EarlyInstallSucceeded())
         DIE_NOW(L"Early load install failed. Tell Force about this.");
