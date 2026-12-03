@@ -9,6 +9,11 @@
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #include <httplib.h>
 
+#if defined(__linux__)
+#include <cstdlib>
+#include <filesystem>
+#endif
+
 extern Console::Setting<uint32_t> uMaxPlayerCount;
 
 static constexpr char kMasterServerEndpoint[] =
@@ -99,11 +104,17 @@ bool ServerListService::PostAnnouncement(String acName, String acDesc, String ac
     };
 
     httplib::Client client(kMasterServerEndpoint);
-    // TODO(STAB-006/A-18 follow-up): enable certificate verification. It was switched to true by the STAB-006
-    // patch, but OpenSSL 1.1.1-w from xmake-repo has no CA store configured here (no set_ca_cert_path/store), so
-    // every POST /announce could fail. Restored to the v1.8.4 behaviour until an announce against the real master
-    // server can be tested with an explicit CA bundle (independent review B-02).
-    client.enable_server_certificate_verification(false);
+    // The pinned HTTPS client verifies certificates and hostnames before exposing a response.
+#if defined(__linux__)
+    // Packaged OpenSSL can have a build-time trust path. Honor explicit OpenSSL overrides first.
+    if (!std::getenv("SSL_CERT_FILE") && !std::getenv("SSL_CERT_DIR"))
+    {
+        constexpr char kSystemCaBundle[] = "/etc/ssl/certs/ca-certificates.crt";
+        std::error_code error;
+        if (std::filesystem::is_regular_file(kSystemCaBundle, error))
+            client.set_ca_cert_path(kSystemCaBundle);
+    }
+#endif
     client.set_read_timeout(std::chrono::milliseconds(30000));
     const auto response = client.Post("/announce", params);
 
