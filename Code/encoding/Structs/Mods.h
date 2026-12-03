@@ -7,11 +7,13 @@ using TiltedPhoques::Vector;
 
 struct Mods
 {
+    static constexpr size_t kMaxEntries = 4096;
+
     struct Entry
     {
-        String Filename;
-        uint16_t Id;
-        bool IsLite;
+        String Filename{};
+        uint16_t Id{0};
+        bool IsLite{false};
 
         bool operator==(const Entry& acRhs) const noexcept { return Filename == acRhs.Filename && Id == acRhs.Id && IsLite == acRhs.IsLite; }
 

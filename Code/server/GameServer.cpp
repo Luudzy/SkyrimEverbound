@@ -18,8 +18,11 @@
 #include <Messages/NotifyPlayerLeft.h>
 #include <Messages/NotifySettingsChange.h>
 #include <Messages/NotifyServerShutdown.h>
+#include <ModDiagnostics.h>
 #include <Protocol.h>
+#include <SendBuffer.h>
 #include <console/ConsoleRegistry.h>
+#include <limits>
 #include <resources/ResourceCollection.h>
 
 constexpr size_t kMaxServerNameLength = 128u;
@@ -684,7 +687,7 @@ struct ScopedSendBuffer
 
     ScopedSendBuffer() noexcept
     {
-        thread_local Buffer s_scratch(kBufferSize);
+        thread_local SendBuffer::FixedScratchBuffer s_scratch(kBufferSize);
         thread_local bool s_inUse = false;
 
         if (!s_inUse)
@@ -695,7 +698,7 @@ struct ScopedSendBuffer
         }
         else
         {
-            m_fallback = std::make_unique<Buffer>(kBufferSize);
+            m_fallback = std::make_unique<SendBuffer::FixedScratchBuffer>(kBufferSize);
             m_pBuffer = m_fallback.get();
         }
     }
@@ -706,28 +709,35 @@ struct ScopedSendBuffer
             *m_pInUseFlag = false;
     }
 
-    Buffer& Get() noexcept { return *m_pBuffer; }
+    SendBuffer::FixedScratchBuffer& Get() noexcept { return *m_pBuffer; }
 
 private:
-    Buffer* m_pBuffer = nullptr;
+    SendBuffer::FixedScratchBuffer* m_pBuffer = nullptr;
     bool* m_pInUseFlag = nullptr;
-    std::unique_ptr<Buffer> m_fallback;
+    std::unique_ptr<SendBuffer::FixedScratchBuffer> m_fallback;
 };
 
-uint32_t SerializeServerMessage(Buffer& aBuffer, const ServerMessage& acServerMessage) noexcept
+std::optional<uint32_t> SerializeServerMessage(SendBuffer::FixedScratchBuffer& aBuffer, const ServerMessage& acServerMessage) noexcept
 {
-    Buffer::Writer writer(&aBuffer);
-    writer.WriteBits(0, 8); // Skip the first byte as it is used by PacketView/Snappy
-    acServerMessage.Serialize(writer);
-    return static_cast<uint32_t>(writer.Size());
+    size_t writtenSize = 0;
+    if (!aBuffer.Serialize(acServerMessage, writtenSize) || writtenSize == 0 ||
+        writtenSize > std::numeric_limits<uint32_t>::max())
+    {
+        spdlog::error("Server message with opcode {} could not be serialized within the {} byte send limit",
+                      static_cast<uint32_t>(acServerMessage.GetOpcode()), ScopedSendBuffer::kBufferSize);
+        return std::nullopt;
+    }
+    return static_cast<uint32_t>(writtenSize);
 }
 } // namespace
 
 void GameServer::Send(const ConnectionId_t aConnectionId, const ServerMessage& acServerMessage, const TiltedPhoques::EPacketFlags aPacketFlags) const
 {
     ScopedSendBuffer sendBuffer;
-    const uint32_t cSize = SerializeServerMessage(sendBuffer.Get(), acServerMessage);
-    TiltedPhoques::PacketView packet(reinterpret_cast<char*>(sendBuffer.Get().GetWriteData()), cSize);
+    const auto cSize = SerializeServerMessage(sendBuffer.Get(), acServerMessage);
+    if (!cSize)
+        return;
+    TiltedPhoques::PacketView packet(reinterpret_cast<char*>(sendBuffer.Get().GetData()), *cSize);
     Server::Send(aConnectionId, &packet, aPacketFlags);
 }
 
@@ -742,8 +752,10 @@ void GameServer::SendToLoaded(const ServerMessage& acServerMessage) const
         if (!packet)
         {
             sendBuffer.emplace();
-            const uint32_t cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
-            packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetWriteData()), cSize);
+            const auto cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
+            if (!cSize)
+                return;
+            packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetData()), *cSize);
         }
         Server::Send(pPlayer->GetConnectionId(), &(*packet), TiltedPhoques::kReliable);
     }
@@ -760,8 +772,10 @@ void GameServer::SendToPlayers(const ServerMessage& acServerMessage, const Playe
         if (!packet)
         {
             sendBuffer.emplace();
-            const uint32_t cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
-            packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetWriteData()), cSize);
+            const auto cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
+            if (!cSize)
+                return;
+            packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetData()), *cSize);
         }
         Server::Send(pPlayer->GetConnectionId(), &(*packet), TiltedPhoques::kReliable);
     }
@@ -801,8 +815,10 @@ bool GameServer::SendToPlayersInRange(const ServerMessage& acServerMessage, cons
             if (!packet)
             {
                 sendBuffer.emplace();
-                const uint32_t cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
-                packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetWriteData()), cSize);
+                const auto cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
+                if (!cSize)
+                    return false;
+                packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetData()), *cSize);
             }
             Server::Send(pPlayer->GetConnectionId(), &(*packet), TiltedPhoques::kReliable);
         }
@@ -832,8 +848,10 @@ void GameServer::SendToParty(const ServerMessage& acServerMessage, const PartyCo
             if (!packet)
             {
                 sendBuffer.emplace();
-                const uint32_t cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
-                packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetWriteData()), cSize);
+                const auto cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
+                if (!cSize)
+                    return;
+                packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetData()), *cSize);
             }
             Server::Send(pPlayer->GetConnectionId(), &(*packet), TiltedPhoques::kReliable);
         }
@@ -875,24 +893,13 @@ void GameServer::SendToPartyInRange(const ServerMessage& acServerMessage, const 
         if (!packet)
         {
             sendBuffer.emplace();
-            const uint32_t cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
-            packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetWriteData()), cSize);
+            const auto cSize = SerializeServerMessage(sendBuffer->Get(), acServerMessage);
+            if (!cSize)
+                return;
+            packet.emplace(reinterpret_cast<char*>(sendBuffer->Get().GetData()), *cSize);
         }
         Server::Send(pPlayer->GetConnectionId(), &(*packet), TiltedPhoques::kReliable);
     }
-}
-
-static String PrettyPrintModList(const Vector<Mods::Entry>& acMods)
-{
-    String text;
-    for (size_t i = 0; i < acMods.size(); i++)
-    {
-        text += acMods[i].Filename;
-        if (i != (acMods.size() - 1))
-            text += ", ";
-    }
-
-    return text;
 }
 
 bool GameServer::ValidateAuthParams(ConnectionId_t aConnectionId, const UniquePtr<AuthenticationRequest>& acRequest)
@@ -987,47 +994,31 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
 
         if (IsMoPoActive())
         {
-            // mods that exist on the client, but not on the server
-            // modscomponent contains a list filled in by the recordcollection
-            Mods modsToRemove;
-
-            const auto& userMods = acRequest->UserMods.ModList;
-            for (const Mods::Entry& mod : userMods)
-            {
-                // if the client has more mods than the server..
-                if (!modsComponent.IsInstalled(mod.Filename))
-                {
-                    modsToRemove.ModList.push_back(mod);
-                }
-            }
-
-            // TODO(Vince): if you have a better to do this than two for loops
-            // let me know!
-            // Also, for the future, lets think about a mode that allows more than the server installed mods
-            // but requires essential mods?
-
-            // mods that may exist on the server, but not on the client
+            Vector<String> serverModNames;
+            serverModNames.reserve(modsComponent.GetServerMods().size());
             for (const auto& entry : modsComponent.GetServerMods())
-            {
-                const auto it = std::find_if(userMods.begin(), userMods.end(), [&](const Mods::Entry& it) { return it.Filename == entry.first; });
+                serverModNames.push_back(entry.first);
 
-                if (it == userMods.end())
+            auto report = ModDiagnostics::ComputeModPolicyMismatch(serverModNames, acRequest->UserMods.ModList);
+            if (report.HasMismatch())
+            {
+                if (!report.ExtraOnClient.empty())
                 {
-                    Mods::Entry removeEntry;
-                    removeEntry.Filename = entry.first;
-                    removeEntry.Id = 0;
-                    modsToRemove.ModList.push_back(removeEntry);
+                    const String cExtraText = ModDiagnostics::FormatModEntriesPreview(report.ExtraOnClient);
+                    spdlog::info("ModPolicy: refusing connection {:x} due to {} extra client plugin(s): {}", aConnectionId, report.ExtraOnClient.size(), cExtraText.c_str());
                 }
-            }
+                if (!report.MissingOnClient.empty())
+                {
+                    const String cMissingText = ModDiagnostics::FormatModEntriesPreview(report.MissingOnClient);
+                    spdlog::info("ModPolicy: refusing connection {:x} due to {} missing required plugin(s): {}", aConnectionId, report.MissingOnClient.size(), cMissingText.c_str());
+                }
+                if (report.TruncatedCount > 0)
+                {
+                    spdlog::warn("ModPolicy: truncated mismatch report for {:x} by {} entry(ies) (sending {} entries)",
+                                 aConnectionId, report.TruncatedCount, report.WireEntries.size());
+                }
 
-            if (modsToRemove.ModList.size() > 0)
-            {
-                String text = PrettyPrintModList(modsToRemove.ModList);
-                // "ModPolicy: refusing connection {:x} because essential mods are missing: {}"
-                // for future reference ^
-                spdlog::info("ModPolicy: refusing connection {:x} because the following mods are installed on the client: {}", aConnectionId, text.c_str());
-
-                serverResponse.UserMods.ModList = std::move(modsToRemove.ModList);
+                serverResponse.UserMods.ModList = std::move(report.WireEntries);
                 sendKick(RT::kModsMismatch);
                 return;
             }
@@ -1084,9 +1075,30 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
 
         serverResponse.PlayerId = pPlayer->GetId();
 
-        auto modList = PrettyPrintModList(acRequest->UserMods.ModList);
+        auto modList = ModDiagnostics::FormatModEntriesPreview(acRequest->UserMods.ModList, 64);
         spdlog::info("New player '{}' [{:x}] connected with {} mods\n\t: {}", pPlayer->GetUsername().c_str(), aConnectionId, acRequest->UserMods.ModList.size(), modList.c_str());
         spdlog::info("Player [{:x}] protocol {} capabilities {:#x} negotiated {:#x} (0 = legacy client, no negotiation)", aConnectionId, acRequest->ProtocolVersion, acRequest->Capabilities, cNegotiated);
+
+        if (!IsMoPoActive())
+        {
+            for (const auto* pExistingPlayer : m_pWorld->GetPlayerManager())
+            {
+                if (pExistingPlayer == pPlayer)
+                    continue;
+
+                const auto cPeerDiff = ModDiagnostics::ComputePeerModDiff(pExistingPlayer->GetMods(), pPlayer->GetMods());
+                if (cPeerDiff.HasMismatch())
+                {
+                    const String cExtraPreview = ModDiagnostics::FormatPluginNamesPreview(cPeerDiff.OnlyOnJoining);
+                    const String cMissingPreview = ModDiagnostics::FormatPluginNamesPreview(cPeerDiff.MissingOnJoining);
+                    spdlog::warn("Plugin mismatch: joining player '{}' [{:x}] differs from connected peer '{}' ({} extra: [{}], {} missing: [{}])",
+                                 pPlayer->GetUsername().c_str(), aConnectionId, pExistingPlayer->GetUsername().c_str(),
+                                 cPeerDiff.OnlyOnJoining.size(), cExtraPreview.c_str(),
+                                 cPeerDiff.MissingOnJoining.size(), cMissingPreview.c_str());
+                }
+                break;
+            }
+        }
 
         serverResponse.Settings = GetSettings();
 
