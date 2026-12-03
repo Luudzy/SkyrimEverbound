@@ -35,6 +35,7 @@
 #include <Messages/RequestInventoryChanges.h>
 #include <Messages/NotifyInventoryChanges.h>
 #include <Messages/RequestHealthChangeBroadcast.h>
+#include <Messages/RequestDeathStateChange.h>
 #include <Messages/ShiftGridCellRequest.h>
 #include <Messages/RequestOwnershipTransfer.h>
 #include <Messages/DrawWeaponRequest.h>
@@ -156,6 +157,17 @@ struct ForgedActionEvents final : ClientMessage
     }
     void DeserializeRaw(Buffer::Reader&) noexcept override {}
 };
+
+static size_t ExpectedQerAssignResponses(const std::string& kind) noexcept
+{
+    if (kind == "health-edges")
+        return 5;
+    if (kind == "restart" || kind == "health-state")
+        return 3;
+    if (kind == "respawn" || kind == "stale" || kind == "scope-hold" || kind == "state" || kind == "interact-owner" || kind == "health-missing-key")
+        return 2;
+    return 1;
+}
 
 static int64_t ReadProfileCounter() noexcept
 {
@@ -394,10 +406,14 @@ public:
         req.QuestId = GameId{0, m_qerQuest};
         req.QuestAliasId = m_qerAlias;
         req.CurrentActorData.IsDead = dead;
-        if (IsQerReplicaOwner() || QerKind() == "interact-owner" || QerKind() == "party-lifecycle-host" || QerKind() == "health-state")
+        if (IsQerReplicaOwner() || QerKind() == "interact-owner" || QerKind() == "party-lifecycle-host" ||
+            QerKind() == "health-state" || QerKind() == "health-edges" || QerKind() == "health-missing-key")
             req.WorldSpaceId = {};
-        if (QerKind() == "health-state")
+        if (QerKind() == "health-state" || QerKind() == "health-edges")
+        {
             req.CurrentActorData.InitialActorValues.ActorValuesList[24] = 100.f;
+            req.CurrentActorData.InitialActorValues.ActorMaxValuesList[24] = 100.f;
+        }
         if (QerKind() == "state" || QerKind() == "interact-owner")
         {
             req.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
@@ -706,8 +722,32 @@ public:
                 SendMsg(req2);
             }
 
+            if (m_mode == "health-npc-owner" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                ShiftGridCellRequest enter{};
+                enter.WorldSpaceId = GameId{0, 0x3Cu};
+                enter.PlayerCell = GameId{0, 0x9644u};
+                enter.CenterCoords = GridCellCoords(0, 0);
+                SendMsg(enter);
+                auto npcReq = MakeNpcAssignRequest(571, 0x77701u, 0x77702u);
+                npcReq.CurrentActorData.InitialActorValues.ActorValuesList[24] = 100.f;
+                npcReq.CurrentActorData.InitialActorValues.ActorMaxValuesList[24] = 100.f;
+                SendMsg(npcReq);
+                m_actionTime = std::chrono::steady_clock::now();
+            }
+            else if (m_mode == "health-late-observer" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                m_sentAssign = true;
+                ShiftGridCellRequest enter{};
+                enter.WorldSpaceId = GameId{0, 0x3Cu};
+                enter.PlayerCell = GameId{0, 0x9644u};
+                enter.CenterCoords = GridCellCoords(0, 0);
+                SendMsg(enter);
+                m_actionTime = std::chrono::steady_clock::now();
+            }
             // "health-near:<serverIdDec>:<delta>" / "health-far:<serverIdDec>:<delta>": send one RequestHealthChangeBroadcast.
-            if (m_mode.rfind("health-", 0) == 0 && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            else if (m_mode.rfind("health-", 0) == 0 && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
             {
                 m_sentAssign = true;
                 const auto first = m_mode.find(':');
@@ -731,7 +771,8 @@ public:
             {
                 const std::string kind = QerKind();
                 if (IsQerReplicaOwner() || kind == "replica-observe" || kind == "interact-owner" || kind == "interact-intruder" ||
-                    kind == "party-lifecycle-host" || kind == "party-lifecycle-guest" || kind == "health-state")
+                    kind == "party-lifecycle-host" || kind == "party-lifecycle-guest" ||
+                    kind == "health-state" || kind == "health-edges" || kind == "health-missing-key")
                 {
                     EnterInteriorCellRequest enter;
                     enter.CellId = {0, 0x9644u};
@@ -1156,6 +1197,13 @@ public:
             return;
         }
 
+        if (opcode == kNotifyHealthChangeBroadcast && m_mode == "health-npc-owner")
+        {
+            const auto pHealth = CastUnique<NotifyHealthChangeBroadcast>(std::move(pMessage));
+            std::cout << "[client] HEALTH_RELAY: ServerId=" << pHealth->Id << " Delta=" << pHealth->DeltaHealth << '\n' << std::flush;
+            return;
+        }
+
         if (opcode == kNotifyHealthChangeBroadcast && IsQerMode() && QerKind() == "interact-owner")
         {
             const auto pHealth = CastUnique<NotifyHealthChangeBroadcast>(std::move(pMessage));
@@ -1521,6 +1569,66 @@ public:
                               << " Dead=" << pResp->IsDead << '\n' << std::flush;
                 }
             }
+            else if (IsQerMode() && QerKind() == "health-edges" && pResp->Owner)
+            {
+                const auto& values = pResp->AllActorValues.ActorValuesList;
+                const auto health = values.find(24);
+                std::cout << "[client] QER_HEALTH: Cookie=" << pResp->Cookie
+                          << " Health=" << (health != values.end() ? health->second : -1.f)
+                          << " Dead=" << pResp->IsDead << '\n' << std::flush;
+                if (pResp->Cookie == 501)
+                {
+                    RequestHealthChangeBroadcast change;
+                    change.Id = pResp->ServerId;
+                    change.DeltaHealth = -25.f;
+                    SendMsg(change);
+                    SendMsg(MakeQerRequest(502, false));
+                }
+                else if (pResp->Cookie == 502)
+                {
+                    RequestHealthChangeBroadcast change;
+                    change.Id = pResp->ServerId;
+                    change.DeltaHealth = 500.f; // overheal must clamp to max (100)
+                    SendMsg(change);
+                    SendMsg(MakeQerRequest(503, false));
+                }
+                else if (pResp->Cookie == 503)
+                {
+                    RequestHealthChangeBroadcast change;
+                    change.Id = pResp->ServerId;
+                    change.DeltaHealth = -500.f; // negative floor must clamp to 0
+                    SendMsg(change);
+                    SendMsg(MakeQerRequest(504, false));
+                }
+                else if (pResp->Cookie == 504)
+                {
+                    RequestDeathStateChange death;
+                    death.Id = pResp->ServerId;
+                    death.OwnershipEpoch = pResp->OwnershipEpoch;
+                    death.IsDead = true;
+                    SendMsg(death);
+                    RequestHealthChangeBroadcast healDead;
+                    healDead.Id = pResp->ServerId;
+                    healDead.DeltaHealth = 50.f; // dead actor must reject healing
+                    SendMsg(healDead);
+                    SendMsg(MakeQerRequest(505, false));
+                }
+            }
+            else if (IsQerMode() && QerKind() == "health-missing-key" && pResp->Owner)
+            {
+                const auto& values = pResp->AllActorValues.ActorValuesList;
+                const auto health = values.find(24);
+                std::cout << "[client] QER_HEALTH_KEY: Cookie=" << pResp->Cookie
+                          << " Present=" << (health != values.end() ? 1 : 0) << '\n' << std::flush;
+                if (pResp->Cookie == 501)
+                {
+                    RequestHealthChangeBroadcast change;
+                    change.Id = pResp->ServerId;
+                    change.DeltaHealth = -25.f;
+                    SendMsg(change);
+                    SendMsg(MakeQerRequest(502, false));
+                }
+            }
             else if (IsQerMode() && QerKind() == "health-state" && pResp->Owner)
             {
                 const auto& values = pResp->AllActorValues.ActorValuesList;
@@ -1873,6 +1981,16 @@ public:
                 unmatched.Item.ExtraEnchantId = GameId{0, 0x9999u};
                 unmatched.UpdateClients = true;
                 SendMsg(unmatched);
+            }
+
+            if (m_mode == "health-late-observer" && !pSpawn->IsPlayer)
+            {
+                const auto& values = pSpawn->InitialActorValues.ActorValuesList;
+                const auto health = values.find(24);
+                std::cout << "[client] SPAWN_HEALTH: ServerId=" << pSpawn->ServerId
+                          << " Present=" << (health != values.end() ? 1 : 0)
+                          << " Health=" << (health != values.end() ? health->second : -1.f)
+                          << '\n' << std::flush;
             }
 
             std::cout << "[client] CharacterSpawnRequest: ServerId=" << pSpawn->ServerId
@@ -2465,7 +2583,7 @@ int main(int argc, char** argv)
         if (mode.rfind("qer-", 0) == 0)
         {
             const std::string kind = mode.substr(4, mode.find(':') - 4);
-            const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale" || kind == "scope-hold" || kind == "state" || kind == "interact-owner") ? 2 : 1);
+            const size_t expected = ExpectedQerAssignResponses(kind);
             if (kind != "hold" && kind != "party-hold" && kind != "party-lifecycle-host" && kind != "party-lifecycle-guest" && !client.IsQerReplicaOwner() && client.m_assignResponses.size() >= expected)
             {
                 if (client.m_actionTime.time_since_epoch().count() == 0)
@@ -2486,7 +2604,13 @@ int main(int argc, char** argv)
             break;
         }
 
-        if (mode.rfind("health-", 0) == 0 && client.m_sentAssign &&
+        if (mode == "health-late-observer" && client.m_spawnCount >= 1)
+        {
+            client.Close();
+            break;
+        }
+
+        if (mode.rfind("health-", 0) == 0 && mode != "health-npc-owner" && mode != "health-late-observer" && client.m_sentAssign &&
             std::chrono::duration_cast<std::chrono::milliseconds>(now - client.m_actionTime).count() >= 1000)
         {
             client.Close();
@@ -2576,11 +2700,14 @@ int main(int argc, char** argv)
     if (mode.rfind("qer-", 0) == 0)
     {
         const std::string kind = mode.substr(4, mode.find(':') - 4);
-        const size_t expected = kind == "restart" ? 3 : ((kind == "respawn" || kind == "stale" || kind == "scope-hold" || kind == "state" || kind == "interact-owner") ? 2 : 1);
+        const size_t expected = ExpectedQerAssignResponses(kind);
         if (kind == "replica-observe" || kind == "party-lifecycle-guest")
             return client.m_gotAuthResponse ? 0 : 1;
         return (client.m_gotAuthResponse && client.m_assignResponses.size() >= expected) ? 0 : 1;
     }
+
+    if (mode == "health-late-observer")
+        return (client.m_gotAuthResponse && client.m_spawnCount >= 1) ? 0 : 1;
 
     if (mode.rfind("health-", 0) == 0)
         return (client.m_gotAuthResponse && client.m_sentAssign) ? 0 : 1;

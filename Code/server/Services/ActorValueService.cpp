@@ -11,6 +11,7 @@
 #include <Messages/NotifyHealthChangeBroadcast.h>
 #include <Messages/NotifyDeathStateChange.h>
 
+#include <algorithm>
 #include <cmath>
 
 ActorValueService::ActorValueService(World& aWorld, entt::dispatcher& aDispatcher) noexcept
@@ -35,15 +36,19 @@ void ActorValueService::OnActorValueChanges(const PacketEvent<RequestActorValueC
         return;
 
     auto& actorValuesComponent = actorValuesView.get<ActorValuesComponent>(*it);
-    for (auto& [id, value] : message.Values)
-    {
-        actorValuesComponent.CurrentActorValues.ActorValuesList[id] = value;
-    }
-
     NotifyActorValueChanges notify;
     notify.OwnershipEpoch = message.OwnershipEpoch;
     notify.Id = acMessage.Packet.Id;
-    notify.Values = acMessage.Packet.Values;
+    for (const auto& [id, value] : message.Values)
+    {
+        if (!std::isfinite(value))
+            continue;
+        actorValuesComponent.CurrentActorValues.ActorValuesList[id] = value;
+        notify.Values[id] = value;
+    }
+
+    if (notify.Values.empty())
+        return;
 
     const entt::entity cEntity = static_cast<entt::entity>(message.Id);
     if (!GameServer::Get()->SendToPlayersInRange(notify, cEntity, acMessage.pPlayer))
@@ -63,15 +68,19 @@ void ActorValueService::OnActorMaxValueChanges(const PacketEvent<RequestActorMax
         return;
 
     auto& actorValuesComponent = actorValuesView.get<ActorValuesComponent>(*it);
-    for (auto& [id, value] : message.Values)
-    {
-        actorValuesComponent.CurrentActorValues.ActorMaxValuesList[id] = value;
-    }
-
     NotifyActorMaxValueChanges notify;
     notify.OwnershipEpoch = message.OwnershipEpoch;
     notify.Id = message.Id;
-    notify.Values = message.Values;
+    for (const auto& [id, value] : message.Values)
+    {
+        if (!std::isfinite(value))
+            continue;
+        actorValuesComponent.CurrentActorValues.ActorMaxValuesList[id] = value;
+        notify.Values[id] = value;
+    }
+
+    if (notify.Values.empty())
+        return;
 
     const entt::entity cEntity = static_cast<entt::entity>(message.Id);
     if (!GameServer::Get()->SendToPlayersInRange(notify, cEntity, acMessage.pPlayer))
@@ -102,17 +111,52 @@ void ActorValueService::OnHealthChangeBroadcast(const PacketEvent<RequestHealthC
     if (it == actorValuesView.end())
         return;
 
-    if (!acMessage.pPlayer->GetCellComponent().IsInRange(actorValuesView.get<CellIdComponent>(*it), actorValuesView.get<CharacterComponent>(*it).IsDragon()) ||
+    const auto& characterComponent = actorValuesView.get<CharacterComponent>(*it);
+    if (!acMessage.pPlayer->GetCellComponent().IsInRange(actorValuesView.get<CellIdComponent>(*it), characterComponent.IsDragon()) ||
         !m_world.IsInActorNarrativeScope(*it, *acMessage.pPlayer))
     {
         spdlog::debug("Ignored health change of {} for server id {:x}: the sender is out of range of the target", message.DeltaHealth, message.Id);
         return;
     }
+
+    // Do not heal or mutate confirmed dead actors through health delta broadcasts.
+    if (characterComponent.IsDead())
+    {
+        spdlog::debug("Ignored health change of {} for server id {:x}: target is already dead", message.DeltaHealth, message.Id);
+        return;
+    }
+
     spdlog::debug("Applying health change of {} to server id {:x} for player {:X}", message.DeltaHealth, message.Id, acMessage.pPlayer->GetId());
 
-    auto& actorValuesComponent = actorValuesView.get<ActorValuesComponent>(*it);
+    auto& currentValues = actorValuesView.get<ActorValuesComponent>(*it).CurrentActorValues;
     // Damage is negative and healing is positive, matching the live client update.
-    actorValuesComponent.CurrentActorValues.ActorValuesList[24] += message.DeltaHealth;
+    // Only mutate an existing finite health snapshot entry; never synthesize 0.f from a missing key.
+    constexpr uint32_t kHealthActorValueId = 24;
+    if (const auto healthIt = currentValues.ActorValuesList.find(kHealthActorValueId);
+        healthIt != currentValues.ActorValuesList.end() && std::isfinite(healthIt->second))
+    {
+        const float cPrevHealth = healthIt->second;
+        float nextHealth = cPrevHealth + message.DeltaHealth;
+        if (!std::isfinite(nextHealth))
+            return;
+
+        if (message.DeltaHealth > 0.f)
+        {
+            const auto maxIt = currentValues.ActorMaxValuesList.find(kHealthActorValueId);
+            if (maxIt != currentValues.ActorMaxValuesList.end() && std::isfinite(maxIt->second) && maxIt->second >= 0.f)
+            {
+                const float cMaxCeiling = std::max(cPrevHealth, maxIt->second);
+                nextHealth = std::min(nextHealth, cMaxCeiling);
+            }
+        }
+        else if (message.DeltaHealth < 0.f)
+        {
+            const float cMinFloor = std::min(cPrevHealth, 0.f);
+            nextHealth = std::max(nextHealth, cMinFloor);
+        }
+
+        currentValues.ActorValuesList[kHealthActorValueId] = nextHealth;
+    }
 
     NotifyHealthChangeBroadcast notify;
     notify.Id = message.Id;

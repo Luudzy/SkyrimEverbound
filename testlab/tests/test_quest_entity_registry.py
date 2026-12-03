@@ -196,6 +196,43 @@ def test_qer_registration_reflects_signed_health_changes(qer_server, report):
 
 
 @pytest.mark.server
+def test_health_broadcast_bounds_overheal_floor_dead_and_missing_key(qer_server, report):
+    """EVB-HEALTH-02: server mirror clamps overheal to max HP, floors negative drift at 0,
+    rejects health deltas on confirmed dead actors, and never synthesizes key 24 when absent."""
+    edges = _run(qer_server.port, "qer-health-edges:25:ef1:a27cc")
+    edge_responses = _responses(edges.stdout)
+    edge_health = re.findall(r"QER_HEALTH: Cookie=(\d+) Health=([-\d.]+) Dead=(\d)", edges.stdout)
+    expected_edges = [
+        ("501", "100", "0"),
+        ("502", "75", "0"),
+        ("503", "100", "0"),
+        ("504", "0", "0"),
+        ("505", "0", "1"),
+    ]
+
+    missing = _run(qer_server.port, "qer-health-missing-key:25:ef2:a27cc")
+    missing_responses = _responses(missing.stdout)
+    missing_keys = re.findall(r"QER_HEALTH_KEY: Cookie=(\d+) Present=(\d)", missing.stdout)
+    expected_missing = [("501", "0"), ("502", "0")]
+
+    passed = (
+        edges.returncode == 0
+        and len(edge_responses) == 5
+        and edge_health == expected_edges
+        and missing.returncode == 0
+        and len(missing_responses) == 2
+        and missing_keys == expected_missing
+    )
+    report.add(
+        "HEALTH-mirror-bounds",
+        "PASS" if passed else "FAIL",
+        {"edge_health": edge_health, "missing_keys": missing_keys},
+        "Server health mirror clamps overheal/floor, ignores dead targets, and preserves missing key 24",
+    )
+    assert passed, (edges.stdout, edges.stderr, missing.stdout, missing.stderr)
+
+
+@pytest.mark.server
 @pytest.mark.parametrize(
     "observer_enters_first, owner_kind",
     [
