@@ -127,6 +127,12 @@ xmake project -k vsxmake                 # regenerate the VS solution; rerun aft
 - Commits: short imperative title describing the user-visible effect ("Fix X when Y", "Stop X doing Y"), and
   a short body explaining why.
 
+## Independent engineering review
+
+- Use the independent, read-only `everbound-code-critic` reviewer for the initial project audit and every implementation batch. The principal engineer is the sole implementation writer. Run the critic in a separate context whenever supported and give it the exact source diff, native evidence and test logs.
+- Use [the engineering review protocol](docs-everbound/ENGINEERING-REVIEW.md) for review domains, evidence-based findings, severity and one verdict per scope. Hold unapproved scopes from integration and publication. Resolve blocking findings, rerun affected verification and obtain independent re-review of the actual corrective diff. Escalate material disagreements or missing evidence.
+- Record and verify each verdict, corrective commit, regression and remaining blocker in the Obsidian engineering review ledger linked from the canonical execution ledger. Compilation, offline validation, critic approval, runtime validation and certification each require their own evidence. Preserve all milestone approvals.
+
 ## Everbound development continuity
 
 - Integrate focused changes into everbound-dev. Preserve unrelated local edits and review explicit staged paths before every commit.
