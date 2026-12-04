@@ -5,6 +5,11 @@ on:
   push:
     branches:
       - master
+      # Everbound integration branch and agent candidate branches (AUD-TST-01): every pushed candidate gets a
+      # hosted Windows and Linux result for its exact SHA before integration.
+      - everbound-dev
+      - 'agent/**'
+  workflow_dispatch:
   workflow_call:
     inputs:
       build-mode:

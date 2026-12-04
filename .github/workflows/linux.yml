@@ -5,6 +5,11 @@ on:
   push:
     branches:
       - master
+      # Everbound integration branch and agent candidate branches (AUD-TST-01): every pushed candidate gets a
+      # hosted Windows and Linux result for its exact SHA before integration.
+      - everbound-dev
+      - 'agent/**'
+  workflow_dispatch:
   workflow_call:
     inputs:
       build-mode:
@@ -69,6 +74,12 @@ jobs:
       # Build the server
       - name: Build
         run: xmake -y
+
+      # Skyrim-independent unit tests on Linux/GCC (AUD-TST-02). The server and the shared encoding ship for
+      # linux-amd64 and linux-arm64, so the strict decoders and send buffers must be exercised there too.
+      # A failing test case fails the job.
+      - name: Run unit tests
+        run: xmake run TPTests
 
       - name: Stage Linux server
         run: |
