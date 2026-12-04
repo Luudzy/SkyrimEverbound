@@ -8,8 +8,6 @@
 #include <Services/QuestService.h>
 
 #include <Interface/UI.h>
-
-#include <cmath>
 #include <Services/ImguiService.h>
 #include <Services/OverlayService.h>
 #include <Services/TransportService.h>
@@ -97,10 +95,14 @@ void QuestService::OnUpdate(const UpdateEvent& acEvent) noexcept
     if (pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu")))
         return;
 
-    const double cFrameMs = std::isfinite(acEvent.Delta) && acEvent.Delta > 0.0 ? acEvent.Delta * 1000.0 : 0.0;
-    const uint64_t cFrameAdvanceMs = static_cast<uint64_t>(std::min(cFrameMs, static_cast<double>(QuestStageHold::kMaxFrameAdvanceMs)));
-    for (auto it = m_heldStages.begin(); it != m_heldStages.end(); ++it)
-        it.value().PendingItems.Advance(cFrameAdvanceMs);
+    // Time in menus that pause the game doesn't count toward the fragment wait either (EVB-REV-QST01-02 N2): latent
+    // fragment calls such as Utility.Wait don't progress then. Advance takes fractional milliseconds (N1).
+    if (!pUI || pUI->numPausesGame == 0)
+    {
+        const double cFrameMs = acEvent.Delta * 1000.0;
+        for (auto it = m_heldStages.begin(); it != m_heldStages.end(); ++it)
+            it.value().PendingItems.Advance(cFrameMs);
+    }
 
     // Checked every frame rather than on scene events: an action's done event fires before its fragment runs, and the
     // action only counts as complete afterwards, with no event of its own

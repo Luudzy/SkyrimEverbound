@@ -4,6 +4,7 @@
 
 #include <QuestStageHold.h>
 
+#include <limits>
 #include <vector>
 
 using QuestStageHold::kFragmentTimeoutMs;
@@ -12,7 +13,7 @@ using QuestStageHold::PendingFragments;
 
 namespace
 {
-void AdvanceFrames(PendingFragments& aPending, uint64_t aFrames, uint64_t aFrameMs)
+void AdvanceFrames(PendingFragments& aPending, uint64_t aFrames, double aFrameMs)
 {
     for (uint64_t i = 0; i < aFrames; ++i)
         aPending.Advance(aFrameMs);
@@ -50,15 +51,15 @@ TEST_CASE("A lost completion is released after the deadline of play time", "[que
     PendingFragments pending;
     pending.Add(10, 1);
     pending.Add(12, 2);
-    AdvanceFrames(pending, kFragmentTimeoutMs / 10 - 1, 10);
+    AdvanceFrames(pending, 2999, 10.0);
     REQUIRE(pending.Expire().empty());
     REQUIRE(pending.Items.size() == 3);
-    pending.Advance(10);
+    pending.Advance(10.0);
     REQUIRE(pending.Expire() == std::vector<uint16_t>{10, 12});
     REQUIRE(pending.Empty());
     // Nothing to expire once empty, and an empty hold does not accumulate wait.
     AdvanceFrames(pending, 1000, kMaxFrameAdvanceMs);
-    REQUIRE(pending.WaitedMs == 0);
+    REQUIRE(pending.WaitedMs == 0.0);
     REQUIRE(pending.Expire().empty());
 }
 
@@ -67,37 +68,48 @@ TEST_CASE("Long frames count for at most the per-frame cap", "[quest.hold]")
     PendingFragments pending;
     pending.Add(10, 1);
     // A 60 s loading hitch in one frame, then a few more long frames: far from the deadline.
-    pending.Advance(60000);
-    AdvanceFrames(pending, 10, 5000);
+    pending.Advance(60000.0);
+    AdvanceFrames(pending, 10, 5000.0);
     REQUIRE(pending.WaitedMs == 11 * kMaxFrameAdvanceMs);
     REQUIRE(pending.Expire().empty());
     REQUIRE_FALSE(pending.Empty());
 }
 
-TEST_CASE("Frames not advanced (loading screen) never expire a pending fragment", "[quest.hold]")
+TEST_CASE("Sub-millisecond frames still reach the deadline", "[quest.hold]")
+{
+    // EVB-REV-QST01-02 N1: at more than 1000 fps a whole-millisecond clock never advanced and the stall came back.
+    PendingFragments pending;
+    pending.Add(10, 1);
+    AdvanceFrames(pending, 59000, 0.5); // 29.5 s at 2000 fps
+    REQUIRE(pending.Expire().empty());
+    AdvanceFrames(pending, 1000, 0.5);
+    REQUIRE(pending.Expire() == std::vector<uint16_t>{10});
+}
+
+TEST_CASE("Invalid frame times do not advance the wait", "[quest.hold]")
 {
     PendingFragments pending;
     pending.Add(10, 1);
-    AdvanceFrames(pending, kFragmentTimeoutMs / 10 - 1, 10);
-    // The caller skips Advance while loading: any number of loading frames changes nothing.
-    REQUIRE(pending.Expire().empty());
-    REQUIRE(pending.Complete(10));
-    REQUIRE(pending.Empty());
+    pending.Advance(-5.0);
+    pending.Advance(0.0);
+    pending.Advance(std::numeric_limits<double>::quiet_NaN());
+    pending.Advance(std::numeric_limits<double>::infinity());
+    REQUIRE(pending.WaitedMs == 0.0);
 }
 
 TEST_CASE("Progress restarts the wait", "[quest.hold]")
 {
     PendingFragments pending;
     pending.Add(10, 3);
-    AdvanceFrames(pending, kFragmentTimeoutMs / 10 - 1, 10);
+    AdvanceFrames(pending, 2999, 10.0);
     REQUIRE(pending.Complete(10));
-    REQUIRE(pending.WaitedMs == 0);
-    AdvanceFrames(pending, kFragmentTimeoutMs / 10 - 1, 10);
+    REQUIRE(pending.WaitedMs == 0.0);
+    AdvanceFrames(pending, 2999, 10.0);
     REQUIRE(pending.Expire().empty());
     pending.Add(11, 1);
-    AdvanceFrames(pending, kFragmentTimeoutMs / 10 - 1, 10);
+    AdvanceFrames(pending, 2999, 10.0);
     REQUIRE(pending.Expire().empty());
-    pending.Advance(10);
+    pending.Advance(10.0);
     REQUIRE(pending.Expire() == std::vector<uint16_t>{10, 11});
     REQUIRE(pending.Empty());
 }

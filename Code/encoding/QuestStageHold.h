@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -16,14 +17,15 @@
 // later stage before an earlier fragment ran, which is what the hold exists to prevent; waiting too long only delays.
 namespace QuestStageHold
 {
-inline constexpr uint64_t kFragmentTimeoutMs = 30000;
-inline constexpr uint64_t kMaxFrameAdvanceMs = 250;
+inline constexpr double kFragmentTimeoutMs = 30000.0;
+inline constexpr double kMaxFrameAdvanceMs = 250.0;
 
 struct PendingFragments
 {
     std::vector<uint16_t> Items{};
-    // Progress time since the last fragment was added or completed.
-    uint64_t WaitedMs{0};
+    // Progress time since the last fragment was added or completed. Fractional, so frames shorter than a millisecond
+    // still count (EVB-REV-QST01-02 N1).
+    double WaitedMs{0.0};
 
     [[nodiscard]] bool Empty() const noexcept { return Items.empty(); }
 
@@ -33,7 +35,7 @@ struct PendingFragments
             return;
 
         Items.insert(Items.end(), aCount, aStage);
-        WaitedMs = 0;
+        WaitedMs = 0.0;
     }
 
     // Returns false for a stage with no pending item (a stage this client did not apply, or a duplicate report).
@@ -44,14 +46,15 @@ struct PendingFragments
             return false;
 
         Items.erase(it);
-        WaitedMs = 0;
+        WaitedMs = 0.0;
         return true;
     }
 
     // Counts one frame in which scripts could run. aFrameMs is clamped so one long frame cannot expire anything.
-    void Advance(const uint64_t aFrameMs) noexcept
+    // Non-finite or negative frame times count as 0.
+    void Advance(const double aFrameMs) noexcept
     {
-        if (Items.empty())
+        if (Items.empty() || !std::isfinite(aFrameMs) || aFrameMs <= 0.0)
             return;
 
         WaitedMs += std::min(aFrameMs, kMaxFrameAdvanceMs);
@@ -68,7 +71,7 @@ struct PendingFragments
         std::sort(stages.begin(), stages.end());
         stages.erase(std::unique(stages.begin(), stages.end()), stages.end());
         Items.clear();
-        WaitedMs = 0;
+        WaitedMs = 0.0;
         return stages;
     }
 };
