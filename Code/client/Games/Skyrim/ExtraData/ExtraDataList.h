@@ -2,6 +2,7 @@
 
 #include "ExtraData.h"
 
+#include <BSCore/BSAtomic.h>
 #include <ExtraData/ExtraSoul.h>
 
 struct AlchemyItem;
@@ -40,5 +41,10 @@ struct ExtraDataList
     };
 
     Bitfield* bitfield{};
-    mutable BSRecursiveLock lock{};
+    mutable BSReadWriteLock lock{};
 };
+
+// Guards the layout ST has always used for this engine object (AUD-UPS-01): the lock the engine's BSReadWriteLock
+// functions operate on must stay at the same place inside the list.
+static_assert(sizeof(ExtraDataList) == 0x20);
+static_assert(offsetof(ExtraDataList, lock) == 0x18);

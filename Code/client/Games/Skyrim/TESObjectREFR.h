@@ -225,7 +225,7 @@ struct TESObjectREFR : TESForm
     TESObjectCELL* parentCell;
     void* loadedState;
     ExtraDataList extraData;
-    BSRecursiveLock refLock;
+    uint64_t unk90;
     uint16_t scale;
     uint16_t referenceFlags;
 };
@@ -233,3 +233,4 @@ struct TESObjectREFR : TESForm
 static_assert(sizeof(TESObjectREFR) == 0xA0);
 static_assert(offsetof(TESObjectREFR, parentCell) == 0x60);
 static_assert(offsetof(TESObjectREFR, loadedState) == 0x68);
+static_assert(offsetof(TESObjectREFR, extraData) == 0x70);
