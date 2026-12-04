@@ -1,7 +1,14 @@
 #include <Structs/TimeModel.h>
 #include <TiltedCore/Serialization.hpp>
 
+#include <cmath>
+
 using TiltedPhoques::Serialization;
+
+bool TimeModel::IsPlausibleCalendarTime() const noexcept
+{
+    return Month < 12u && Day <= 31u && Year <= kMaxPlausibleYear && std::isfinite(Time) && Time >= 0.f && Time <= 24.f;
+}
 
 void TimeModel::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {

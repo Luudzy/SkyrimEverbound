@@ -15,7 +15,7 @@
 
 #include "Game/Player.h"
 
-#include <regex>
+#include <ChatSanitize.h>
 
 
 OverlayService::OverlayService(World& aWorld, entt::dispatcher& aDispatcher)
@@ -31,10 +31,11 @@ void sendPlayerMessage(const ChatMessageType acType, const String acContent, Pla
 {
     NotifyChatMessageBroadcast notifyMessage{};
 
-    std::regex escapeHtml{"<[^>]+>\\s+(?=<)|<[^>]+>"};
+    // Linear replacement for the former backtracking std::regex, which stalled or terminated the server on long
+    // untrusted input (AUD-NET-02). Output is identical.
     notifyMessage.MessageType = acType;
-    notifyMessage.PlayerName = std::regex_replace(aSendingPlayer->GetUsername(), escapeHtml, "");
-    notifyMessage.ChatMessage = std::regex_replace(acContent, escapeHtml, "");
+    notifyMessage.PlayerName = Chat::StripHtmlTags<String>(aSendingPlayer->GetUsername());
+    notifyMessage.ChatMessage = Chat::StripHtmlTags<String>(acContent);
 
     auto character = aSendingPlayer->GetCharacter();
 

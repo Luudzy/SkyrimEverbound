@@ -24,8 +24,8 @@ void StringCacheService::HandleUpdate(const UpdateEvent&) const noexcept
 
     auto& stringCache = StringCache::Get();
 
-    // Admit new strings, then let every player catch up. Not returning early when nothing was admitted lets a player
-    // whose previous chunk could not be sent resume from its unchanged cursor.
+    // Admit new strings, then send every player whatever it is missing. A player that cannot receive a chunk is kicked
+    // below (EVB-REV-MEMO2-02 N3: this comment previously described a resume that the code no longer does).
     stringCache.ProcessDirty();
 
     // Players are kicked after the loop: Kick disconnects synchronously and removes the player from the manager.

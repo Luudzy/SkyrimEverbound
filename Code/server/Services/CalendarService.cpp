@@ -10,6 +10,8 @@
 
 #include "Game/Player.h"
 
+#include <cmath>
+
 CalendarService::CalendarService(World& aWorld, entt::dispatcher& aDispatcher)
     : m_world(aWorld)
 {
@@ -36,8 +38,19 @@ void CalendarService::OnUpdate(const UpdateEvent&) noexcept
 void CalendarService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
 {
     ServerTimeSettings timeMsg;
+
+    // The joining client's calendar is untrusted. An implausible value must not become the world date for everyone
+    // (AUD-NET-05); such a player just receives the current server time.
+    const auto& cPlayerTime = acEvent.PlayerTime.m_timeModel;
+    const bool cPlausible = cPlayerTime.IsPlausibleCalendarTime();
+    if (!cPlausible)
+    {
+        spdlog::warn("Ignoring implausible join calendar from player {} (day {}, month {}, year {}, finite hour {})",
+                     acEvent.pPlayer->GetId(), cPlayerTime.Day, cPlayerTime.Month, cPlayerTime.Year, std::isfinite(cPlayerTime.Time));
+    }
+
     // the player with the furthest date is used
-    bool playerHasFurthestTime = acEvent.PlayerTime.GetTimeInDays() > m_dateTime.GetTimeInDays();
+    bool playerHasFurthestTime = cPlausible && acEvent.PlayerTime.GetTimeInDays() > m_dateTime.GetTimeInDays();
 
     if (playerHasFurthestTime)
     {

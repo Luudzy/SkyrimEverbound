@@ -5,7 +5,7 @@
 
 struct DateTime
 {
-    [[nodiscard]] static uint32_t GetNumberOfDaysByMonthIndex(int index);
+    [[nodiscard]] static uint32_t GetNumberOfDaysByMonthIndex(uint32_t aIndex) noexcept;
 
     DateTime() = default;
     DateTime(TimeModel aTimeModel)
