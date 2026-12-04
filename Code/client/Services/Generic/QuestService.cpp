@@ -6,6 +6,10 @@
 #include <Events/UpdateEvent.h>
 
 #include <Services/QuestService.h>
+
+#include <Interface/UI.h>
+
+#include <cmath>
 #include <Services/ImguiService.h>
 #include <Services/OverlayService.h>
 #include <Services/TransportService.h>
@@ -82,10 +86,21 @@ void QuestService::OnConnected(const ConnectedEvent&) noexcept
     */
 }
 
-void QuestService::OnUpdate(const UpdateEvent&) noexcept
+void QuestService::OnUpdate(const UpdateEvent& acEvent) noexcept
 {
     if (m_heldStages.empty())
         return;
+
+    // Neither apply held stages nor count the wait for their fragments while the loading screen is up: scripts can't run
+    // fragments then, and setting a stage mid-load touches references the loader owns (EVB-REV-QST01-01 F1).
+    UI* pUI = UI::Get();
+    if (pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu")))
+        return;
+
+    const double cFrameMs = std::isfinite(acEvent.Delta) && acEvent.Delta > 0.0 ? acEvent.Delta * 1000.0 : 0.0;
+    const uint64_t cFrameAdvanceMs = static_cast<uint64_t>(std::min(cFrameMs, static_cast<double>(QuestStageHold::kMaxFrameAdvanceMs)));
+    for (auto it = m_heldStages.begin(); it != m_heldStages.end(); ++it)
+        it.value().PendingItems.Advance(cFrameAdvanceMs);
 
     // Checked every frame rather than on scene events: an action's done event fires before its fragment runs, and the
     // action only counts as complete afterwards, with no event of its own
@@ -267,13 +282,11 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageItemDoneEvent* apEvent, 
                 if (it == m_heldStages.end())
                     return;
 
-                Vector<uint16_t>& pendingItems = it.value().PendingItems;
-                auto itemIt = std::find(pendingItems.begin(), pendingItems.end(), stage);
-                if (itemIt == pendingItems.end())
+                auto& pending = it.value().PendingItems;
+                if (!pending.Complete(stage))
                     return;
 
-                pendingItems.erase(itemIt);
-                spdlog::debug("Fragment of applied member quest stage {} for {:X} done, {} left", stage, questFormId, pendingItems.size());
+                spdlog::debug("Fragment of applied member quest stage {} for {:X} done, {} left", stage, questFormId, pending.Items.size());
             }))
     {
         spdlog::warn("QuestService: dropped fragment completion for {:X} stage {} (session changed or runner queue full)", apEvent->formId, apEvent->stageId);
@@ -458,7 +471,7 @@ static void ApplyHeldStages(TESQuest* apQuest, HeldStages& aHeld, size_t aCount)
         // entry reports when its fragment is done.
         const uint16_t cStage = aHeld.Stages[i];
         if (apQuest->ScriptSetStage(cStage))
-            aHeld.PendingItems.insert(aHeld.PendingItems.end(), apQuest->GetStageItemCount(cStage), cStage);
+            aHeld.PendingItems.Add(cStage, static_cast<uint32_t>(apQuest->GetStageItemCount(cStage)));
     }
 
     aHeld.Stages.erase(aHeld.Stages.begin(), aHeld.Stages.begin() + aCount);
@@ -498,7 +511,7 @@ static void ReleaseStagesForWaitingPhases(TESQuest* apQuest, HeldStages& aHeld) 
 // Waits for the fragments of the stages it applied first.
 static void ReleaseUncheckedStages(TESQuest* apQuest, HeldStages& aHeld) noexcept
 {
-    while (!aHeld.Stages.empty() && aHeld.PendingItems.empty() && !IsCheckedByPlayingScene(apQuest, aHeld.Stages.front()))
+    while (!aHeld.Stages.empty() && aHeld.PendingItems.Empty() && !IsCheckedByPlayingScene(apQuest, aHeld.Stages.front()))
     {
         spdlog::info("Applying held member quest stage {} for {:X}, no playing scene checks it", aHeld.Stages.front(), apQuest->formID);
         ApplyHeldStages(apQuest, aHeld, 1);
@@ -534,7 +547,26 @@ HeldStages* QuestService::GetHeldStages(uint32_t aQuestFormId, TESQuest* apQuest
             return true;
         });
 
-    if (held.Stages.empty() && held.PendingItems.empty())
+    // A lost fragment completion would otherwise hold every later member stage of the quest until it stops, and the
+    // server never sends those stages again (AUD-QST-01).
+    const size_t cPendingBefore = held.PendingItems.Items.size();
+    if (const auto cDroppedStages = held.PendingItems.Expire(); !cDroppedStages.empty())
+    {
+        ++m_fragmentTimeouts;
+        String stageList;
+        for (const uint16_t cStage : cDroppedStages)
+        {
+            if (!stageList.empty())
+                stageList += ", ";
+            stageList += std::to_string(cStage).c_str();
+        }
+        spdlog::warn(
+            "QuestService: no fragment of applied member quest stage(s) [{}] of {:X} completed in {} ms of play; releasing the next "
+            "held stage without the {} pending fragment(s) (timeout #{})",
+            stageList.c_str(), aQuestFormId, QuestStageHold::kFragmentTimeoutMs, cPendingBefore, m_fragmentTimeouts);
+    }
+
+    if (held.Stages.empty() && held.PendingItems.Empty())
     {
         m_heldStages.erase(it);
         return nullptr;

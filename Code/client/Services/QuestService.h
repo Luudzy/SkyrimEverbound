@@ -5,6 +5,7 @@
 #include <World.h>
 #include <Events/EventDispatcher.h>
 #include <Games/Events.h>
+#include <QuestStageHold.h>
 
 struct NotifyQuestUpdate;
 struct DisconnectedEvent;
@@ -53,8 +54,8 @@ public:
     {
         // Member stages not applied yet, sorted
         Vector<uint16_t> Stages{};
-        // A stage per log entry of the applied stages whose fragment hasn't run yet
-        Vector<uint16_t> PendingItems{};
+        // A stage per log entry of the applied stages whose fragment hasn't run yet; expires after a stall (AUD-QST-01)
+        QuestStageHold::PendingFragments PendingItems{};
     };
 
 private:
@@ -82,6 +83,8 @@ private:
     std::shared_ptr<std::atomic<bool>> m_alive{std::make_shared<std::atomic<bool>>(true)};
     // Keyed by quest form ID
     Map<uint32_t, HeldStages> m_heldStages{};
+    // Lost fragment completions released by the progress-time deadline (AUD-QST-01).
+    uint64_t m_fragmentTimeouts{0};
 
     entt::scoped_connection m_joinedConnection;
     entt::scoped_connection m_updateConnection;
