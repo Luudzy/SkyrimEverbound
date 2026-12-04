@@ -77,7 +77,10 @@ protected:
     void PopulateAssignmentResponse(entt::entity aEntity, AssignCharacterResponse& aResponse) const noexcept;
     static const char* GetOwnershipTransferReasonName(OwnershipTransferReason aReason) noexcept;
     bool CanClaimOwnership(Player* apPlayer, entt::entity aEntity, uint32_t aExpectedOwnershipEpoch, OwnershipTransferReason aReason) const noexcept;
-    bool TransferOwnership(Player* apPlayer, entt::entity aEntity, OwnershipTransferReason aReason, bool aResetInvalidOwners = true) const noexcept;
+    // aRenewSameOwner: also when apPlayer already owns the actor, start a new epoch and send it the canonical state through
+    // the ownership notify (its client applies that on the local-owner path, unlike an assignment echo).
+    bool TransferOwnership(
+        Player* apPlayer, entt::entity aEntity, OwnershipTransferReason aReason, bool aResetInvalidOwners = true, bool aRenewSameOwner = false) const noexcept;
     void TransferToNextOwner(entt::entity aEntity, OwnershipTransferReason aReason) const noexcept;
     ActorData BuildActorData(const entt::entity acEntity) const noexcept;
 

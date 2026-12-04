@@ -351,3 +351,123 @@ def test_action_replay_omits_script_cancelled_actions(run_dir, report):
         assert passed, result.stdout + result.stderr
     finally:
         server.stop()
+
+@pytest.mark.server
+def test_dynamic_adoption_never_resurrects_or_restores_loot(debug_server, report):
+    """AUD-NPC-01: the creator of a script-created actor releases it, the new owner kills and loots it, then the
+    creator registers the same reference again with its stale view (alive, 5 gold). The server must keep the corpse
+    and the looted inventory and must not hand the actor back with the stale state."""
+    root = debug_server.run_dir
+
+    def launch(mode):
+        path = root / f"{mode}.log"
+        with path.open("wb") as stream:
+            proc = subprocess.Popen(_client_args(debug_server.port, mode, 20000), stdout=stream, stderr=subprocess.STDOUT)
+        return proc, path
+
+    creator, creator_log = launch("dyn-adopt-creator")
+    clients = [creator]
+    try:
+        deadline = time.monotonic() + 8
+        while True:
+            out = creator_log.read_text("utf-8", "replace")
+            if re.search(r"DYN_ADOPT: Cookie=421 ServerId=\d+ Owner=1 Dead=0 Gold=5", out):
+                break
+            if creator.poll() is not None or time.monotonic() >= deadline:
+                pytest.fail(out)
+            time.sleep(0.025)
+
+        looter, looter_log = launch("dyn-adopt-looter")
+        clients.append(looter)
+        statuses = (creator.wait(timeout=25), looter.wait(timeout=25))
+    finally:
+        for proc in clients:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
+
+    time.sleep(2.5)  # the server flushes its log every 2 s
+    creator_out = creator_log.read_text("utf-8", "replace")
+    looter_out = looter_log.read_text("utf-8", "replace")
+    log = debug_server.log_text()
+    alive = debug_server.proc.poll() is None
+
+    responses = re.findall(r"DYN_ADOPT: Cookie=(\d+) ServerId=(\d+) Owner=(\d) Dead=(\d) Gold=(-?\d+)", creator_out)
+    looted = re.findall(r"DYN_LOOTED: ServerId=(\d+)", looter_out)
+    kept = bool(re.search(r"Kept dynamic actor [0-9A-Fa-f]+ for player [0-9A-Fa-f]+ \(local ref EF1\)", log))
+    adopted = bool(re.search(r"Adopted dynamic actor [0-9A-Fa-f]+ for player [0-9A-Fa-f]+ \(local ref EF1\)", log))
+    created = len(re.findall(r"FormId: ffffffff:ef1 - NpcId: 0:aa901 assigned to", log))
+
+    first = responses[0] if responses else None
+    second = responses[1] if len(responses) > 1 else None
+    passed = (
+        statuses == (0, 0)
+        and alive
+        and first is not None and second is not None
+        and looted == [first[1]]
+        and second[1] == first[1]
+        and second[2] == "0"  # not handed back with the stale state
+        and second[3] == "1"  # the corpse stays dead
+        and second[4] == "0"  # the loot is not restored
+        and kept and not adopted
+        and created == 1
+    )
+    report.add(
+        "AUD-NPC-01-dynamic-adoption",
+        "PASS" if passed else "FAIL",
+        {"statuses": statuses, "server_alive": alive, "responses": responses, "looted": looted,
+         "kept_logged": kept, "adopted_logged": adopted, "created": created},
+        "re-registration after release cannot resurrect the corpse or restore the loot",
+    )
+    assert statuses == (0, 0), creator_out + looter_out
+    assert alive, "server died during dynamic adoption scenario"
+    assert len(responses) == 2, creator_out
+    assert looted == [first[1]], looter_out
+    assert second[1] == first[1], responses
+    assert second[2:] == ("0", "1", "0"), responses
+    assert kept and not adopted, "expected the server to keep the canonical state"
+    assert created == 1, f"expected 1 entity creation, saw {created}"
+
+@pytest.mark.server
+def test_dynamic_owner_cannot_resurrect_its_dead_actor(debug_server, report):
+    """EVB-REV-NPC01-01 F1: the creator still owns its script-created actor, reports the death, then re-registers the
+    same reference alive. The server keeps the corpse, answers as a replica (an owner answer is an echo the client
+    ignores) and then grants the actor again at a new epoch so the canonical death reaches the owner's reference."""
+    r = _run_client(debug_server.port, "dyn-adopt-owner", timeout_ms=10000)
+    time.sleep(2.5)  # the server flushes its log every 2 s
+    alive = debug_server.proc.poll() is None
+    log = debug_server.log_text()
+
+    events = re.findall(r"(DYN_ADOPT: Cookie=\d+|DYN_TRANSFER:)[^\n]*", r.stdout)
+    responses = re.findall(r"DYN_ADOPT: Cookie=(\d+) ServerId=(\d+) Owner=(\d) Dead=(\d) Gold=(-?\d+)", r.stdout)
+    transfers = re.findall(r"DYN_TRANSFER: ServerId=(\d+) Epoch=(\d+) Dead=(\d) Gold=(-?\d+)", r.stdout)
+    lines = [l for l in r.stdout.splitlines() if "DYN_ADOPT: Cookie=432" in l or "DYN_TRANSFER:" in l]
+    kept = bool(re.search(r"Kept dynamic actor [0-9A-Fa-f]+ for player [0-9A-Fa-f]+ \(local ref EF2\)", log))
+    adopted = bool(re.search(r"Adopted dynamic actor [0-9A-Fa-f]+ for player [0-9A-Fa-f]+ \(local ref EF2\)", log))
+
+    passed = (
+        r.returncode == 0
+        and alive
+        and len(responses) == 2
+        and responses[0][0] == "431" and responses[0][2:] == ("1", "0", "5")
+        and responses[1][0] == "432" and responses[1][1] == responses[0][1]
+        and responses[1][2:4] == ("0", "1")  # replica answer, still dead
+        and transfers == [(responses[0][1], "2", "1", "5")]  # re-grant at a new epoch carries the death
+        and len(lines) == 2 and "DYN_ADOPT" in lines[0] and "DYN_TRANSFER" in lines[1]  # response first
+        and kept and not adopted
+    )
+    report.add(
+        "AUD-NPC-01-dynamic-owner-no-resurrect",
+        "PASS" if passed else "FAIL",
+        {"rc": r.returncode, "server_alive": alive, "responses": responses, "transfers": transfers,
+         "order": lines, "kept_logged": kept, "adopted_logged": adopted},
+        "an owner's stale live registration cannot resurrect its dead actor",
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert alive, "server died during the owner re-registration"
+    assert len(responses) == 2, r.stdout
+    assert responses[0][2:] == ("1", "0", "5"), responses
+    assert responses[1][1] == responses[0][1] and responses[1][2:4] == ("0", "1"), responses
+    assert transfers == [(responses[0][1], "2", "1", "5")], transfers
+    assert len(lines) == 2 and "DYN_ADOPT" in lines[0] and "DYN_TRANSFER" in lines[1], lines
+    assert kept and not adopted, "expected the server to keep the canonical state"

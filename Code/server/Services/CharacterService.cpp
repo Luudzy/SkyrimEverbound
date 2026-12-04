@@ -44,6 +44,7 @@
 #include <Setting.h>
 #include <OwnershipEpoch.h>
 #include <QuestEntityRegistry.h>
+#include <DynamicAdoption.h>
 namespace
 {
 Console::Setting bEnableXpSync{"Gameplay:bEnableXpSync", "Syncs combat XP within the party", true};
@@ -445,6 +446,35 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
         if (existing != std::end(dynamicView))
         {
             const entt::entity cEntity = *existing;
+            const auto& cOrigin = dynamicView.get<DynamicOriginComponent>(cEntity);
+            const bool cCanonicalDead = dynamicView.get<CharacterComponent>(cEntity).IsDead();
+            const auto cOutcome = DynamicAdoption::Classify({cCanonicalDead, message.CurrentActorData.IsDead, cOrigin.ReleasedByCreator});
+
+            if (cOutcome == DynamicAdoption::Outcome::KeepCanonical)
+            {
+                // The creator's report may be stale (AUD-NPC-01): keep the server's death, inventory, actor values and owner.
+                const bool cRegistrantOwns = dynamicView.get<OwnerComponent>(cEntity).GetOwner() == acMessage.pPlayer;
+                spdlog::info(
+                    "Kept dynamic actor {:X} for player {:X} (local ref {:X}): server dead {}, reported dead {}, released by creator {}, "
+                    "registrant owns it {}",
+                    World::ToInteger(cEntity), creatorId, refId.BaseId, cCanonicalDead, message.CurrentActorData.IsDead,
+                    cOrigin.ReleasedByCreator, cRegistrantOwns);
+
+                // A non-owner response makes the client bind its reference as a replica and apply the server state. An owner
+                // response would be treated as an echo of the client's own state (EVB-REV-NPC01-01 F1), so the owner is
+                // answered as a replica too and then granted the actor again at a new epoch: the ownership notify, sent after
+                // the response on the same reliable channel, reconciles its reference with the canonical state.
+                AssignCharacterResponse response{};
+                response.Cookie = message.Cookie;
+                response.Owner = false;
+                PopulateAssignmentResponse(cEntity, response);
+                acMessage.pPlayer->Send(response);
+
+                if (cRegistrantOwns)
+                    TransferOwnership(acMessage.pPlayer, cEntity, OwnershipTransferReason::Reclaim, true, true);
+                return;
+            }
+
             spdlog::debug("Adopted dynamic actor {:X} for player {:X} (local ref {:X})", World::ToInteger(cEntity), creatorId, refId.BaseId);
 
             // The registering client holds the live reference, so its description replaces the stale one.
@@ -1287,7 +1317,8 @@ bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aE
     return true;
 }
 
-bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aEntity, const OwnershipTransferReason aReason, const bool aResetInvalidOwners) const noexcept
+bool CharacterService::TransferOwnership(
+    Player* apPlayer, const entt::entity aEntity, const OwnershipTransferReason aReason, const bool aResetInvalidOwners, const bool aRenewSameOwner) const noexcept
 {
     const char* pReasonName = GetOwnershipTransferReasonName(aReason);
     const auto view = m_world.view<OwnerComponent, CharacterComponent, CellIdComponent>();
@@ -1306,7 +1337,7 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
 
     auto& ownerComponent = view.get<OwnerComponent>(*it);
     Player* const pOldOwner = ownerComponent.GetOwner();
-    if (pOldOwner == apPlayer)
+    if (pOldOwner == apPlayer && !aRenewSameOwner)
         return true;
 
     const uint32_t oldOwnerId = pOldOwner ? pOldOwner->GetId() : 0;
@@ -1322,6 +1353,13 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
 
     ownerComponent.SetOwner(apPlayer);
     ownerComponent.OwnershipEpoch = newEpoch;
+
+    // Once a script-created actor leaves its creator, the creator's registrations no longer describe it (AUD-NPC-01).
+    if (auto* pOrigin = m_world.try_get<DynamicOriginComponent>(aEntity))
+    {
+        if (pOldOwner && pOldOwner != apPlayer && pOldOwner->GetId() == pOrigin->CreatorPlayerId)
+            pOrigin->ReleasedByCreator = true;
+    }
     if (aResetInvalidOwners)
         ownerComponent.InvalidOwners.clear();
 

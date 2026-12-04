@@ -443,6 +443,16 @@ public:
         return req;
     }
 
+    // AUD-NPC-01: the creator's description of its script-created actor (alive, 5 gold), in the shared interior cell.
+    AssignCharacterRequest MakeDynAdoptRequest(uint32_t cookie, uint32_t localRefId = 0xEF1u)
+    {
+        auto req = MakeDynamicAssignRequest(cookie, localRefId, 0xAA901u);
+        req.WorldSpaceId = {};
+        req.CurrentActorData.IsDead = false;
+        req.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
+        return req;
+    }
+
     AssignCharacterRequest MakePlayerAssignRequest(uint32_t cookie)
     {
         AssignCharacterRequest req{};
@@ -792,6 +802,25 @@ public:
                     SendMsg(PartyCreateRequest{});
                 else if (kind != "party-reg")
                     RegisterQerActor();
+            }
+
+            if (m_mode == "dyn-adopt-owner" && pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                // EVB-REV-NPC01-01 F1: the creator keeps ownership, reports the death, then re-registers the reference alive.
+                m_sentAssign = true;
+                SendMsg(MakeDynAdoptRequest(431, 0xEF2u));
+            }
+
+            if ((m_mode == "dyn-adopt-creator" || m_mode == "dyn-adopt-looter") &&
+                pResp->Type == AuthenticationResponse::ResponseType::kAccepted && !m_sentAssign)
+            {
+                // AUD-NPC-01: both clients share an interior cell, so the released actor is handed to the looter.
+                m_sentAssign = true;
+                EnterInteriorCellRequest enter{};
+                enter.CellId = {0, 0x9644u};
+                SendMsg(enter);
+                if (m_mode == "dyn-adopt-creator")
+                    SendMsg(MakeDynAdoptRequest(421));
             }
 
             if ((m_mode == "dup-assign-dynamic" || m_mode == "dyn-diff-base" || m_mode == "dyn-register-once") &&
@@ -1389,6 +1418,28 @@ public:
                       << " OwnershipEpoch=" << pResp->OwnershipEpoch
                       << " Owner=" << (pResp->Owner ? 1 : 0)
                       << "\n" << std::flush;
+
+            if (m_mode == "dyn-adopt-creator" || m_mode == "dyn-adopt-owner")
+            {
+                std::cout << "[client] DYN_ADOPT: Cookie=" << pResp->Cookie << " ServerId=" << pResp->ServerId
+                          << " Owner=" << (pResp->Owner ? 1 : 0) << " Dead=" << (pResp->IsDead ? 1 : 0)
+                          << " Gold=" << SumGold(pResp->CurrentInventory) << '\n' << std::flush;
+                if (pResp->Cookie == 422 || pResp->Cookie == 432)
+                {
+                    m_dynAdoptStage = 3;
+                    m_actionTime = std::chrono::steady_clock::now();
+                }
+                else if (pResp->Cookie == 431 && pResp->Owner)
+                {
+                    RequestDeathStateChange death{};
+                    death.Id = pResp->ServerId;
+                    death.OwnershipEpoch = pResp->OwnershipEpoch;
+                    death.IsDead = true;
+                    SendMsg(death);
+                    m_dynAdoptStage = 1;
+                    m_actionTime = std::chrono::steady_clock::now();
+                }
+            }
 
             if (m_mode == "broadcast-sender" && pResp->Cookie == 901 && pResp->Owner)
             {
@@ -2249,6 +2300,17 @@ public:
             return;
         }
 
+        if (opcode == kNotifyPlayerCellChanged && m_mode == "dyn-adopt-creator" && m_dynAdoptStage == 0 && !m_assignResponses.empty())
+        {
+            // The looter entered the actor's cell: release the actor so the server hands it to the looter.
+            const auto& actor = m_assignResponses.front();
+            m_dynAdoptStage = 1;
+            m_actionTime = std::chrono::steady_clock::now();
+            std::cout << "[client] DYN_ADOPT_RELEASE: ServerId=" << actor.serverId << " Epoch=" << actor.ownershipEpoch << '\n' << std::flush;
+            ReleaseMovementActor(actor.serverId, actor.ownershipEpoch);
+            return;
+        }
+
         if (opcode == kNotifyPlayerCellChanged && m_mode == "inv-handoff-owner" && !m_assignResponses.empty())
         {
             // The peer has entered the actor's cell. Close after Update to trigger the real disconnect handoff.
@@ -2291,6 +2353,17 @@ public:
         {
             auto pTransfer = CastUnique<NotifyOwnershipTransfer>(std::move(pMessage));
             ++m_ownershipTransferCount;
+            if (m_mode == "dyn-adopt-owner")
+            {
+                std::cout << "[client] DYN_TRANSFER: ServerId=" << pTransfer->ServerId << " Epoch=" << pTransfer->OwnershipEpoch
+                          << " Dead=" << (pTransfer->CurrentActorData.IsDead ? 1 : 0)
+                          << " Gold=" << SumGold(pTransfer->CurrentActorData.InitialInventory) << '\n' << std::flush;
+                if (m_dynAdoptStage == 3)
+                {
+                    m_dynAdoptStage = 4;
+                    m_actionTime = std::chrono::steady_clock::now();
+                }
+            }
             if (m_mode == "inv-handoff-receiver" && pTransfer->OwnershipEpoch > 1)
             {
                 // Reliable delivery places the expired request before the current request.
@@ -2302,6 +2375,19 @@ public:
                 request.OwnershipEpoch = pTransfer->OwnershipEpoch;
                 request.Cookie = 901;
                 SendMsg(request);
+            }
+            else if (m_mode == "dyn-adopt-looter" && pTransfer->OwnershipEpoch == 2 && !m_dynLooted)
+            {
+                // The new owner kills the actor and takes its gold while the creator is away.
+                m_dynLooted = true;
+                m_actionTime = std::chrono::steady_clock::now();
+                RequestDeathStateChange death{};
+                death.Id = pTransfer->ServerId;
+                death.OwnershipEpoch = pTransfer->OwnershipEpoch;
+                death.IsDead = true;
+                SendMsg(death);
+                SendInvDelta(pTransfer->ServerId, pTransfer->OwnershipEpoch, -5);
+                std::cout << "[client] DYN_LOOTED: ServerId=" << pTransfer->ServerId << '\n' << std::flush;
             }
             else if (m_mode == "movement-handoff-b" && pTransfer->OwnershipEpoch == 2)
             {
@@ -2368,6 +2454,8 @@ public:
     bool m_invOracleDone{false};
     bool m_invOraclePassed{false};
     int m_originConvergeStage{0};
+    int m_dynAdoptStage{0}; // dyn-adopt-creator: 1 released, 2 re-registered, 3 answered
+    bool m_dynLooted{false};
     int m_originSnapshotsReceived{0};
     uint32_t m_objPlayerServerId{0};
     uint32_t m_objOtherPlayerServerId{0};
@@ -2637,6 +2725,43 @@ int main(int argc, char** argv)
             }
         }
 
+        if (mode == "dyn-adopt-creator")
+        {
+            const auto cSinceAction = now - client.m_actionTime;
+            if (client.m_dynAdoptStage == 1 && cSinceAction >= std::chrono::milliseconds(1500))
+            {
+                // The creator registers the same reference again with its stale view: alive, 5 gold.
+                client.m_dynAdoptStage = 2;
+                client.SendMsg(client.MakeDynAdoptRequest(422));
+            }
+            else if (client.m_dynAdoptStage == 3 && cSinceAction >= std::chrono::milliseconds(400))
+            {
+                client.Close();
+                break;
+            }
+        }
+
+        if (mode == "dyn-adopt-owner")
+        {
+            const auto cSinceAction = now - client.m_actionTime;
+            if (client.m_dynAdoptStage == 1 && cSinceAction >= std::chrono::milliseconds(500))
+            {
+                client.m_dynAdoptStage = 2;
+                client.SendMsg(client.MakeDynAdoptRequest(432, 0xEF2u));
+            }
+            else if (client.m_dynAdoptStage == 4 && cSinceAction >= std::chrono::milliseconds(400))
+            {
+                client.Close();
+                break;
+            }
+        }
+
+        if (mode == "dyn-adopt-looter" && client.m_dynLooted && now - client.m_actionTime >= std::chrono::milliseconds(4000))
+        {
+            client.Close();
+            break;
+        }
+
         if (mode == "inv-origin-burst" && client.m_assignResponses.size() == 4 &&
             now - client.m_actionTime >= std::chrono::milliseconds(2200))
         {
@@ -2720,6 +2845,15 @@ int main(int argc, char** argv)
 
     if (mode == "dup-assign-npc" || mode == "dup-assign-dynamic")
         return (client.m_gotAuthResponse && client.m_assignResponses.size() == 2 && client.m_assignResponses[0].serverId == client.m_assignResponses[1].serverId) ? 0 : 1;
+
+    if (mode == "dyn-adopt-creator")
+        return (client.m_gotAuthResponse && client.m_dynAdoptStage == 3) ? 0 : 1;
+
+    if (mode == "dyn-adopt-owner")
+        return (client.m_gotAuthResponse && client.m_dynAdoptStage == 4) ? 0 : 1;
+
+    if (mode == "dyn-adopt-looter")
+        return (client.m_gotAuthResponse && client.m_dynLooted) ? 0 : 1;
 
     if (mode == "dup-assign-player")
         return (client.m_gotAuthResponse && client.m_sentDupPlayerAssign && client.m_assignResponses.size() == 1) ? 0 : 1;
