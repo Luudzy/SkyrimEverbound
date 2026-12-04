@@ -8,6 +8,10 @@ using TiltedPhoques::String;
 
 struct ActionEvent
 {
+    // Smallest possible GenerateDifferential output: the 8-bit flag field plus the tick delta VarInt (at least one byte).
+    // Decoders use it to bound untrusted element counts (AUD-NET-03); Code/tests/protocol_robustness.cpp checks it.
+    static constexpr uint64_t kMinDifferentialBits = 16;
+
     uint64_t Tick{0};
     uint32_t ActorId{0};
     uint32_t ActionId{0};

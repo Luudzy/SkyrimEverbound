@@ -595,6 +595,18 @@ void GameServer::OnUpdate()
 void GameServer::OnConsume(const void* apData, const uint32_t aSize, const ConnectionId_t aConnectionId)
 {
     ViewBuffer buf((uint8_t*)apData, aSize);
+
+    // AUD-NET-03: a connection without a player has not authenticated. Every handler except authentication drops such
+    // messages anyway (see the handler wrapper above), so do not decode them at all: decoding is the only place an
+    // unauthenticated peer could make the server allocate in proportion to a forged element count.
+    if (m_pWorld->GetPlayerManager().GetByConnectionId(aConnectionId) == nullptr)
+    {
+        Buffer::Reader peek(&buf);
+        uint64_t opcode = kClientOpcodeMax;
+        if (!peek.ReadBits(opcode, 8) || opcode != kAuthenticationRequest)
+            return;
+    }
+
     Buffer::Reader reader(&buf);
 
     const ClientMessageFactory factory;
@@ -1069,8 +1081,10 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         if (canceled)
         {
             spdlog::info("New player {:x} has a been rejected because \"{}\".", aConnectionId, reason.c_str());
-            Kick(aConnectionId);
+            // AUD-NET-04: Kick disconnects synchronously and OnDisconnection removes (frees) the player and fans out a
+            // leave for it. Remove the never-joined player first: no use-after-free and no phantom NotifyPlayerLeft.
             m_pWorld->GetPlayerManager().Remove(pPlayer);
+            Kick(aConnectionId);
             return;
         }
 
@@ -1117,6 +1131,8 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         {
             spdlog::error("Could not send the string cache to connection {:x} ({} of {} entries), disconnecting it", aConnectionId,
                           cStringCacheId, stringCache.Size());
+            // Same never-joined rule as a script-canceled join (AUD-NET-04, EVB-REV-MEMO2-02 N4).
+            m_pWorld->GetPlayerManager().Remove(pPlayer);
             Kick(aConnectionId);
             return;
         }

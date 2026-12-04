@@ -30,14 +30,18 @@ void RequestActionEvents::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader)
 {
     ClientMessage::DeserializeRaw(aReader);
 
-    const auto count = ReadBoundedCount(aReader);
+    // Each actor entry encodes at least a server id VarInt and an action count VarInt (one byte each), and each action
+    // at least ActionEvent::kMinDifferentialBits, so forged counts cannot size allocations beyond what the packet can
+    // actually encode (AUD-NET-03).
+    constexpr uint64_t cMinActorEntryBits = 16;
+    const auto count = ReadBoundedCount(aReader, cMinActorEntryBits);
 
     for (auto i = 0u; i < count; ++i)
     {
         const uint32_t cServerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
         auto& actions = Actions[cServerId];
 
-        actions.resize(ReadBoundedCount(aReader));
+        actions.resize(ReadBoundedCount(aReader, ActionEvent::kMinDifferentialBits));
 
         for (auto& action : actions)
             action.ApplyDifferential(aReader);

@@ -17,6 +17,8 @@
 
 #include <ChatSanitize.h>
 
+#include <chrono>
+
 
 OverlayService::OverlayService(World& aWorld, entt::dispatcher& aDispatcher)
     : m_world(aWorld)
@@ -29,12 +31,29 @@ OverlayService::OverlayService(World& aWorld, entt::dispatcher& aDispatcher)
 
 void sendPlayerMessage(const ChatMessageType acType, const String acContent, Player* aSendingPlayer) noexcept
 {
+    if (!Chat::IsRelayableLength(acContent.size()))
+    {
+        // Rate limited: a flooding client must not turn this into a log flood.
+        static std::chrono::steady_clock::time_point s_lastWarning{};
+        const auto cNow = std::chrono::steady_clock::now();
+        if (cNow - s_lastWarning >= std::chrono::seconds(5))
+        {
+            s_lastWarning = cNow;
+            spdlog::warn("Dropped a {} byte chat/dialogue text from player {} (limit {} bytes)", acContent.size(), aSendingPlayer->GetId(),
+                         Chat::kMaxRelayedTextBytes);
+        }
+        return;
+    }
+
     NotifyChatMessageBroadcast notifyMessage{};
 
     // Linear replacement for the former backtracking std::regex, which stalled or terminated the server on long
     // untrusted input (AUD-NET-02). Output is identical.
     notifyMessage.MessageType = acType;
-    notifyMessage.PlayerName = Chat::StripHtmlTags<String>(aSendingPlayer->GetUsername());
+    // Player::SetUsername already bounds the name; clamp again so this relay cannot exceed its budget whatever the source.
+    const String& cUsername = aSendingPlayer->GetUsername();
+    const std::string_view cName{cUsername.data(), Chat::Utf8PrefixLength({cUsername.data(), cUsername.size()}, Chat::kMaxPlayerNameBytes)};
+    notifyMessage.PlayerName = Chat::StripHtmlTags<String>(cName);
     notifyMessage.ChatMessage = Chat::StripHtmlTags<String>(acContent);
 
     auto character = aSendingPlayer->GetCharacter();

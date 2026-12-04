@@ -97,7 +97,7 @@ bool CalendarService::SetTime(int aHours, int aMinutes, float aScale) noexcept
 
 bool CalendarService::SetDate(int aDay, int aMonth, float aYear) noexcept
 {
-    if (aMonth >= 0 && aMonth < 12 && aYear >= 0 && aYear <= 999)
+    if (aMonth >= 0 && aMonth < 12 && aYear >= 0 && aYear <= static_cast<float>(TimeModel::kMaxPlausibleYear))
     {
         auto maxDays = m_dateTime.GetNumberOfDaysByMonthIndex(aMonth);
         if (aDay >= 0 && aDay < maxDays)

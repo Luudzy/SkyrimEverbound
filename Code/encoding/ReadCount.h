@@ -96,17 +96,28 @@ template <typename TDecode> [[nodiscard]] bool DecodeStrict(TiltedPhoques::Buffe
 // in it and is unaffected. A forged count (for example 2^40) would otherwise drive a decode loop for billions of
 // iterations (100% CPU, audit A-14) or a huge resize() (out-of-memory). With the bound the loop can never run
 // longer than the packet is big. Reads of the remaining count elements past the end simply stop early.
+[[nodiscard]] inline uint32_t ReadBoundedCount(TiltedPhoques::Buffer::Reader& aReader, uint64_t aMinBitsPerElement) noexcept;
+
 [[nodiscard]] inline uint32_t ReadBoundedCount(TiltedPhoques::Buffer::Reader& aReader) noexcept
+{
+    return ReadBoundedCount(aReader, 1u);
+}
+
+// Same, for elements whose encoding is known to take at least aMinBitsPerElement bits (AUD-NET-03). Bounding by one bit
+// per element let a forged count reach (packet bits) elements, and a resize() of large structs then allocated about
+// sizeof(T) / 1 bit times the packet size. With the real minimum the count is bounded by what the packet can encode.
+[[nodiscard]] inline uint32_t ReadBoundedCount(TiltedPhoques::Buffer::Reader& aReader, const uint64_t aMinBitsPerElement) noexcept
 {
     const uint64_t cCount = TiltedPhoques::Serialization::ReadVarInt(aReader);
 
     const uint64_t cTotalBits = ReaderTotalBits(aReader);
     const uint64_t cPosition = static_cast<uint64_t>(aReader.GetBitPosition());
     const uint64_t cRemainingBits = cTotalBits > cPosition ? cTotalBits - cPosition : 0u;
+    const uint64_t cMaxElements = cRemainingBits / std::max<uint64_t>(aMinBitsPerElement, 1u);
 
-    if (cCount > cRemainingBits)
+    if (cCount > cMaxElements)
         NoteReadViolation();
-    return static_cast<uint32_t>(std::min(cCount, cRemainingBits));
+    return static_cast<uint32_t>(std::min(cCount, cMaxElements));
 }
 
 // Reads a length-prefixed string (same wire format as TiltedPhoques::Serialization::ReadString: VarInt byte count,

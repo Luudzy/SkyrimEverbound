@@ -1,6 +1,8 @@
 #include "Player.h"
 #include <GameServer.h>
 
+#include <ChatSanitize.h>
+
 static uint32_t GenerateId()
 {
     // NOTE(Vince): Start counting like a MAD man at 1, so we can pass this value to lua without
@@ -85,6 +87,15 @@ void Player::SetEndpoint(String aEndpoint) noexcept
 
 void Player::SetUsername(String aUsername) noexcept
 {
+    // Every path that names a player (authentication, Lua SetUsername) goes through here, so the relayed name is bounded
+    // once for chat, NotifyPlayerJoined, NotifyPlayerLeft and party lists (EVB-REV-NET0304-01 F1).
+    const size_t cLength = Chat::Utf8PrefixLength({aUsername.data(), aUsername.size()}, Chat::kMaxPlayerNameBytes);
+    if (cLength < aUsername.size())
+    {
+        spdlog::warn("Truncated the {} byte username of player {} to {} bytes", aUsername.size(), m_id, cLength);
+        aUsername.resize(cLength);
+    }
+
     m_username = std::move(aUsername);
 }
 

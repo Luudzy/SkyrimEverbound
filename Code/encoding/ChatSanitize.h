@@ -6,6 +6,35 @@
 
 namespace Chat
 {
+// Largest chat or dialogue text the server relays (AUD-NET-02 / EVB-REV-NET0205-01 N1). The text is broadcast to every
+// player or party member, so an unbounded line could fill each recipient's transport send buffer and make it drop the
+// reliable messages behind it. Skyrim dialogue lines and chat are far shorter; longer requests are dropped.
+constexpr size_t kMaxRelayedTextBytes = 4096;
+
+[[nodiscard]] constexpr bool IsRelayableLength(const size_t aBytes) noexcept
+{
+    return aBytes <= kMaxRelayedTextBytes;
+}
+
+// Largest player name the server keeps (EVB-REV-NET0304-01 F1). The client-supplied username is otherwise bounded only
+// by the authentication packet size, and it is relayed with every chat line and in NotifyPlayerJoined/NotifyPlayerLeft
+// and party lists, which would bypass kMaxRelayedTextBytes. Skyrim character names are far shorter.
+constexpr size_t kMaxPlayerNameBytes = 128;
+
+// Length of the longest prefix of acText that is at most aMaxBytes long and does not end inside a UTF-8 sequence.
+// Invalid UTF-8 only makes the prefix shorter; the result never exceeds aMaxBytes.
+[[nodiscard]] constexpr size_t Utf8PrefixLength(const std::string_view acText, const size_t aMaxBytes) noexcept
+{
+    if (acText.size() <= aMaxBytes)
+        return acText.size();
+
+    size_t length = aMaxBytes;
+    // acText[length] is the first byte left out; while it is a continuation byte the cut would split a sequence.
+    while (length > 0 && (static_cast<unsigned char>(acText[length]) & 0xC0u) == 0x80u)
+        --length;
+    return length;
+}
+
 // Removes HTML-like tags from untrusted chat, dialogue and player-name text in one linear pass.
 //
 // It produces exactly what std::regex_replace(acText, std::regex{"<[^>]+>\\s+(?=<)|<[^>]+>"}, "") produced before
