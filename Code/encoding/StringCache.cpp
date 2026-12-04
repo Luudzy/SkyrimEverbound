@@ -30,13 +30,25 @@ uint32_t StringCache::Add(const TiltedPhoques::String& acValue) noexcept
     const auto allocatedId = m_idToString.size();
     m_stringToId[acValue] = allocatedId & 0xFFFFFFFF;
     m_idToString.push_back(acValue);
+    m_totalBytes += acValue.size();
 
-    return allocatedId;
+    return static_cast<uint32_t>(allocatedId);
 }
 
-void StringCache::AddWanted(const TiltedPhoques::String& acValue) noexcept
+bool StringCache::AddWanted(const TiltedPhoques::String& acValue) noexcept
 {
+    if (acValue.empty() || acValue.size() > kMaxStringLength)
+        return false;
+
+    if (m_stringToId.contains(acValue))
+        return true;
+
+    // The pending set is bounded like the cache itself; strings beyond it simply stay inline.
+    if (m_idToString.size() + m_wantedStrings.size() >= kMaxEntries)
+        return false;
+
     m_wantedStrings.insert(acValue);
+    return true;
 }
 
 size_t StringCache::Size() const noexcept
@@ -44,36 +56,47 @@ size_t StringCache::Size() const noexcept
     return m_idToString.size();
 }
 
-StringCacheUpdate StringCache::Serialize(uint32_t& aStartId) const noexcept
+StringCacheUpdate StringCache::Serialize(uint32_t& aStartId, size_t aMaxBytes) const noexcept
 {
     StringCacheUpdate update;
     update.StartId = aStartId;
 
-    if (aStartId < m_idToString.size())
+    size_t payloadBytes = 0;
+    size_t id = aStartId;
+    for (; id < m_idToString.size() && update.Values.size() < kMaxEntries; ++id)
     {
-        auto itor = std::begin(m_idToString);
-        std::advance(itor, aStartId);
+        const auto& value = m_idToString[id];
+        if (!update.Values.empty() && payloadBytes + value.size() > aMaxBytes)
+            break;
 
-        update.Values.insert(std::begin(update.Values), itor, std::end(m_idToString));
-
-        aStartId = m_idToString.size();
+        payloadBytes += value.size();
+        update.Values.push_back(value);
     }
+
+    if (id > aStartId)
+        aStartId = static_cast<uint32_t>(id);
 
     return update;
 }
 
-void StringCache::Deserialize(const StringCacheUpdate& aMessage) noexcept
+bool StringCache::Deserialize(const StringCacheUpdate& aMessage) noexcept
 {
-    // We should only receive contiguous updates
-    assert(aMessage.StartId == m_idToString.size());
+    // Updates must be contiguous; appending at any other offset would shift every later id.
+    if (aMessage.StartId != m_idToString.size())
+        return false;
 
-    for (auto& value : aMessage.Values)
+    // Validate before mutating so a malformed update cannot leave the cache partially applied.
+    TiltedPhoques::Set<TiltedPhoques::String> incoming;
+    for (const auto& value : aMessage.Values)
     {
-        const auto expectedId = m_idToString.size();
-        auto id = Add(value);
-
-        assert(id == expectedId);
+        if (m_stringToId.contains(value) || !incoming.insert(value).second)
+            return false;
     }
+
+    for (const auto& value : aMessage.Values)
+        Add(value);
+
+    return true;
 }
 
 void StringCache::Clear() noexcept
@@ -81,6 +104,7 @@ void StringCache::Clear() noexcept
     m_idToString.clear();
     m_wantedStrings.clear();
     m_stringToId.clear();
+    m_totalBytes = 0;
 }
 
 bool StringCache::ProcessDirty() noexcept
@@ -88,12 +112,18 @@ bool StringCache::ProcessDirty() noexcept
     if (m_wantedStrings.empty())
         return false;
 
+    const auto cPreviousSize = m_idToString.size();
     for (auto& s : m_wantedStrings)
+    {
+        if (m_idToString.size() >= kMaxEntries || m_totalBytes + s.size() > kMaxTotalBytes)
+            break;
+
         Add(s);
+    }
 
     ClearDirty();
 
-    return true;
+    return m_idToString.size() != cPreviousSize;
 }
 
 void StringCache::ClearDirty() noexcept

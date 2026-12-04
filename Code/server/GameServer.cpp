@@ -731,14 +731,15 @@ std::optional<uint32_t> SerializeServerMessage(SendBuffer::FixedScratchBuffer& a
 }
 } // namespace
 
-void GameServer::Send(const ConnectionId_t aConnectionId, const ServerMessage& acServerMessage, const TiltedPhoques::EPacketFlags aPacketFlags) const
+bool GameServer::Send(const ConnectionId_t aConnectionId, const ServerMessage& acServerMessage, const TiltedPhoques::EPacketFlags aPacketFlags) const
 {
     ScopedSendBuffer sendBuffer;
     const auto cSize = SerializeServerMessage(sendBuffer.Get(), acServerMessage);
     if (!cSize)
-        return;
+        return false;
     TiltedPhoques::PacketView packet(reinterpret_cast<char*>(sendBuffer.Get().GetData()), *cSize);
     Server::Send(aConnectionId, &packet, aPacketFlags);
+    return true;
 }
 
 void GameServer::SendToLoaded(const ServerMessage& acServerMessage) const
@@ -1105,12 +1106,20 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         serverResponse.Type = AuthenticationResponse::ResponseType::kAccepted;
         Send(aConnectionId, serverResponse);
 
-        uint32_t startId = 0;
-        auto initStringCache = StringCache::Get().Serialize(startId);
-
-        pPlayer->SetStringCacheId(startId);
-
-        Send(aConnectionId, initStringCache);
+        // Send the existing cache in bounded, contiguous chunks (AUD-MEM-02). The cursor only advances past chunks that
+        // were handed to the transport. Relayed messages carry cached ids regardless of the recipient, so a player that
+        // is missing part of the cache cannot be served correctly: fail closed instead of resuming later.
+        auto& stringCache = StringCache::Get();
+        const auto cStringCacheId =
+            stringCache.SendFrom(0, [this, aConnectionId](const StringCacheUpdate& acChunk) { return Send(aConnectionId, acChunk); });
+        pPlayer->SetStringCacheId(cStringCacheId);
+        if (cStringCacheId < stringCache.Size())
+        {
+            spdlog::error("Could not send the string cache to connection {:x} ({} of {} entries), disconnecting it", aConnectionId,
+                          cStringCacheId, stringCache.Size());
+            Kick(aConnectionId);
+            return;
+        }
 
         for (auto* pOtherPlayer : m_pWorld->GetPlayerManager())
         {

@@ -68,7 +68,8 @@ struct Player
     [[nodiscard]] bool TryConsumeInventorySnapshotBudget() noexcept;
     [[nodiscard]] bool TryConsumePlayerRespawnCooldown() noexcept;
 
-    void Send(const ServerMessage& acServerMessage, TiltedPhoques::EPacketFlags aPacketFlags = TiltedPhoques::kReliable) const;
+    // Returns true when the message was serialized within the send limit and handed to the transport.
+    bool Send(const ServerMessage& acServerMessage, TiltedPhoques::EPacketFlags aPacketFlags = TiltedPhoques::kReliable) const;
 
 private:
     uint32_t m_id{0};
