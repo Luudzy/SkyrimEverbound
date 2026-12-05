@@ -12,6 +12,7 @@
 #include <World.h>
 
 #include <Services/OverlayClient.h>
+#include <Services/OverlayCommandRouting.h>
 #include <Services/TransportService.h>
 
 #include <Messages/NotifyChatMessageBroadcast.h>
@@ -110,7 +111,8 @@ float CalculateHealthPercentage(Actor* apActor) noexcept
 }
 
 OverlayService::OverlayService(World& aWorld, TransportService& transport, entt::dispatcher& aDispatcher)
-    : m_world(aWorld)
+    : m_pCommandIngress(std::make_shared<OverlayCommands::Ingress>())
+    , m_world(aWorld)
     , m_transport(transport)
 {
     m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&OverlayService::OnUpdate>(this);
@@ -136,10 +138,15 @@ OverlayService::~OverlayService() noexcept
 {
 }
 
+void OverlayService::CloseCommandIngress() noexcept
+{
+    m_pCommandIngress->Close();
+}
+
 void OverlayService::Create(RenderSystemD3D11* apRenderSystem) noexcept
 {
     m_pProvider = TiltedPhoques::MakeUnique<D3D11RenderProvider>(apRenderSystem);
-    m_pOverlay = new OverlayApp(m_pProvider.get(), new ::OverlayClient(m_transport, m_pProvider->Create()));
+    m_pOverlay = new OverlayApp(m_pProvider.get(), new ::OverlayClient(m_world, m_pCommandIngress, m_pProvider->Create()));
 
     if (!m_pOverlay->Initialize())
     {
@@ -286,7 +293,9 @@ void OverlayService::OnUpdate(const UpdateEvent&) noexcept
 
 void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
 {
-    m_pOverlay->ExecuteAsync("connect");
+    auto pConnected = CefListValue::Create();
+    pConnected->SetString(0, std::to_string(m_world.GetRunner().CaptureSession()));
+    m_pOverlay->ExecuteAsync("connect", pConnected);
 
     auto pArguments = CefListValue::Create();
     pArguments->SetInt(0, acEvent.PlayerId);
@@ -295,6 +304,7 @@ void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
 
 void OverlayService::OnDisconnectedEvent(const DisconnectedEvent&) noexcept
 {
+    static_cast<::OverlayClient*>(m_pOverlay->GetClient())->ClearConnectRequest();
     m_pOverlay->ExecuteAsync("disconnect");
 }
 

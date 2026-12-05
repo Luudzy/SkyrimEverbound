@@ -1,3 +1,4 @@
+import { overlaySession, setOverlaySession } from './overlay-session';
 import { Injectable, NgZone, OnDestroy } from '@angular/core';
 import { TranslocoService } from '@ngneat/transloco';
 import { AsyncSubject, BehaviorSubject, ReplaySubject, Subject } from 'rxjs';
@@ -30,6 +31,7 @@ export class ClientService implements OnDestroy {
   public connectionStateChange = new BehaviorSubject(false);
 
   public isConnectionInProgressChange = new BehaviorSubject(false);
+  public connectionQueueRejected = new Subject<void>();
 
   /** Player name change. */
   public nameChange = new BehaviorSubject(environment.game ? '' : 'test');
@@ -107,6 +109,9 @@ export class ClientService implements OnDestroy {
   private _password: string;
 
   private _remainingReconnectionAttempt = environment.nbReconnectionAttempts;
+  private connectRequest = 0;
+  private pendingConnectRequest = 0;
+  private partyLaunchPending = false;
 
   /**
    * Instantiate.
@@ -125,6 +130,7 @@ export class ClientService implements OnDestroy {
     skyrimtogether.on('exitGame', this.onExitGame.bind(this));
     skyrimtogether.on('openingMenu', this.onOpeningMenu.bind(this));
     skyrimtogether.on('connect', this.onConnect.bind(this));
+    skyrimtogether.on('connectQueueRejected', this.onConnectQueueRejected.bind(this));
     skyrimtogether.on('disconnect', this.onDisconnect.bind(this));
     skyrimtogether.on('setName', this.onSetName.bind(this)); //not wanted, we dont sync name changes
     skyrimtogether.on('setVersion', this.onSetVersion.bind(this));
@@ -149,6 +155,7 @@ export class ClientService implements OnDestroy {
     skyrimtogether.on('dummyData', this.onDummyData.bind(this));
     skyrimtogether.on('partyInfo', this.onPartyInfo.bind(this));
     skyrimtogether.on('partyCreated', this.onPartyCreated.bind(this));
+    skyrimtogether.on('launchPartyQueueRejected', this.onLaunchPartyQueueRejected.bind(this));
     skyrimtogether.on('partyLeft', this.onPartyLeft.bind(this));
     skyrimtogether.on(
       'partyInviteReceived',
@@ -168,6 +175,7 @@ export class ClientService implements OnDestroy {
     skyrimtogether.off('exitGame');
     skyrimtogether.off('openingMenu');
     skyrimtogether.off('connect');
+    skyrimtogether.off('connectQueueRejected');
     skyrimtogether.off('disconnect');
     skyrimtogether.off('setName');
     skyrimtogether.off('setVersion');
@@ -186,6 +194,7 @@ export class ClientService implements OnDestroy {
     skyrimtogether.off('dummyData');
     skyrimtogether.off('partyInfo');
     skyrimtogether.off('partyCreated');
+    skyrimtogether.off('launchPartyQueueRejected');
     skyrimtogether.off('partyLeft');
     skyrimtogether.off('partyInviteReceived');
     skyrimtogether.off('questUpdated');
@@ -199,18 +208,20 @@ export class ClientService implements OnDestroy {
    * @param password Password or admin password
    */
   public connect(host: string, port: number, password = ''): void {
-    skyrimtogether.connect(host, port, password);
+    this.connectRequest = this.connectRequest === 0x7fffffff ? 1 : this.connectRequest + 1;
+    this.pendingConnectRequest = this.connectRequest;
     this.isConnectionInProgressChange.next(true);
     this._host = host;
     this._port = port;
     this._password = password;
+    skyrimtogether.connect(host, port, password, this.pendingConnectRequest);
   }
 
   /**
    * Disconnect from the server or cancel connection.
    */
   public disconnect(): void {
-    skyrimtogether.disconnect();
+    skyrimtogether.disconnect(overlaySession, this.pendingConnectRequest);
     this._remainingReconnectionAttempt = 0;
   }
 
@@ -218,49 +229,52 @@ export class ClientService implements OnDestroy {
    * Reveal players in the immediate area (lighting them up with a visual effect).
    */
   public revealPlayers(): void {
-    skyrimtogether.revealPlayers();
+    skyrimtogether.revealPlayers(overlaySession);
   }
 
   /**
    * Launch a party.
    */
   public launchParty(): void {
-    skyrimtogether.launchParty();
+    if (this.partyLaunchPending) return;
+    this.partyLaunchPending = true;
+    this.loadingService.setLoading(true);
+    skyrimtogether.launchParty(overlaySession);
   }
 
   /**
    * Create a party invite.
    */
   public createPartyInvite(playerId: number): void {
-    skyrimtogether.createPartyInvite(playerId);
+    skyrimtogether.createPartyInvite(playerId, overlaySession);
   }
 
   /**
    * Accept a party invite.
    */
   public acceptPartyInvite(inviterId: number): void {
-    skyrimtogether.acceptPartyInvite(inviterId);
+    skyrimtogether.acceptPartyInvite(inviterId, overlaySession);
   }
 
   /**
    * As a party leader, kick a player from the party.
    */
   public kickPartyMember(playerId: number): void {
-    skyrimtogether.kickPartyMember(playerId);
+    skyrimtogether.kickPartyMember(playerId, overlaySession);
   }
 
   /**
    * Leave a party.
    */
   public leaveParty(): void {
-    skyrimtogether.leaveParty();
+    skyrimtogether.leaveParty(overlaySession);
   }
 
   /**
    * As a party leader, make someone else the leader.
    */
   public changePartyLeader(playerId: number): void {
-    skyrimtogether.changePartyLeader(playerId);
+    skyrimtogether.changePartyLeader(playerId, overlaySession);
   }
 
   /**
@@ -286,7 +300,7 @@ export class ClientService implements OnDestroy {
   }
 
   public teleportToPlayer(playerId: number): void {
-    skyrimtogether.teleportToPlayer(playerId);
+    skyrimtogether.teleportToPlayer(playerId, overlaySession);
   }
 
   /**
@@ -349,13 +363,24 @@ export class ClientService implements OnDestroy {
   /**
    * Called when a connection is made.
    */
-  private onConnect(): void {
+  private onConnect(session = ''): void {
     this.zone.run(async () => {
       this._remainingReconnectionAttempt = environment.nbReconnectionAttempts;
+      setOverlaySession(session);
+      this.pendingConnectRequest = 0;
       this.isConnectionInProgressChange.next(false);
       this.connectionStateChange.next(true);
 
       this.chatService.pushSystemMessage('SERVICE.CLIENT.CONNECTED');
+    });
+  }
+
+  private onConnectQueueRejected(request: number): void {
+    this.zone.run(() => {
+      if (request !== this.pendingConnectRequest || request === 0) return;
+      this.pendingConnectRequest = 0;
+      this.isConnectionInProgressChange.next(false);
+      this.connectionQueueRejected.next();
     });
   }
 
@@ -364,6 +389,9 @@ export class ClientService implements OnDestroy {
    */
   private onDisconnect(isError: boolean): void {
     void this.zone.run(async () => {
+      this.pendingConnectRequest = 0;
+      setOverlaySession('');
+      this.finishPartyLaunch();
       this.localPlayerId = undefined;
       this.connectionStateChange.next(false);
       this.isConnectionInProgressChange.next(false);
@@ -608,7 +636,7 @@ export class ClientService implements OnDestroy {
       );
     }
     this.zone.run(() => {
-      this.loadingService.setLoading(false);
+      this.finishPartyLaunch();
       this.partyInfoChange.next(
         new PartyInfo({
           playerIds: [this.localPlayerId],
@@ -616,6 +644,18 @@ export class ClientService implements OnDestroy {
         }),
       );
     });
+  }
+
+  private onLaunchPartyQueueRejected(session: string): void {
+    this.zone.run(() => {
+      if (session === overlaySession) this.finishPartyLaunch();
+    });
+  }
+
+  private finishPartyLaunch(): void {
+    if (!this.partyLaunchPending) return;
+    this.partyLaunchPending = false;
+    this.loadingService.setLoading(false);
   }
 
   private onPartyLeft() {

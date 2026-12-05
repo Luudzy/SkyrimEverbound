@@ -8,7 +8,7 @@ import {
   ViewChild,
 } from '@angular/core';
 import { TranslocoService } from '@ngneat/transloco';
-import { firstValueFrom, takeUntil } from 'rxjs';
+import { firstValueFrom, map, merge, takeUntil } from 'rxjs';
 import { View } from '../../models/view.enum';
 import { ClientService } from '../../services/client.service';
 import { ErrorService } from '../../services/error.service';
@@ -45,7 +45,10 @@ export class ConnectPasswordComponent implements AfterViewInit {
     private readonly translocoService: TranslocoService,
     private readonly uiRepository: UiRepository,
   ) {
-    this.client.connectionStateChange
+    merge(
+      this.client.connectionStateChange,
+      this.client.connectionQueueRejected.pipe(map(() => false)),
+    )
       .pipe(takeUntil(this.destroy$))
       .subscribe(async state => {
         if (this.connecting) {

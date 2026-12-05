@@ -9,7 +9,7 @@ import {
   ViewChild,
 } from '@angular/core';
 import { TranslocoService } from '@ngneat/transloco';
-import { firstValueFrom, Subscription } from 'rxjs';
+import { firstValueFrom, map, merge, Subscription } from 'rxjs';
 import { View } from '../../models/view.enum';
 import { ClientService } from '../../services/client.service';
 import { ErrorService } from '../../services/error.service';
@@ -40,7 +40,10 @@ export class ConnectComponent implements OnDestroy, AfterViewInit {
     private readonly translocoService: TranslocoService,
     private readonly uiRepository: UiRepository,
   ) {
-    this.connectionSubscription = this.client.connectionStateChange.subscribe(
+    this.connectionSubscription = merge(
+      this.client.connectionStateChange,
+      this.client.connectionQueueRejected.pipe(map(() => false)),
+    ).subscribe(
       async state => {
         if (this.connecting) {
           this.connecting = false;

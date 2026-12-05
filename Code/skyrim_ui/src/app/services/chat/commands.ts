@@ -1,4 +1,5 @@
 import { ChatService } from '../chat.service';
+import { overlaySession } from '../overlay-session';
 
 export interface Command {
   readonly name: string;
@@ -42,7 +43,7 @@ export class CommandHandler {
         );
         return;
       }
-      skyrimtogether.setTime(hours, minutes);
+      skyrimtogether.setTime(hours, minutes, overlaySession);
       // TODO (Toe Knee): Ideally send a localizable response string here,
       // currently relies on user making it themselves with serverside scripting
     },

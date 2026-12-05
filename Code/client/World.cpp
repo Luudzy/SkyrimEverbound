@@ -119,6 +119,7 @@ World::World()
 
 World::~World()
 {
+    GetOverlayService().CloseCommandIngress();
     m_runner.Shutdown();
     m_equipmentDispatch.reset();
     m_actorBindings.reset();

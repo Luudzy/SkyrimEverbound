@@ -13,9 +13,36 @@
 
 #include <World.h>
 
-OverlayClient::OverlayClient(TransportService& aTransport, TiltedPhoques::OverlayRenderHandler* apHandler)
+namespace
+{
+void SendOverlayReply(const CefRefPtr<CefFrame>& acFrame, const char* apEvent, const CefRefPtr<CefListValue>& acPayload)
+{
+    if (!acFrame)
+        return;
+
+    auto pReply = CefProcessMessage::Create("browser-event");
+    auto pArguments = pReply->GetArgumentList();
+    pArguments->SetString(0, apEvent);
+    pArguments->SetList(1, acPayload);
+    acFrame->SendProcessMessage(PID_RENDERER, pReply);
+}
+
+void SendPartyLaunchRejection(const CefRefPtr<CefFrame>& acFrame, const std::string& acStamp)
+{
+    if (!acFrame || acStamp.size() > 20)
+        return;
+
+    auto pPayload = CefListValue::Create();
+    pPayload->SetString(0, acStamp);
+    SendOverlayReply(acFrame, "launchPartyQueueRejected", pPayload);
+}
+}
+
+OverlayClient::OverlayClient(World& aWorld, std::shared_ptr<OverlayCommands::Ingress> apIngress,
+                             TiltedPhoques::OverlayRenderHandler* apHandler)
     : TiltedPhoques::OverlayClient(apHandler)
-    , m_transport(aTransport)
+    , m_world(aWorld)
+    , m_pIngress(std::move(apIngress))
 {
 }
 
@@ -23,134 +50,188 @@ OverlayClient::~OverlayClient() noexcept
 {
 }
 
+void OverlayClient::ClearConnectRequest() noexcept
+{
+    m_connectRequest = 0;
+}
+
 bool OverlayClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefProcessId source_process, CefRefPtr<CefProcessMessage> message)
 {
-    if (message->GetName() == "ui-event")
+    if (message->GetName() != "ui-event")
+        return false;
+
+    uint64_t session = 0;
+    if (!m_pIngress->WhileOpen([this, &session]() { session = m_world.GetRunner().CaptureSession(); }))
+        return true;
+
+    const auto pArguments = message->GetArgumentList();
+    auto eventName = pArguments->GetString(0).ToString();
+    const auto cRoute = OverlayCommands::Find(eventName);
+    if (!cRoute)
+        return true;
+
+    if (cRoute->Where == OverlayCommands::Thread::CefInline)
     {
-        auto pArguments = message->GetArgumentList();
-
-        auto eventName = pArguments->GetString(0).ToString();
-        auto eventArgs = pArguments->GetList(1);
-
-        spdlog::info(eventName);
-
-#ifndef PUBLIC_BUILD
-        LOG(INFO) << "event=ui_event name=" << eventName;
-#endif
-
-        if (eventName == "connect")
-            ProcessConnectMessage(eventArgs);
-        else if (eventName == "disconnect")
-            ProcessDisconnectMessage();
-        else if (eventName == "revealPlayers")
-            ProcessRevealPlayersMessage();
-        else if (eventName == "sendMessage")
-            ProcessChatMessage(eventArgs);
-        else if (eventName == "setTime")
-            ProcessSetTimeCommand(eventArgs);
-        else if (eventName == "launchParty")
-            World::Get().GetPartyService().CreateParty();
-        else if (eventName == "leaveParty")
-            World::Get().GetPartyService().LeaveParty();
-        else if (eventName == "createPartyInvite")
-        {
-            uint32_t aPlayerId = eventArgs->GetInt(0);
-            World::Get().GetPartyService().CreateInvite(aPlayerId);
-        }
-        else if (eventName == "acceptPartyInvite")
-        {
-            uint32_t aInviterId = eventArgs->GetInt(0);
-            // push to main thread because the party service has to check validity of invite thread safely
-            World::Get().GetRunner().Queue([aInviterId]() { World::Get().GetPartyService().AcceptInvite(aInviterId); });
-        }
-        else if (eventName == "kickPartyMember")
-        {
-            uint32_t aPlayerId = eventArgs->GetInt(0);
-            World::Get().GetPartyService().KickPartyMember(aPlayerId);
-        }
-        else if (eventName == "changePartyLeader")
-        {
-            uint32_t aPlayerId = eventArgs->GetInt(0);
-            World::Get().GetPartyService().ChangePartyLeader(aPlayerId);
-        }
-        else if (eventName == "teleportToPlayer")
-            ProcessTeleportMessage(eventArgs);
-        else if (eventName == "toggleDebugUI")
-            ProcessToggleDebugUI();
-        else if (eventName == "openPlayGuide")
-            ProcessOpenPlayGuide();
-
+        ProcessOpenPlayGuide();
         return true;
     }
 
-    return false;
+    CommandArguments arguments{};
+    const auto pEventArgs = pArguments->GetList(1);
+    const size_t cArgumentCount = pEventArgs ? pEventArgs->GetSize() : 0;
+    if (eventName == "connect" && cArgumentCount > cRoute->PayloadSize)
+        arguments.ConnectRequest = pEventArgs->GetInt(cRoute->PayloadSize);
+
+    std::string rendererStamp;
+    if (cRoute->Where == OverlayCommands::Thread::Session)
+    {
+        rendererStamp = cArgumentCount > cRoute->PayloadSize
+            ? pEventArgs->GetString(cRoute->PayloadSize).ToString()
+            : std::string{};
+        if (eventName == "disconnect" && rendererStamp.empty() && cArgumentCount == 2)
+            arguments.ConnectRequest = pEventArgs->GetInt(1);
+
+        if (arguments.ConnectRequest <= 0 && !OverlayCommands::MatchesSession(rendererStamp, session))
+        {
+            if (eventName == "launchParty")
+                SendPartyLaunchRejection(frame, rendererStamp);
+            return true;
+        }
+    }
+
+    const int cConnectRequest = arguments.ConnectRequest;
+    if (pEventArgs)
+    {
+        const size_t cCount = std::min({cArgumentCount, cRoute->PayloadSize, OverlayCommands::kMaxArguments});
+        for (size_t i = 0; i < cCount; ++i)
+        {
+            arguments.Ints[i] = pEventArgs->GetInt(i);
+            if (pEventArgs->GetType(i) == VTYPE_STRING)
+                arguments.Strings[i] = pEventArgs->GetString(i).ToString();
+        }
+    }
+
+    CefRefPtr<OverlayClient> self(this);
+    auto command = [self, name = eventName, arguments = std::move(arguments)]()
+    {
+        self->m_pIngress->WhileOpen([&]() { self->ExecuteCommand(name, arguments); });
+    };
+
+    bool queued = false;
+    m_pIngress->WhileOpen([&]()
+    {
+        queued = OverlayCommands::Admit(cRoute->Where, m_world.GetRunner(), session, std::move(command));
+    });
+    if (!queued)
+    {
+        spdlog::warn("Overlay UI command '{}' was not queued", eventName);
+        if (eventName == "connect" && cConnectRequest > 0)
+        {
+            auto pPayload = CefListValue::Create();
+            pPayload->SetInt(0, cConnectRequest);
+            SendOverlayReply(frame, "connectQueueRejected", pPayload);
+        }
+        else if (eventName == "launchParty")
+            SendPartyLaunchRejection(frame, rendererStamp);
+    }
+
+    return true;
 }
 
-void OverlayClient::ProcessConnectMessage(CefRefPtr<CefListValue> aEventArgs)
+void OverlayClient::ExecuteCommand(const std::string& acName, const CommandArguments& acArguments) noexcept
 {
-    std::string baseIp = aEventArgs->GetString(0);
+    if (acName == "connect")
+        ProcessConnectMessage(acArguments);
+    else if (acName == "disconnect")
+    {
+        if (acArguments.ConnectRequest == 0 || OverlayCommands::MatchesConnectRequest(acArguments.ConnectRequest, m_connectRequest))
+            m_world.GetTransport().Close();
+    }
+    else if (acName == "revealPlayers")
+        ProcessRevealPlayersMessage();
+    else if (acName == "sendMessage")
+        ProcessChatMessage(acArguments);
+    else if (acName == "setTime")
+        ProcessSetTimeCommand(acArguments);
+    else if (acName == "launchParty")
+        m_world.GetPartyService().CreateParty();
+    else if (acName == "leaveParty")
+        m_world.GetPartyService().LeaveParty();
+    else if (acName == "createPartyInvite")
+        m_world.GetPartyService().CreateInvite(static_cast<uint32_t>(acArguments.Ints[0]));
+    else if (acName == "acceptPartyInvite")
+        m_world.GetPartyService().AcceptInvite(static_cast<uint32_t>(acArguments.Ints[0]));
+    else if (acName == "kickPartyMember")
+        m_world.GetPartyService().KickPartyMember(static_cast<uint32_t>(acArguments.Ints[0]));
+    else if (acName == "changePartyLeader")
+        m_world.GetPartyService().ChangePartyLeader(static_cast<uint32_t>(acArguments.Ints[0]));
+    else if (acName == "teleportToPlayer")
+        ProcessTeleportMessage(acArguments);
+    else if (acName == "toggleDebugUI")
+        ProcessToggleDebugUI();
+    else
+        spdlog::warn("OverlayClient: no game-thread handler for UI command '{}'", acName);
+}
+
+void OverlayClient::ProcessConnectMessage(const CommandArguments& acArguments)
+{
+    std::string baseIp = acArguments.Strings[0];
     if (baseIp == "localhost")
     {
         baseIp = "127.0.0.1";
     }
 
-    uint16_t port = aEventArgs->GetInt(1) ? aEventArgs->GetInt(1) : 10578;
-    std::string password = aEventArgs->GetString(2).ToString();
+    uint16_t port = acArguments.Ints[1] ? static_cast<uint16_t>(acArguments.Ints[1]) : 10578;
+    const std::string& password = acArguments.Strings[2];
 
     std::string endpoint = baseIp + ":" + std::to_string(port);
 
-    World::Get().GetRunner().Queue([endpoint = std::move(endpoint), password = std::move(password)] {
-        auto& transport = World::Get().GetTransport();
-        transport.SetServerPassword(password);
-        transport.Connect(endpoint);
-    });
-}
-
-void OverlayClient::ProcessDisconnectMessage()
-{
-    World::Get().GetRunner().Queue([]() { World::Get().GetTransport().Close(); });
+    auto& transport = m_world.GetTransport();
+    transport.SetServerPassword(password);
+    if (transport.Connect(endpoint))
+        m_connectRequest = acArguments.ConnectRequest;
 }
 
 void OverlayClient::ProcessRevealPlayersMessage()
 {
     SetUIVisible(false);
-    World::Get().GetMagicService().StartRevealingOtherPlayers();
+    m_world.GetMagicService().StartRevealingOtherPlayers();
 }
 
-void OverlayClient::ProcessChatMessage(CefRefPtr<CefListValue> aEventArgs)
+void OverlayClient::ProcessChatMessage(const CommandArguments& acArguments)
 {
-    std::string contents = aEventArgs->GetString(1).ToString();
+    const std::string& contents = acArguments.Strings[1];
     if (!contents.empty())
     {
         SendChatMessageRequest messageRequest;
-        messageRequest.MessageType = static_cast<ChatMessageType>(aEventArgs->GetInt(0));
+        messageRequest.MessageType = static_cast<ChatMessageType>(acArguments.Ints[0]);
         messageRequest.ChatMessage = contents;
 
-        spdlog::info(L"Send chat message of type {}: '{}' ", messageRequest.MessageType, aEventArgs->GetString(1).ToWString());
+        spdlog::info("Send chat message of type {}: '{}' ", messageRequest.MessageType, contents);
 
-        m_transport.Send(messageRequest);
+        m_world.GetTransport().Send(messageRequest);
     }
 }
 
-void OverlayClient::ProcessSetTimeCommand(CefRefPtr<CefListValue> aEventArgs)
+void OverlayClient::ProcessSetTimeCommand(const CommandArguments& acArguments)
 {
-    const uint8_t hours = static_cast<uint8_t>(aEventArgs->GetInt(0));
-    const uint8_t minutes = static_cast<uint8_t>(aEventArgs->GetInt(1));
-    const uint32_t senderId = m_transport.GetLocalPlayerId();
-    World::Get().GetDispatcher().trigger(SetTimeCommandEvent(hours, minutes, senderId));
+    const uint8_t hours = static_cast<uint8_t>(acArguments.Ints[0]);
+    const uint8_t minutes = static_cast<uint8_t>(acArguments.Ints[1]);
+    const uint32_t senderId = m_world.GetTransport().GetLocalPlayerId();
+    m_world.GetDispatcher().trigger(SetTimeCommandEvent(hours, minutes, senderId));
 }
 
-void OverlayClient::ProcessTeleportMessage(CefRefPtr<CefListValue> aEventArgs)
+void OverlayClient::ProcessTeleportMessage(const CommandArguments& acArguments)
 {
     TeleportRequest request{};
-    request.PlayerId = aEventArgs->GetInt(0);
+    request.PlayerId = static_cast<uint32_t>(acArguments.Ints[0]);
 
-    m_transport.Send(request);
+    m_world.GetTransport().Send(request);
 }
 
 void OverlayClient::ProcessToggleDebugUI()
 {
-    World::Get().GetDebugService().m_showDebugStuff = !World::Get().GetDebugService().m_showDebugStuff;
+    m_world.GetDebugService().m_showDebugStuff = !m_world.GetDebugService().m_showDebugStuff;
 }
 
 void OverlayClient::ProcessOpenPlayGuide()
@@ -165,6 +246,6 @@ void OverlayClient::SetUIVisible(bool aVisible) noexcept
         return;
 
     TiltedPhoques::DInputHook::Get().SetEnabled(aVisible);
-    World::Get().GetOverlayService().SetActive(aVisible);
+    m_world.GetOverlayService().SetActive(aVisible);
     pRenderer->SetCursorVisible(aVisible);
 }

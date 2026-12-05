@@ -1,5 +1,6 @@
 import { Injectable } from '@angular/core';
 import { ReplaySubject } from 'rxjs';
+import { overlaySession } from './overlay-session';
 import { environment } from 'src/environments/environment';
 import { Command, CommandHandler } from './chat/commands';
 
@@ -44,7 +45,7 @@ export class ChatService {
       return;
     }
 
-    skyrimtogether.sendMessage(type, content);
+    skyrimtogether.sendMessage(type, content, overlaySession);
   }
 
   /**

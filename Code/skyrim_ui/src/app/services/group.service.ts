@@ -15,7 +15,6 @@ import { Player } from '../models/player';
 import { ClientService } from './client.service';
 import { ChatService } from './chat.service';
 import { ErrorService } from './error.service';
-import { LoadingService } from './loading.service';
 import { PlayerListService } from './player-list.service';
 import { Sound, SoundService } from './sound.service';
 
@@ -43,7 +42,6 @@ export class GroupService implements OnDestroy {
     private readonly clientService: ClientService,
     private readonly chatService: ChatService,
     private readonly playerListService: PlayerListService,
-    private readonly loadingService: LoadingService,
     private readonly translocoService: TranslocoService,
   ) {
     this.onDebug();
@@ -229,13 +227,9 @@ export class GroupService implements OnDestroy {
   public launch() {
     const group = this.createGroup(this.group.getValue());
 
-    if (group) {
+    if (group && !group.isEnabled) {
       this.soundService.play(Sound.Focus);
-      this.loadingService.setLoading(true);
       this.clientService.launchParty();
-
-      group.isEnabled = true;
-      this.updateGroup();
     }
   }
 

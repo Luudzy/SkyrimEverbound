@@ -2,6 +2,13 @@
 
 #include <include/internal/cef_ptr.h>
 
+#include <memory>
+
+namespace OverlayCommands
+{
+class Ingress;
+}
+
 namespace TiltedPhoques
 {
 struct OverlayApp;
@@ -44,6 +51,7 @@ struct OverlayService
     TP_NOCOPYMOVE(OverlayService);
 
     void Create(RenderSystemD3D11* apRenderSystem) noexcept;
+    void CloseCommandIngress() noexcept;
 
     void Render() noexcept;
     void Reset() const noexcept;
@@ -88,6 +96,7 @@ private:
     void RunDebugDataUpdates() noexcept;
     void RunPlayerHealthUpdates() noexcept;
 
+    std::shared_ptr<OverlayCommands::Ingress> m_pCommandIngress;
     CefRefPtr<OverlayApp> m_pOverlay{nullptr};
     TiltedPhoques::UniquePtr<D3D11RenderProvider> m_pProvider;
 

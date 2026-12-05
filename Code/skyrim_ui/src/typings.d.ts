@@ -32,7 +32,7 @@ declare namespace SkyrimTogetherTypes {
   ) => void;
 
   /** Connection callback */
-  type ConnectCallback = () => void;
+  type ConnectCallback = (session?: string) => void;
 
   /** Disconnection callback */
   type DisconnectCallback = (isError: boolean) => void;
@@ -132,6 +132,8 @@ interface SkyrimTogether {
 
   /** Add listener to when the player connects to a server. */
   on(event: 'connect', callback: SkyrimTogetherTypes.ConnectCallback): void;
+  on(event: 'connectQueueRejected', callback: (request: number) => void): void;
+  on(event: 'launchPartyQueueRejected', callback: (session: string) => void): void;
 
   /** Add listener to when the player disconnects from a server. */
   on(
@@ -258,6 +260,8 @@ interface SkyrimTogether {
 
   /** Remove listener from when the player connects to a server. */
   off(event: 'connect', callback?: SkyrimTogetherTypes.ConnectCallback): void;
+  off(event: 'connectQueueRejected', callback?: (request: number) => void): void;
+  off(event: 'launchPartyQueueRejected', callback?: (session: string) => void): void;
 
   /** Remove listener from when the player disconnects from a server. */
   off(
@@ -368,27 +372,27 @@ interface SkyrimTogether {
    * @param port Port.
    * @param password Server password.
    */
-  connect(host: string, port: number, password: string): void;
+  connect(host: string, port: number, password: string, request?: number): void;
 
   /**
    * Disconnect from server or cancel connection.
    */
-  disconnect(): void;
+  disconnect(session?: string, request?: number): void;
 
   /**
    * Reveal other players in the immediate area.
    */
-  revealPlayers(): void;
+  revealPlayers(session?: string): void;
 
   /**
    * Send message to server.
    */
-  sendMessage(type: number, message: string): void;
+  sendMessage(type: number, message: string, session?: string): void;
 
   /**
    * Send a request to the server for changing the in-game time.
    */
-  setTime(hours: number, minutes: number): void;
+  setTime(hours: number, minutes: number, session?: string): void;
 
   /**
    * Deactivate UI and release control.
@@ -400,7 +404,7 @@ interface SkyrimTogether {
    *
    * @param playerId Id of the player to which the requester should be teleported to
    */
-  teleportToPlayer(playerId: number): void;
+  teleportToPlayer(playerId: number, session?: string): void;
 
   /**
    * Reconnect the client.
@@ -410,40 +414,40 @@ interface SkyrimTogether {
   /**
    * Launch a party.
    */
-  launchParty(): void;
+  launchParty(session?: string): void;
 
   /**
    * Send a party invite to player with player id.
    *
    * @param playerId Id of the player to which the invite should be sent.
    */
-  createPartyInvite(playerId: number): void;
+  createPartyInvite(playerId: number, session?: string): void;
 
   /**
    * Accept a party invite.
    *
    * @param inviterId Id of the player who sent the invite.
    */
-  acceptPartyInvite(inviterId: number): void;
+  acceptPartyInvite(inviterId: number, session?: string): void;
 
   /**
    * As a party leader, kick a member from the party.
    *
    * @param playerId Id of the player who gets kicked.
    */
-  kickPartyMember(playerId: number): void;
+  kickPartyMember(playerId: number, session?: string): void;
 
   /**
    * Leave the currently joined party.
    */
-  leaveParty(): void;
+  leaveParty(session?: string): void;
 
   /**
    * As a party leader, make someone else the leader.
    *
    * @param playerId Id of the new leader.
    */
-  changePartyLeader(playerId: number): void;
+  changePartyLeader(playerId: number, session?: string): void;
 
   /**
    * Open the play guide on the wiki in the default browser.
