@@ -3,6 +3,12 @@ Base: commit b857ee00 + correção de saúde. Método: leitura dos campos em `Co
 
 Legenda do servidor: **E** valida época de posse; **D** valida dono atual; **A** valida alcance (célula do remetente vs. entidade); **L** limites/tamanho. "—" = não valida.
 
+## Enquadramento e entrega pelo transporte
+
+O receptor verifica o limite descomprimido antes de reservar memória. O servidor admite até 512 KiB enviados pelo cliente e o cliente admite até 1 MiB enviado pelo servidor, contando o byte de enquadramento. A autenticação comprimida continua disponível dentro desse limite.
+
+Um retorno positivo de `Send` indica admissão pelo GameNetworkingSockets. A entrega e a aplicação têm confirmações próprias quando o protocolo as exige. O servidor só publica a entrada de um jogador depois de admitir a resposta de autenticação, a lista de strings e a lista inicial de jogadores.
+
 ## Cliente → servidor
 | Mensagem | Entidade | Época na mensagem | Validação no servidor | Canal | Observações / lacunas |
 |---|---|---|---|---|---|

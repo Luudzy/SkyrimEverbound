@@ -204,8 +204,7 @@ public:
         acMessage.Serialize(writer);
 
         PacketView packet(reinterpret_cast<char*>(buffer.GetWriteData()), writer.Size());
-        Client::Send(&packet, aFlags);
-        return true;
+        return Client::Send(&packet, aFlags);
     }
 
     static constexpr size_t kProfileTraceCapacity = 4096;

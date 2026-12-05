@@ -87,8 +87,7 @@ bool TransportService::Send(const ClientMessage& acMessage, const TiltedPhoques:
         if (buffer.IsComplete())
         {
             TiltedPhoques::PacketView packet(reinterpret_cast<char*>(buffer.GetData()), static_cast<uint32_t>(buffer.Size()));
-            Client::Send(&packet, aPacketFlags);
-            return true;
+            return Client::Send(&packet, aPacketFlags);
         }
     }
 
@@ -101,8 +100,7 @@ bool TransportService::Send(const ClientMessage& acMessage, const TiltedPhoques:
     }
 
     TiltedPhoques::PacketView packet(reinterpret_cast<char*>(buffer.GetData()), static_cast<uint32_t>(buffer.Size()));
-    Client::Send(&packet, aPacketFlags);
-    return true;
+    return Client::Send(&packet, aPacketFlags);
 }
 
 void TransportService::OnConsume(const void* apData, uint32_t aSize)
@@ -194,7 +192,11 @@ void TransportService::OnConnected()
             request.PlayerTime.Day = pGameTime->GameDay->f;
     }
 
-    Send(request);
+    if (!Send(request))
+    {
+        spdlog::error("The transport could not accept the authentication request");
+        Close();
+    }
 }
 
 void TransportService::OnDisconnected(EDisconnectReason aReason)

@@ -750,8 +750,7 @@ bool GameServer::Send(const ConnectionId_t aConnectionId, const ServerMessage& a
     if (!cSize)
         return false;
     TiltedPhoques::PacketView packet(reinterpret_cast<char*>(sendBuffer.Get().GetData()), *cSize);
-    Server::Send(aConnectionId, &packet, aPacketFlags);
-    return true;
+    return Server::Send(aConnectionId, &packet, aPacketFlags);
 }
 
 void GameServer::SendToLoaded(const ServerMessage& acServerMessage) const
@@ -1076,23 +1075,28 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         pPlayer->SetCapabilities(cNegotiated);
         serverResponse.Capabilities = cNegotiated;
 
-        // this event is shit, needs to be fixed, i know
         auto [canceled, reason] = m_pWorld->GetScriptService().HandlePlayerJoin(aConnectionId);
+        // The Lua callback can synchronously kick the provisional player.
+        pPlayer = m_pWorld->GetPlayerManager().GetByConnectionId(aConnectionId);
+        if (!pPlayer)
+            return;
+
+        const auto cancelJoin = [this, pPlayer, aConnectionId]
+        {
+            // Kick disconnects synchronously. Remove the unpublished player before
+            // OnDisconnection can emit a gameplay leave or free it.
+            m_pWorld->GetPlayerManager().Remove(pPlayer);
+            Kick(aConnectionId);
+        };
+
         if (canceled)
         {
             spdlog::info("New player {:x} has a been rejected because \"{}\".", aConnectionId, reason.c_str());
-            // AUD-NET-04: Kick disconnects synchronously and OnDisconnection removes (frees) the player and fans out a
-            // leave for it. Remove the never-joined player first: no use-after-free and no phantom NotifyPlayerLeft.
-            m_pWorld->GetPlayerManager().Remove(pPlayer);
-            Kick(aConnectionId);
+            cancelJoin();
             return;
         }
 
         serverResponse.PlayerId = pPlayer->GetId();
-
-        auto modList = ModDiagnostics::FormatModEntriesPreview(acRequest->UserMods.ModList, 64);
-        spdlog::info("New player '{}' [{:x}] connected with {} mods\n\t: {}", pPlayer->GetUsername().c_str(), aConnectionId, acRequest->UserMods.ModList.size(), modList.c_str());
-        spdlog::info("Player [{:x}] protocol {} capabilities {:#x} negotiated {:#x} (0 = legacy client, no negotiation)", aConnectionId, acRequest->ProtocolVersion, acRequest->Capabilities, cNegotiated);
 
         if (!IsMoPoActive())
         {
@@ -1118,7 +1122,12 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         serverResponse.Settings = GetSettings();
 
         serverResponse.Type = AuthenticationResponse::ResponseType::kAccepted;
-        Send(aConnectionId, serverResponse);
+        if (!Send(aConnectionId, serverResponse))
+        {
+            spdlog::warn("Could not send the authentication response to connection {:x}", aConnectionId);
+            cancelJoin();
+            return;
+        }
 
         // Send the existing cache in bounded, contiguous chunks (AUD-MEM-02). The cursor only advances past chunks that
         // were handed to the transport. Relayed messages carry cached ids regardless of the recipient, so a player that
@@ -1131,9 +1140,7 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         {
             spdlog::error("Could not send the string cache to connection {:x} ({} of {} entries), disconnecting it", aConnectionId,
                           cStringCacheId, stringCache.Size());
-            // Same never-joined rule as a script-canceled join (AUD-NET-04, EVB-REV-MEMO2-02 N4).
-            m_pWorld->GetPlayerManager().Remove(pPlayer);
-            Kick(aConnectionId);
+            cancelJoin();
             return;
         }
 
@@ -1154,9 +1161,17 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
 
             spdlog::debug("[GameServer] New notify player {:x} {}", notify.PlayerId, notify.Username.c_str());
 
-            Send(pPlayer->GetConnectionId(), notify);
+            if (!Send(aConnectionId, notify))
+            {
+                spdlog::warn("Could not send the initial player roster to connection {:x}", aConnectionId);
+                cancelJoin();
+                return;
+            }
         }
 
+        auto modList = ModDiagnostics::FormatModEntriesPreview(acRequest->UserMods.ModList, 64);
+        spdlog::info("New player '{}' [{:x}] connected with {} mods\n\t: {}", pPlayer->GetUsername().c_str(), aConnectionId, acRequest->UserMods.ModList.size(), modList.c_str());
+        spdlog::info("Player [{:x}] protocol {} capabilities {:#x} negotiated {:#x} (0 = legacy client, no negotiation)", aConnectionId, acRequest->ProtocolVersion, acRequest->Capabilities, cNegotiated);
         m_pWorld->GetDispatcher().trigger(PlayerJoinEvent(pPlayer, acRequest->WorldSpaceId, acRequest->CellId, acRequest->PlayerTime));
     }
     else
