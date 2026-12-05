@@ -44,7 +44,14 @@ DiscordService::~DiscordService() = default;
 void DiscordService::OnUserUpdate(void* userp)
 {
     auto* pDiscord = static_cast<DiscordService*>(userp);
-    pDiscord->m_pUserMgr->get_current_user(pDiscord->m_pUserMgr, &pDiscord->m_userData);
+    auto* pUserManager = pDiscord->m_pUserMgr;
+    if (!pUserManager)
+        return;
+
+    // The game thread may authenticate while the SDK is filling this result.
+    DiscordUser user{};
+    if (pUserManager->get_current_user(pUserManager, &user) == DiscordResult_Ok)
+        pDiscord->m_userId.store(static_cast<uint64_t>(user.id), std::memory_order_relaxed);
 }
 
 void DiscordService::OnLocationChangeEvent() noexcept

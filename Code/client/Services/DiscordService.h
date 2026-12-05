@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <discord.h>
 
 class DiscordService final : public entt::registry
@@ -13,7 +15,7 @@ public:
     // noop currently
     void Update();
 
-    inline auto& GetUser() const noexcept { return m_userData; }
+    uint64_t GetUserId() const noexcept { return m_userId.load(std::memory_order_relaxed); }
 
     // update the presence state
     // then request an update
@@ -38,7 +40,7 @@ private:
     IDiscordApplicationManager* m_pAppMgr = nullptr;
     IDiscordOverlayManager* m_pOverlayMgr = nullptr;
 
-    DiscordUser m_userData{};
+    std::atomic<uint64_t> m_userId{0};
     DiscordActivity m_ActivityState{};
 
     uint32_t m_lastLocationId = 0;
