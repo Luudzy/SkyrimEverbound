@@ -10,11 +10,89 @@
 #include <base/threading/ThreadUtils.h>
 #include <Events/LocationChangeEvent.h>
 
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <utility>
+
 #define DISCORD_OVERLAY_ENABLE 0
+
+struct DiscordService::Runtime
+{
+    void PublishActivity(const DiscordActivity& acActivity)
+    {
+        const std::lock_guard lock(ActivityMutex);
+        PendingActivity = acActivity;
+    }
+
+    void Pump()
+    {
+        Base::SetCurrentThreadName("DiscordCallbacks");
+        while (!StopRequested.load(std::memory_order_relaxed))
+        {
+            EDiscordResult result;
+            {
+                const std::lock_guard lock(SdkMutex);
+                std::optional<DiscordActivity> activity;
+                {
+                    const std::lock_guard activityLock(ActivityMutex);
+                    activity = std::exchange(PendingActivity, std::nullopt);
+                }
+
+                if (activity)
+                {
+                    PublishedActivity = *activity;
+                    Activity->update_activity(Activity, &PublishedActivity, nullptr,
+                        [](void*, EDiscordResult aResult)
+                        {
+                            if (aResult != DiscordResult_Ok)
+                                spdlog::error("Failed to update discord presence ({})", static_cast<int>(aResult));
+                        });
+                }
+                result = Core->run_callbacks(Core);
+            }
+            if (result != DiscordResult_Ok)
+                break;
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+
+        Active.store(false, std::memory_order_relaxed);
+        const std::lock_guard lock(SdkMutex);
+        OverlayEnabled = false;
+        User = nullptr;
+        Activity = nullptr;
+        Overlay = nullptr;
+        Core->destroy(Core);
+        Core = nullptr;
+        FreeLibrary(Module);
+        Module = nullptr;
+    }
+
+    std::atomic<bool> Active{false};
+    std::atomic<bool> StopRequested{false};
+    std::atomic<uint64_t> UserId{0};
+
+    std::mutex ActivityMutex;
+    std::optional<DiscordActivity> PendingActivity;
+
+    // Protect the optional render-thread overlay calls while pumping the SDK.
+    std::mutex SdkMutex;
+    bool OverlayEnabled = false;
+    HMODULE Module = nullptr;
+    DiscordActivity PublishedActivity{};
+    IDiscordCore* Core = nullptr;
+    IDiscordUserManager* User = nullptr;
+    IDiscordActivityManager* Activity = nullptr;
+    IDiscordOverlayManager* Overlay = nullptr;
+};
 
 IDiscordUserEvents DiscordService::s_mUserEvents = {DiscordService::OnUserUpdate};
 
 DiscordService::DiscordService(entt::dispatcher& aDispatcher)
+    : m_runtime(std::make_shared<Runtime>())
 {
     // initialize persistant rich presence data
     m_ActivityState.instance = false;
@@ -27,31 +105,53 @@ DiscordService::DiscordService(entt::dispatcher& aDispatcher)
 
 #if DISCORD_OVERLAY_ENABLE
     auto& d3d11 = TiltedPhoques::D3D11Hook::Get();
-    d3d11.OnCreate.Connect([&](IDXGISwapChain* pSwapchain) { InitOverlay(pSwapchain); });
-    d3d11.OnPresent.Connect(
-        [&](IDXGISwapChain*)
+    const std::weak_ptr<Runtime> weakRuntime = m_runtime;
+    d3d11.OnCreate.Connect([weakRuntime](IDXGISwapChain*)
+    {
+        if (const auto runtime = weakRuntime.lock())
         {
-            if (m_bOverlayEnabled)
+            const std::lock_guard lock(runtime->SdkMutex);
+            if (runtime->Overlay)
             {
-                m_pOverlayMgr->on_present(m_pOverlayMgr);
+                runtime->Overlay->is_enabled(runtime->Overlay, &runtime->OverlayEnabled);
+                runtime->Overlay->set_locked(runtime->Overlay, false, nullptr, nullptr);
             }
-        });
+        }
+    });
+    d3d11.OnPresent.Connect([weakRuntime](IDXGISwapChain*)
+    {
+        if (const auto runtime = weakRuntime.lock())
+        {
+            const std::lock_guard lock(runtime->SdkMutex);
+            if (runtime->Overlay && runtime->OverlayEnabled)
+                runtime->Overlay->on_present(runtime->Overlay);
+        }
+    });
 #endif
 }
 
-DiscordService::~DiscordService() = default;
+DiscordService::~DiscordService()
+{
+    // The callback loop owns its state and can unwind without entering a destroyed service.
+    m_runtime->StopRequested.store(true, std::memory_order_relaxed);
+}
+
+uint64_t DiscordService::GetUserId() const noexcept
+{
+    return m_runtime->UserId.load(std::memory_order_relaxed);
+}
 
 void DiscordService::OnUserUpdate(void* userp)
 {
-    auto* pDiscord = static_cast<DiscordService*>(userp);
-    auto* pUserManager = pDiscord->m_pUserMgr;
+    auto* pRuntime = static_cast<Runtime*>(userp);
+    auto* pUserManager = pRuntime->User;
     if (!pUserManager)
         return;
 
     // The game thread may authenticate while the SDK is filling this result.
     DiscordUser user{};
     if (pUserManager->get_current_user(pUserManager, &user) == DiscordResult_Ok)
-        pDiscord->m_userId.store(static_cast<uint64_t>(user.id), std::memory_order_relaxed);
+        pRuntime->UserId.store(static_cast<uint64_t>(user.id), std::memory_order_relaxed);
 }
 
 void DiscordService::OnLocationChangeEvent() noexcept
@@ -88,30 +188,13 @@ void DiscordService::OnLocationChangeEvent() noexcept
 
 void DiscordService::UpdatePresence(bool newTimeStamp)
 {
-    if (m_pActivity)
-    {
-        if (newTimeStamp)
-            m_ActivityState.timestamps.start = time(nullptr);
+    if (!m_runtime->Active.load(std::memory_order_relaxed))
+        return;
 
-        m_pActivity->update_activity(
-            m_pActivity, &m_ActivityState, nullptr,
-            [](void*, EDiscordResult result)
-            {
-                if (result != EDiscordResult::DiscordResult_Ok)
-                {
-                    spdlog::error("Failed to update discord presence ({})", static_cast<int>(result));
-                }
-            });
-    }
-}
+    if (newTimeStamp)
+        m_ActivityState.timestamps.start = time(nullptr);
 
-void DiscordService::InitOverlay(IDXGISwapChain* pSwapchain)
-{
-    m_pOverlayMgr->is_enabled(m_pOverlayMgr, &m_bOverlayEnabled);
-
-    // attempt to unlock it
-    m_pOverlayMgr->set_locked(m_pOverlayMgr, false, nullptr, nullptr);
-    // spdlog::info("Enabled discord overlay! ({})", static_cast<int>(result));
+    m_runtime->PublishActivity(m_ActivityState);
 }
 
 void DiscordService::WndProcHandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -120,13 +203,14 @@ void DiscordService::WndProcHandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     // to quit in a timely manner
     if (msg == WM_QUIT)
     {
-        m_stopRequested.store(true, std::memory_order_relaxed);
-        m_bOverlayEnabled = false;
+        m_runtime->StopRequested.store(true, std::memory_order_relaxed);
         return;
     }
 
 #if DISCORD_OVERLAY_ENABLE
-    if (!m_bOverlayEnabled)
+    const std::lock_guard lock(m_runtime->SdkMutex);
+    const auto* cpOverlay = m_runtime->Overlay;
+    if (!m_runtime->OverlayEnabled || !cpOverlay)
         return;
 
     switch (msg)
@@ -139,7 +223,7 @@ void DiscordService::WndProcHandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         bool down = ((msg == WM_KEYDOWN) || (msg == WM_SYSKEYDOWN));
         if (down && wParam == VK_F6)
         {
-            m_pOverlayMgr->set_locked(m_pOverlayMgr, false, nullptr, [](void*, EDiscordResult result) { spdlog::info("unlocking discord overlay ({})", static_cast<int>(result)); });
+            m_runtime->Overlay->set_locked(m_runtime->Overlay, false, nullptr, [](void*, EDiscordResult result) { spdlog::info("unlocking discord overlay ({})", static_cast<int>(result)); });
         }
 
         /*  if (wParam < 256)
@@ -175,7 +259,7 @@ bool DiscordService::Init()
     params.client_id = 739600151277994076; //"Skyrim Together"
 
     params.flags = DiscordCreateFlags_NoRequireDiscord;
-    params.event_data = this; // this is our userpointer
+    params.event_data = m_runtime.get();
     params.user_events = &s_mUserEvents;
     IDiscordCore* pCore = nullptr;
     const auto cResult = f_pDiscordCreate(DISCORD_VERSION, &params, &pCore);
@@ -188,7 +272,7 @@ bool DiscordService::Init()
     }
 
 #if 0
-    pCore->set_log_hook(pCore, EDiscordLogLevel::DiscordLogLevel_Debug, this,
+    pCore->set_log_hook(pCore, EDiscordLogLevel::DiscordLogLevel_Debug, m_runtime.get(),
         [](void *, EDiscordLogLevel, const char *msg) { std::printf("NEW DISCORD MSG : %s\n", msg);
                           });
 #endif
@@ -205,34 +289,21 @@ bool DiscordService::Init()
         return false;
     }
 
-    m_pCore = pCore;
-    m_pUserMgr = pUserMgr;
-    m_pActivity = pActivity;
-    m_pAppMgr = pAppMgr;
-    m_pOverlayMgr = pOverlayMgr;
+    {
+        const std::lock_guard lock(m_runtime->SdkMutex);
+        m_runtime->Module = pHandle;
+        m_runtime->Core = pCore;
+        m_runtime->User = pUserMgr;
+        m_runtime->Activity = pActivity;
+        m_runtime->Overlay = pOverlayMgr;
+    }
 
-    // set initial presence state
     m_ActivityState.application_id = params.client_id;
+    m_runtime->Active.store(true, std::memory_order_relaxed);
     UpdatePresence(true);
 
-    // TODO (Force): i want to move this away from its own thread
-    // this is done because discord needs to be ticked before world
-    static std::thread updateThread(
-        [&]()
-        {
-            Base::SetCurrentThreadName("DiscordCallbacks");
-
-            while (!m_stopRequested.load(std::memory_order_relaxed))
-            {
-                const auto runResult = m_pCore->run_callbacks(m_pCore);
-                if (runResult != DiscordResult_Ok)
-                    break;
-
-                // update at "60" fps
-                std::this_thread::sleep_for(std::chrono::milliseconds(16));
-            }
-        });
-    updateThread.detach();
+    // Keep the early callback cadence without accessing the SDK from the game update.
+    std::thread([runtime = m_runtime]() { runtime->Pump(); }).detach();
 
     return true;
 }
