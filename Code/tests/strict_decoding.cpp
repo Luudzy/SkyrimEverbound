@@ -11,12 +11,15 @@
 #include <glm/vec3.hpp>
 
 #include <catch2/catch.hpp>
+#include <type_traits>
 
 #include <Messages/ActivateRequest.h>
 #include <Messages/AssignCharacterRequest.h>
 #include <Messages/ClientMessageFactory.h>
 #include <Messages/DrawWeaponRequest.h>
+#include <Messages/InventoryCorrectionApplied.h>
 #include <Messages/NotifyEquipmentChanges.h>
+#include <Messages/NotifyInventorySnapshot.h>
 #include <Messages/RequestActionEvents.h>
 #include <Messages/ServerMessageFactory.h>
 
@@ -148,6 +151,13 @@ namespace
 template <typename TFactory, typename TMessage> bool RoundTripsStrictly(const char* apName, size_t& aFailures)
 {
     TMessage message;
+    if constexpr (std::is_same_v<TMessage, InventoryCorrectionApplied>)
+        message.OperationId = 1;
+    if constexpr (std::is_same_v<TMessage, NotifyCausalInventoryCorrection>)
+    {
+        message.AckOperationId = 1;
+        message.Revision = 1;
+    }
     Buffer buffer(16384);
     Buffer::Writer writer(&buffer);
     message.Serialize(writer);

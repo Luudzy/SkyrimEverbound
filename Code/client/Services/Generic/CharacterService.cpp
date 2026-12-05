@@ -1184,6 +1184,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
                         aRemote.EquipmentRecoveryCookie = 0;
                         aRemote.EquipmentRecoveryAttempts = 0;
                         aRemote.EquipmentRecoveryDeadline = {};
+                        aRemote.InventoryBinding = InventoryBindingState{};
                     }
                     aRemote.OwnershipEpoch = acMessage.OwnershipEpoch;
                 });
@@ -1268,6 +1269,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
                 aRemote.EquipmentRecoveryCookie = 0;
                 aRemote.EquipmentRecoveryAttempts = 0;
                 aRemote.EquipmentRecoveryDeadline = {};
+                aRemote.InventoryBinding = InventoryBindingState{};
             }
             aRemote.OwnershipEpoch = acMessage.OwnershipEpoch;
         });

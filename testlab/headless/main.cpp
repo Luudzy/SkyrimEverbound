@@ -31,6 +31,7 @@
 #include <Messages/NotifyInventoryChanges.h>
 #include <Messages/RequestInventorySnapshot.h>
 #include <Messages/NotifyInventorySnapshot.h>
+#include <Messages/InventoryCorrectionApplied.h>
 #include <Messages/NotifyOwnershipTransfer.h>
 #include <Messages/RequestInventoryChanges.h>
 #include <Messages/NotifyInventoryChanges.h>
@@ -305,6 +306,8 @@ public:
             req.ProtocolVersion = 0;
             req.Capabilities = 0;
         }
+        if (m_mode != "inv-origin-burst" && m_mode != "inv-origin-converge" && m_mode != "valid")
+            req.Capabilities &= ~kCapCausalInventoryCorrection;
         req.WorldSpaceId = GameId{0, 0x3C}; // Tamriel
         req.CellId = GameId{0, 0x9644};
         if (m_mode.rfind("health-far:", 0) == 0)
@@ -1929,6 +1932,9 @@ public:
                     const auto& first = m_assignResponses.front();
                     SendInvDelta(first.serverId, first.ownershipEpoch, -9, 891);
                     SendInvDelta(pResp->ServerId, pResp->OwnershipEpoch, -9, 892);
+                    // Same target and unchanged revision must still acknowledge the later clamp.
+                    SendInvDelta(pResp->ServerId, pResp->OwnershipEpoch, -1, 893);
+                    SendInvDelta(first.serverId, first.ownershipEpoch, 17, 891); // duplicate cannot add stock
                     for (const uint32_t cookie : {793u, 794u})
                     {
                         auto request = MakeNpcAssignRequest(cookie, 0x55030u + cookie - 793u, 0x6789u);
@@ -2100,12 +2106,49 @@ public:
             return;
         }
 
-        if (opcode == kNotifyInventorySnapshot && m_mode == "inv-origin-burst")
+        if (opcode == kNotifyCausalInventoryCorrection &&
+            (m_mode == "inv-origin-burst" || m_mode == "inv-origin-converge"))
         {
-            const auto pSnap = CastUnique<NotifyInventorySnapshot>(std::move(pMessage));
-            std::cout << "[client] INV_BURST_SNAPSHOT: Cookie=" << pSnap->Cookie
-                      << " ServerId=" << pSnap->ServerId << " Epoch=" << pSnap->OwnershipEpoch
-                      << " Gold=" << SumGold(pSnap->CurrentInventory) << '\n' << std::flush;
+            const auto pSnap = CastUnique<NotifyCausalInventoryCorrection>(std::move(pMessage));
+            const int32_t cGold = SumGold(pSnap->CurrentInventory);
+            const uint64_t cAck = pSnap->AckOperationId;
+            InventoryCorrectionApplied receipt;
+            receipt.ServerId = pSnap->ServerId;
+            receipt.OwnershipEpoch = pSnap->OwnershipEpoch;
+            receipt.OperationId = cAck;
+            if (m_mode == "inv-origin-burst")
+            {
+                std::cout << "[client] INV_BURST_SNAPSHOT: Ack=" << cAck
+                          << " ServerId=" << pSnap->ServerId << " Epoch=" << pSnap->OwnershipEpoch
+                          << " Gold=" << cGold << '\n' << std::flush;
+                SendMsg(receipt);
+                return;
+            }
+
+            std::cout << "[client] INV_ORIGIN_CAUSAL: Ack=" << cAck << " Rev=" << pSnap->Revision
+                      << " Gold=" << cGold << '\n' << std::flush;
+            ++m_originSnapshotsReceived;
+            if (cAck == 891 && m_originConvergeStage == 1)
+            {
+                SendMsg(receipt);
+                m_originConvergeStage = 2;
+                m_actionTime = std::chrono::steady_clock::now();
+            }
+            else if (cAck == 892 && m_originConvergeStage == 3)
+            {
+                // This snapshot was already on the wire when a later local edit occurred.
+                // Leave the old correction unconfirmed and send an ordinary, unclamped addition.
+                m_originConvergeStage = 6;
+                SendInvDelta(pSnap->ServerId, pSnap->OwnershipEpoch, 4, 893);
+                SendInvDelta(pSnap->ServerId, pSnap->OwnershipEpoch, 4, 893);
+                SendMsg(receipt); // stale receipt races the newer operation and must not clear it
+            }
+            else if (cAck == 893 && m_originConvergeStage == 6)
+            {
+                SendMsg(receipt);
+                m_originConvergeStage = 4;
+                m_actionTime = std::chrono::steady_clock::now();
+            }
             return;
         }
 
@@ -2130,21 +2173,10 @@ public:
             std::cout << "[client] INV_ORIGIN_SNAPSHOT: Cookie=" << pSnap->Cookie
                       << " Rev=" << pSnap->Revision
                       << " Gold=" << SumGold(pSnap->CurrentInventory) << '\n' << std::flush;
-            ++m_originSnapshotsReceived;
-            if (pSnap->Cookie == 0 && m_originConvergeStage == 1)
-            {
-                m_originConvergeStage = 2;
-                m_actionTime = std::chrono::steady_clock::now();
-            }
-            else if (pSnap->Cookie == 0 && m_originConvergeStage == 3)
-            {
-                m_originConvergeStage = 4;
-                m_actionTime = std::chrono::steady_clock::now();
-            }
-            else if (pSnap->Cookie == 901 && m_originConvergeStage == 5)
+            if (pSnap->Cookie == 901 && m_originConvergeStage == 5)
             {
                 m_invOracleDone = true;
-                m_invOraclePassed = (m_originSnapshotsReceived == 3 && SumGold(pSnap->CurrentInventory) == 0);
+                m_invOraclePassed = (m_originSnapshotsReceived == 3 && SumGold(pSnap->CurrentInventory) == 4);
             }
             return;
         }

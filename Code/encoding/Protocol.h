@@ -7,7 +7,8 @@
 // know what the other side speaks. A legacy peer that does not send them decodes as ProtocolVersion 0, Capabilities 0.
 // v3 (STAB-032): ownership epochs on DrawWeaponRequest and RequestActionEvents (optional trailing fields).
 // v4: ownership epochs on movement snapshots in both directions (optional trailing fields).
-inline constexpr uint32_t kProtocolVersion = 4;
+// v5: causal inventory corrections and application receipts.
+inline constexpr uint32_t kProtocolVersion = 5;
 
 // Capability bits. A sender may use a feature only if the peer advertised the bit (ADR-0012 phase (c) rule).
 inline constexpr uint64_t kCapServerShutdownNotice = 1ull << 0; // peer understands NotifyServerShutdown
@@ -17,5 +18,7 @@ inline constexpr uint64_t kCapInventorySnapshotRecovery = 1ull << 2; // bounded 
 
 // What this build supports. The effective set for a session is the intersection of both peers.
 inline constexpr uint64_t kCapMovementOwnershipEpoch = 1ull << 3;
+inline constexpr uint64_t kCapCausalInventoryCorrection = 1ull << 4;
 inline constexpr uint64_t kProtocolCapabilities =
-    kCapServerShutdownNotice | kCapOwnershipEpochEvents | kCapInventorySnapshotRecovery | kCapMovementOwnershipEpoch;
+    kCapServerShutdownNotice | kCapOwnershipEpochEvents | kCapInventorySnapshotRecovery | kCapMovementOwnershipEpoch |
+    kCapCausalInventoryCorrection;

@@ -14,7 +14,7 @@
 #include <Combat/CombatController.h>
 
 #include <Events/HealthChangeEvent.h>
-#include <Events/InventoryChangeEvent.h>
+#include <Services/InventoryMutation.h>
 #include <Events/MountEvent.h>
 #include <Events/DialogueEvent.h>
 #include <Games/Misc/MenuTopicManager.h>
@@ -60,18 +60,24 @@
 
 namespace
 {
-void QueueActorInventoryChange(Actor* apActor, InventoryChangeEvent aEvent, TESObjectREFR* apTransferReference = nullptr)
+void QueueActorInventoryChange(InventoryMutation::Tracker::Capture& aCapture, Actor* apActor, InventoryChangeEvent aEvent, TESObjectREFR* apTransferReference = nullptr)
 {
+    auto& runner = World::Get().GetRunner();
+    const uint64_t cSession = runner.CaptureSession();
     auto ownershipToken = Utils::GetLocalOwnershipToken(apActor->formID);
     if (!ownershipToken && apTransferReference == PlayerCharacter::Get())
         ownershipToken = Utils::GetRemoteOwnershipToken(apActor->formID);
 
     if (!ownershipToken)
+    {
+        // Not captured, but the native edit must still not overlap an inventory replacement of this actor.
+        InventoryMutation::g_tracker.AwaitFence(aCapture, apActor->formID);
         return;
+    }
 
     aEvent.ServerId = ownershipToken->ServerId;
     aEvent.OwnershipEpoch = ownershipToken->OwnershipEpoch;
-    World::Get().GetRunner().Trigger(std::move(aEvent));
+    InventoryMutation::Queue(aCapture, runner, cSession, std::move(aEvent));
 }
 }
 
@@ -1174,6 +1180,7 @@ void* TP_MAKE_THISCALL(HookRegenAttributes, Actor, int aId, float aRegenValue)
 
 void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner)
 {
+    InventoryMutation::Tracker::Capture capture;
     if (!ScopedInventoryOverride::IsOverriden())
     {
         auto& modSystem = World::Get().GetModSystem();
@@ -1185,7 +1192,7 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, Extra
         if (apExtraData)
             apThis->GetItemFromExtraData(item, apExtraData);
 
-        QueueActorInventoryChange(apThis, InventoryChangeEvent(apThis->formID, std::move(item)), apOldOwner);
+        QueueActorInventoryChange(capture, apThis, InventoryChangeEvent(apThis->formID, std::move(item)), apOldOwner);
     }
 
     TiltedPhoques::ThisCall(RealAddInventoryItem, apThis, apItem, apExtraData, aCount, apOldOwner);
@@ -1193,6 +1200,7 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, Extra
 
 void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t aCount, bool aUnk1, float aUnk2)
 {
+    InventoryMutation::Tracker::Capture capture;
     if (!ScopedInventoryOverride::IsOverriden())
     {
         auto& modSystem = World::Get().GetModSystem();
@@ -1208,7 +1216,7 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
         // The inventory change event should always be sent to the server, otherwise the server inventory won't be updated.
         bool shouldUpdateClients = apObject->IsTemporary() && !ScopedActivateOverride::IsOverriden();
 
-        QueueActorInventoryChange(apThis, InventoryChangeEvent(apThis->formID, std::move(item), false, shouldUpdateClients));
+        QueueActorInventoryChange(capture, apThis, InventoryChangeEvent(apThis->formID, std::move(item), false, shouldUpdateClients));
     }
 
     return TiltedPhoques::ThisCall(RealPickUpObject, apThis, apObject, aCount, aUnk1, aUnk2);
@@ -1221,6 +1229,7 @@ void Actor::PickUpObject(TESObjectREFR* apObject, int32_t aCount, bool aUnk1, fl
 
 void* TP_MAKE_THISCALL(HookDropObject, Actor, void* apResult, TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation)
 {
+    InventoryMutation::Tracker::Capture capture;
     if (!ScopedInventoryOverride::IsOverriden())
     {
         auto& modSystem = World::Get().GetModSystem();
@@ -1232,7 +1241,7 @@ void* TP_MAKE_THISCALL(HookDropObject, Actor, void* apResult, TESBoundObject* ap
         if (apExtraData)
             apThis->GetItemFromExtraData(item, apExtraData);
 
-        QueueActorInventoryChange(apThis, InventoryChangeEvent(apThis->formID, std::move(item), true));
+        QueueActorInventoryChange(capture, apThis, InventoryChangeEvent(apThis->formID, std::move(item), true));
     }
 
     ScopedInventoryOverride _;

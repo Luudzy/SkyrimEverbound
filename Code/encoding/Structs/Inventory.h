@@ -81,6 +81,16 @@ struct Inventory
     bool operator==(const Inventory& acRhs) const noexcept;
     bool operator!=(const Inventory& acRhs) const noexcept;
     [[nodiscard]] bool MatchesSnapshot(const Inventory& acSnapshot) const noexcept;
+    // Native replacement of an inventory that holds quest stacks (TESObjectREFR::SetInventoryRetainingQuestItems, and
+    // Actor::SetActorInventory for non-player actors) keeps every quest stack of acBefore, removes every other stack
+    // and skips every snapshot stack whose base has a quest stack in acBefore. It also cannot recreate quest-alias flags.
+    //
+    // CanReproduceSnapshot: false when acSnapshot holds an ordinary stack of such a protected base; the replacement
+    // would drop it, so applying it loses items and must be declined instead.
+    // MatchesReplaceableSnapshot: compares everything except the quest stacks of protected bases, with quest flags
+    // cleared. Ordinary stacks of protected bases are compared, so their loss is never acknowledged as convergence.
+    [[nodiscard]] static bool CanReproduceSnapshot(const Inventory& acSnapshot, const Inventory& acBefore) noexcept;
+    [[nodiscard]] bool MatchesReplaceableSnapshot(const Inventory& acSnapshot, const Inventory& acBefore) const noexcept;
 
     void Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept;
     void Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
