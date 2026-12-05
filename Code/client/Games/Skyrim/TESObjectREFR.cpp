@@ -6,7 +6,7 @@
 #include <World.h>
 #include <Services/PapyrusService.h>
 #include <Events/ActivateEvent.h>
-#include <Events/InventoryChangeEvent.h>
+#include <Services/InventoryMutation.h>
 #include <Events/ScriptAnimationEvent.h>
 #include <Events/LockChangeEvent.h>
 
@@ -41,8 +41,10 @@ extern const AnimationGraphDescriptor* BehaviorVarPatch(BSAnimationGraphManager*
 
 namespace
 {
-void QueueReferenceInventoryChange(TESObjectREFR* apReference, InventoryChangeEvent aEvent, TESObjectREFR* apTransferReference)
+void QueueReferenceInventoryChange(InventoryMutation::Tracker::Capture& aCapture, TESObjectREFR* apReference, InventoryChangeEvent aEvent, TESObjectREFR* apTransferReference)
 {
+    auto& runner = World::Get().GetRunner();
+    const uint64_t cSession = runner.CaptureSession();
     if (const auto* pActor = Cast<Actor>(apReference))
     {
         Utils::ReportUpdateThreadCheck(Utils::UpdateThreadCheckSite::ActorInventory);
@@ -51,13 +53,17 @@ void QueueReferenceInventoryChange(TESObjectREFR* apReference, InventoryChangeEv
             ownershipToken = Utils::GetRemoteOwnershipToken(pActor->formID);
 
         if (!ownershipToken)
+        {
+            // Not captured, but the native edit must still not overlap an inventory replacement of this actor.
+            InventoryMutation::g_tracker.AwaitFence(aCapture, pActor->formID);
             return;
+        }
 
         aEvent.ServerId = ownershipToken->ServerId;
         aEvent.OwnershipEpoch = ownershipToken->OwnershipEpoch;
     }
 
-    World::Get().GetRunner().Trigger(std::move(aEvent));
+    InventoryMutation::Queue(aCapture, runner, cSession, std::move(aEvent));
 }
 
 // Descriptor indices are only valid for the behavior project they came from, and the same Actor can switch projects
@@ -1091,6 +1097,7 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
 
 void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner)
 {
+    InventoryMutation::Tracker::Capture capture;
     if (!ScopedInventoryOverride::IsOverriden())
     {
         auto& modSystem = World::Get().GetModSystem();
@@ -1102,7 +1109,7 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
         if (apExtraData)
             apThis->GetItemFromExtraData(item, apExtraData);
 
-        QueueReferenceInventoryChange(apThis, InventoryChangeEvent(apThis->formID, std::move(item)), apOldOwner);
+        QueueReferenceInventoryChange(capture, apThis, InventoryChangeEvent(apThis->formID, std::move(item)), apOldOwner);
     }
 
     spdlog::debug("Adding inventory item {:X} to {:X}", apItem->formID, apThis->formID);
@@ -1113,6 +1120,7 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
 BSPointerHandle<TESObjectREFR>*
 TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObjectREFR>* apResult, TESBoundObject* apItem, int32_t aCount, ITEM_REMOVE_REASON aReason, ExtraDataList* apExtraList, TESObjectREFR* apMoveToRef, const NiPoint3* apDropLoc, const NiPoint3* apRotate)
 {
+    InventoryMutation::Tracker::Capture capture;
     if (!ScopedInventoryOverride::IsOverriden())
     {
         auto& modSystem = World::Get().GetModSystem();
@@ -1128,7 +1136,7 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
 
         item.Count = -aCount;
 
-        QueueReferenceInventoryChange(apThis, InventoryChangeEvent(apThis->formID, std::move(item)), apMoveToRef);
+        QueueReferenceInventoryChange(capture, apThis, InventoryChangeEvent(apThis->formID, std::move(item)), apMoveToRef);
     }
 
     spdlog::debug("Removing inventory item {:X} from {:X}", apItem->formID, apThis->formID);

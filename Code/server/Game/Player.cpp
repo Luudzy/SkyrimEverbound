@@ -30,8 +30,12 @@ Player::Player(Player&& aRhs) noexcept
     , m_questLog{std::exchange(aRhs.m_questLog, {})}
     , m_cell{std::exchange(aRhs.m_cell, {})}
     , m_capabilities{std::exchange(aRhs.m_capabilities, 0)}
+    , m_lastInventoryOperation{std::exchange(aRhs.m_lastInventoryOperation, 0)}
+    , m_pendingInventoryCorrections{std::move(aRhs.m_pendingInventoryCorrections)}
     , m_nextInventorySnapshotRequest{std::exchange(aRhs.m_nextInventorySnapshotRequest, {})}
     , m_nextPlayerRespawn{std::exchange(aRhs.m_nextPlayerRespawn, {})}
+    , m_recentOperationOrder{std::move(aRhs.m_recentOperationOrder)}
+    , m_recentOperationSet{std::move(aRhs.m_recentOperationSet)}
 {
 }
 

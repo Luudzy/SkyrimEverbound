@@ -1,7 +1,6 @@
 #pragma once
 
 #include <Structs/Inventory.h>
-#include <ExtraData/ExtraDataList.h>
 
 /**
  * @brief Dispatched when the contents of an object or actor inventory changes locally.
@@ -34,6 +33,7 @@ struct InventoryChangeEvent
     uint32_t FormId{};
     uint32_t ServerId{};
     uint32_t OwnershipEpoch{};
+    uint64_t OperationId{};
     Inventory::Entry Item{};
     bool Drop = false;
     bool UpdateClients = true;

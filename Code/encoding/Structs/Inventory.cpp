@@ -145,6 +145,58 @@ bool Inventory::MatchesSnapshot(const Inventory& acSnapshot) const noexcept
     return std::is_permutation(lhsStacks.begin(), lhsStacks.end(), rhsStacks.begin());
 }
 
+namespace
+{
+Vector<GameId> QuestProtectedBases(const Inventory& acBefore) noexcept
+{
+    Vector<GameId> protectedBases;
+    for (const auto& entry : acBefore.Entries)
+    {
+        if (entry.IsQuestItem && entry.Count > 0 &&
+            std::find(protectedBases.begin(), protectedBases.end(), entry.BaseId) == protectedBases.end())
+            protectedBases.push_back(entry.BaseId);
+    }
+    return protectedBases;
+}
+
+bool IsProtected(const Vector<GameId>& acProtectedBases, const GameId& acBaseId) noexcept
+{
+    return std::find(acProtectedBases.begin(), acProtectedBases.end(), acBaseId) != acProtectedBases.end();
+}
+} // namespace
+
+bool Inventory::CanReproduceSnapshot(const Inventory& acSnapshot, const Inventory& acBefore) noexcept
+{
+    const auto cProtected = QuestProtectedBases(acBefore);
+    return std::none_of(acSnapshot.Entries.begin(), acSnapshot.Entries.end(), [&cProtected](const Entry& acEntry)
+    {
+        return acEntry.Count > 0 && !acEntry.IsQuestItem && IsProtected(cProtected, acEntry.BaseId);
+    });
+}
+
+bool Inventory::MatchesReplaceableSnapshot(const Inventory& acSnapshot, const Inventory& acBefore) const noexcept
+{
+    const auto cProtected = QuestProtectedBases(acBefore);
+
+    const auto replaceable = [&cProtected](const Inventory& acInventory)
+    {
+        Inventory result;
+        result.CurrentMagicEquipment = acInventory.CurrentMagicEquipment;
+        for (const auto& entry : acInventory.Entries)
+        {
+            // Quest stacks of protected bases are retained natively whatever the snapshot says.
+            if (entry.IsQuestItem && IsProtected(cProtected, entry.BaseId))
+                continue;
+            Entry copy = entry;
+            copy.IsQuestItem = false; // the replacement cannot recreate quest-alias flags
+            result.Entries.push_back(std::move(copy));
+        }
+        return result;
+    };
+
+    return replaceable(*this).MatchesSnapshot(replaceable(acSnapshot));
+}
+
 bool Inventory::Entry::operator==(const Inventory::Entry& acRhs) const noexcept
 {
     return BaseId == acRhs.BaseId && Count == acRhs.Count && IsExtraDataEquals(acRhs);

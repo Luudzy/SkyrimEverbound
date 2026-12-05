@@ -287,26 +287,23 @@ def test_player_respawn_gold_loss_sums_split_stacks_and_is_idempotent(run_dir, r
 
 @pytest.mark.server
 def test_originating_client_converges_via_bounded_snapshot_on_clamp_and_unmatched_removal(inv_server, report):
-    """When accepted quantity != requested (insufficient stock clamp or unmatched removal), server pushes
-    bounded NotifyInventorySnapshot(Cookie=0) back to the originating client; solicited RequestInventorySnapshot
-    also enforces OwnershipEpoch and returns matching Cookie."""
+    """Verify causal refresh after a later unclamped edit and epoch-checked solicited recovery."""
     r = _run_client(inv_server.port, "inv-origin-converge", timeout_ms=10000)
-    snaps = re.findall(r"INV_ORIGIN_SNAPSHOT: Cookie=(\d+) Rev=(\d+) Gold=(-?\d+)", r.stdout)
-    # 1) Clamped -9 against 5 gold -> Cookie=0, Rev=2, Gold=0
-    # 2) Unmatched -2 against 0 gold -> Cookie=0, Rev=2 (no-op revision preserved), Gold=0
-    # 3) Stale-epoch Cookie=900 rejected; valid-epoch Cookie=901 -> Cookie=901, Rev=2, Gold=0
+    causal = re.findall(r"INV_ORIGIN_CAUSAL: Ack=(\d+) Rev=(\d+) Gold=(-?\d+)", r.stdout)
+    solicited = re.findall(r"INV_ORIGIN_SNAPSHOT: Cookie=(\d+) Rev=(\d+) Gold=(-?\d+)", r.stdout)
     passed = (
         r.returncode == 0
-        and len(snaps) == 3
-        and snaps[0][0] == "0" and snaps[0][2] == "0" and int(snaps[0][1]) >= 2
-        and snaps[1][0] == "0" and snaps[1][1] == snaps[0][1] and snaps[1][2] == "0"
-        and snaps[2][0] == "901" and snaps[2][1] == snaps[0][1] and snaps[2][2] == "0"
+        and [(ack, gold) for ack, _, gold in causal] == [("891", "0"), ("892", "0"), ("893", "4")]
+        and int(causal[0][1]) >= 2
+        and causal[1][1] == causal[0][1]
+        and int(causal[2][1]) == int(causal[0][1]) + 1
+        and solicited == [("901", causal[2][1], "4")]
     )
     report.add(
         "EVB-INV-origin-converge",
         "PASS" if passed else "FAIL",
-        {"snapshots": snaps},
-        "Originating client receives bounded canonical snapshot on clamp, unmatched removal, and valid solicited recovery",
+        {"causal": causal, "solicited": solicited},
+        "No-op clamp advances ACK without changing revision, a later ordinary edit refreshes the pending correction",
     )
     assert passed, r.stdout + r.stderr
 
@@ -365,11 +362,9 @@ def test_origin_inventory_correction_survives_two_clamped_operations_in_one_budg
     first, second = [server_id for _, server_id, _ in canonical]
     assert first != second, result.stdout
 
-    pushes = re.findall(r"INV_BURST_SNAPSHOT: Cookie=(\d+) ServerId=(\d+) Epoch=(\d+) Gold=(-?\d+)", result.stdout)
-    expected = [("0", first, "1", "0"), ("0", second, "1", "0")]
+    pushes = re.findall(r"INV_BURST_SNAPSHOT: Ack=(\d+) ServerId=(\d+) Epoch=(\d+) Gold=(-?\d+)", result.stdout)
+    expected = [("891", first, "1", "0"), ("893", second, "1", "0")]
     report.add("EVB-INV-origin-burst", "PASS" if pushes == expected else "FAIL",
                {"canonical": canonical, "corrections": pushes},
                "Both clamped NPC operations must converge at the originating client")
-    if pushes == expected[:1]:
-        pytest.xfail("Shared snapshot budget drops the second correction after committing both mutations")
     assert pushes == expected, result.stdout

@@ -230,7 +230,7 @@ void* TP_MAKE_THISCALL(EquipHook, EquipManager, Actor* apActor, TESForm* apItem,
     // Furthermore, the equip action on the other clients would doubly subtract the consumables.
     // Verified 1.7.104.0 (0x14069dce0 -> 0x1406ddf80 -> 0x1406b2570): queued NPC AI weapon swaps drain directly
     // into ImmediateEquip without re-entering ID 38929, so do not drop bQueueEquip for local non-player NPCs.
-    if (pExtension && pExtension->IsLocal() && apItem && apData && !apItem->IsConsumable() && (!apData->bQueueEquip || !pExtension->IsPlayer()))
+    if (!ScopedInventoryCorrectionOverride::IsOverriden() && pExtension && pExtension->IsLocal() && apItem && apData && !apItem->IsConsumable() && (!apData->bQueueEquip || !pExtension->IsPlayer()))
     {
         EquipmentChangeEvent evt{};
         evt.ActorId = apActor->formID;
@@ -267,7 +267,7 @@ void* TP_MAKE_THISCALL(UnEquipHook, EquipManager, Actor* apActor, TESForm* apIte
             return nullptr;
     }
 
-    if (pExtension && pExtension->IsLocal() && apItem && apData && !ScopedUnequipOverride::IsOverriden() && (!apData->bQueueEquip || !pExtension->IsPlayer()))
+    if (!ScopedInventoryCorrectionOverride::IsOverriden() && pExtension && pExtension->IsLocal() && apItem && apData && !ScopedUnequipOverride::IsOverriden() && (!apData->bQueueEquip || !pExtension->IsPlayer()))
     {
         EquipmentChangeEvent evt{};
         evt.ActorId = apActor->formID;
@@ -295,7 +295,7 @@ void* TP_MAKE_THISCALL(EquipSpellHook, EquipManager, Actor* apActor, TESForm* ap
     if (pExtension && pExtension->IsRemote() && !ScopedEquipOverride::IsOverriden())
         return nullptr;
 
-    if (pExtension && pExtension->IsLocal() && apSpell && apData && !apData->bQueueEquip)
+    if (!ScopedInventoryCorrectionOverride::IsOverriden() && pExtension && pExtension->IsLocal() && apSpell && apData && !apData->bQueueEquip)
     {
         EquipmentChangeEvent evt{};
         evt.ActorId = apActor->formID;
@@ -320,7 +320,7 @@ void* TP_MAKE_THISCALL(UnEquipSpellHook, EquipManager, Actor* apActor, TESForm* 
     if (pExtension && pExtension->IsRemote() && !ScopedEquipOverride::IsOverriden())
         return nullptr;
 
-    if (pExtension && pExtension->IsLocal() && apSpell && apData && !ScopedUnequipOverride::IsOverriden() && !apData->bQueueEquip)
+    if (!ScopedInventoryCorrectionOverride::IsOverriden() && pExtension && pExtension->IsLocal() && apSpell && apData && !ScopedUnequipOverride::IsOverriden() && !apData->bQueueEquip)
     {
         EquipmentChangeEvent evt{};
         evt.ActorId = apActor->formID;

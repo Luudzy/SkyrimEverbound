@@ -3,6 +3,8 @@
 #include <chrono>
 #include <deque>
 #include <unordered_set>
+#include <InventoryCausalOrder.h>
+#include <Protocol.h>
 
 struct ServerMessage;
 struct Player
@@ -52,6 +54,15 @@ struct Player
     // 0 means "no key" and is always accepted. Bounded: the oldest id is forgotten after kOperationWindow entries.
     [[nodiscard]] bool RegisterOperation(uint64_t aOperationId) noexcept
     {
+        if ((m_capabilities & kCapCausalInventoryCorrection) != 0)
+        {
+            // Causal requests are admitted in order on the reliable channel. Keep the high-water mark
+            // for the connection lifetime so an old retry cannot mutate again after window eviction.
+            if (aOperationId <= m_lastInventoryOperation)
+                return false;
+            m_lastInventoryOperation = aOperationId;
+            return true;
+        }
         if (aOperationId == 0)
             return true;
         if (!m_recentOperationSet.insert(aOperationId).second)
@@ -66,6 +77,7 @@ struct Player
     }
 
     [[nodiscard]] bool TryConsumeInventorySnapshotBudget() noexcept;
+    InventoryCausalOrder::PendingCorrections& GetPendingInventoryCorrections() noexcept { return m_pendingInventoryCorrections; }
     [[nodiscard]] bool TryConsumePlayerRespawnCooldown() noexcept;
 
     // Returns true when the message was serialized within the send limit and handed to the transport.
@@ -86,6 +98,8 @@ private:
     uint32_t m_stringCacheId{0};
     uint16_t m_level{0};
     uint64_t m_capabilities{0};
+    uint64_t m_lastInventoryOperation{};
+    InventoryCausalOrder::PendingCorrections m_pendingInventoryCorrections;
     std::chrono::steady_clock::time_point m_nextInventorySnapshotRequest{};
     std::chrono::steady_clock::time_point m_nextPlayerRespawn{};
     static constexpr size_t kOperationWindow = 1024;

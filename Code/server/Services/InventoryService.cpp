@@ -9,6 +9,8 @@
 #include <Messages/NotifyInventoryChanges.h>
 #include <Messages/RequestInventorySnapshot.h>
 #include <Messages/NotifyInventorySnapshot.h>
+#include <Messages/InventoryCorrectionApplied.h>
+#include <Events/UpdateEvent.h>
 #include <Protocol.h>
 #include <Messages/RequestEquipmentChanges.h>
 #include <Messages/NotifyEquipmentChanges.h>
@@ -24,12 +26,8 @@ namespace
 Console::Setting bEnableItemDrops{"Gameplay:bEnableItemDrops", "(Experimental) Syncs dropped items by players", false};
 
 bool TrySendBoundedInventorySnapshot(
-    Player* apPlayer, const uint32_t aServerId, const uint32_t aOwnershipEpoch, const uint32_t aCookie,
-    const InventoryComponent& acInventory) noexcept
+    const Player& acPlayer, NotifyInventorySnapshot& aResponse, const InventoryComponent& acInventory) noexcept
 {
-    if (!apPlayer || !(apPlayer->GetCapabilities() & kCapInventorySnapshotRecovery) || !apPlayer->TryConsumeInventorySnapshotBudget())
-        return false;
-
     // Bound the work and wire size before copying the snapshot, including nested effects.
     constexpr size_t cMaxEntries = 512;
     constexpr size_t cMaxEffects = 1024;
@@ -45,20 +43,26 @@ bool TrySendBoundedInventorySnapshot(
         remainingEffects -= entry.EnchantData.Effects.size();
     }
 
-    NotifyInventorySnapshot response;
-    response.ServerId = aServerId;
-    response.OwnershipEpoch = aOwnershipEpoch;
-    response.Cookie = aCookie;
-    response.Revision = std::max<uint64_t>(1, acInventory.GetRevision());
-    response.CurrentInventory = inventory;
-    apPlayer->Send(response);
-    return true;
+    aResponse.Revision = std::max<uint64_t>(1, acInventory.GetRevision());
+    aResponse.CurrentInventory = inventory;
+    return acPlayer.Send(aResponse);
+}
+
+void LogCorrectionDrop(const Player& acPlayer, const InventoryCausalOrder::PendingCorrections::Entry& acEntry,
+                       InventoryCausalOrder::PendingCorrections::DropReason aReason) noexcept
+{
+    const char* pReason = aReason == InventoryCausalOrder::PendingCorrections::DropReason::Expired ? "expired" : "reclaimed";
+    spdlog::warn("Inventory correction {} for player {} target {} epoch {} operation {} after {} attempts",
+                 pReason, acPlayer.GetId(), acEntry.Binding.ServerId, acEntry.Binding.Epoch, acEntry.OperationId,
+                 acEntry.Attempts);
 }
 }
 
 InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher)
     : m_world(aWorld)
 {
+    m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&InventoryService::OnUpdate>(this);
+    m_correctionAppliedConnection = aDispatcher.sink<PacketEvent<InventoryCorrectionApplied>>().connect<&InventoryService::OnCorrectionApplied>(this);
     m_inventoryChangeConnection = aDispatcher.sink<PacketEvent<RequestInventoryChanges>>().connect<&InventoryService::OnInventoryChanges>(this);
     m_equipmentChangeConnection = aDispatcher.sink<PacketEvent<RequestEquipmentChanges>>().connect<&InventoryService::OnEquipmentChanges>(this);
     m_inventorySnapshotConnection = aDispatcher.sink<PacketEvent<RequestInventorySnapshot>>().connect<&InventoryService::OnInventorySnapshotRequest>(this);
@@ -91,7 +95,81 @@ void InventoryService::OnInventorySnapshotRequest(const PacketEvent<RequestInven
         !m_world.IsInActorNarrativeScope(entity, *pPlayer))
         return;
 
-    TrySendBoundedInventorySnapshot(pPlayer, request.ServerId, request.OwnershipEpoch, request.Cookie, *pInventory);
+    if (!pPlayer->TryConsumeInventorySnapshotBudget())
+        return;
+    NotifyInventorySnapshot response;
+    response.ServerId = request.ServerId;
+    response.OwnershipEpoch = request.OwnershipEpoch;
+    response.Cookie = request.Cookie;
+    TrySendBoundedInventorySnapshot(*pPlayer, response, *pInventory);
+}
+
+void InventoryService::OnCorrectionApplied(const PacketEvent<InventoryCorrectionApplied>& acEvent) noexcept
+{
+    auto* pPlayer = acEvent.GetSender();
+    if (!pPlayer || !(pPlayer->GetCapabilities() & kCapCausalInventoryCorrection))
+        return;
+    const auto& packet = acEvent.Packet;
+    pPlayer->GetPendingInventoryCorrections().Confirm({packet.ServerId, packet.OwnershipEpoch}, packet.OperationId);
+}
+
+void InventoryService::OnUpdate(const UpdateEvent&) noexcept
+{
+    using namespace InventoryCausalOrder;
+    const auto now = PendingCorrections::Clock::now();
+    for (Player* pPlayer : m_world.GetPlayerManager())
+    {
+        using Resolution = PendingCorrections::Resolution<InventoryComponent>;
+        auto resolve = [this, pPlayer](Target aBinding) -> Resolution
+        {
+            const auto entity = static_cast<entt::entity>(aBinding.ServerId);
+            if (!m_world.valid(entity))
+                return Resolution::Missing();
+            const auto* pInventory = m_world.try_get<InventoryComponent>(entity);
+            if (!pInventory)
+                return Resolution::Missing();
+            const auto* pCell = m_world.try_get<CellIdComponent>(entity);
+            const auto& playerCell = pPlayer->GetCellComponent();
+            if (aBinding.Epoch == 0)
+            {
+                if (!m_world.all_of<ObjectComponent>(entity))
+                    return Resolution::Missing();
+                if (playerCell && (!pCell || !*pCell || !playerCell.IsInRange(*pCell, false)))
+                    return Resolution::TemporarilyUnavailable();
+            }
+            else
+            {
+                const auto* pOwner = m_world.try_get<OwnerComponent>(entity);
+                const auto* pCharacter = m_world.try_get<CharacterComponent>(entity);
+                if (!pOwner || pOwner->OwnershipEpoch != aBinding.Epoch || !pCharacter || pCharacter->IsPlayer())
+                    return Resolution::Missing();
+                if (!pOwner->GetOwner() || !m_world.IsInActorNarrativeScope(entity, *pPlayer))
+                    return Resolution::TemporarilyUnavailable();
+                if (pOwner->GetOwner() != pPlayer &&
+                    (!pCell || !*pCell || !playerCell || !playerCell.IsInRange(*pCell, pCharacter->IsDragon())))
+                    return Resolution::TemporarilyUnavailable();
+                if (pOwner->GetOwner() == pPlayer && pCell && *pCell && playerCell &&
+                    !playerCell.IsInRange(*pCell, pCharacter->IsDragon()))
+                    return Resolution::TemporarilyUnavailable();
+            }
+            return Resolution::Ready(*pInventory);
+        };
+        pPlayer->GetPendingInventoryCorrections().Update(now, resolve,
+            [pPlayer](const PendingCorrections::Entry& acEntry, const InventoryComponent& acInventory)
+            {
+                NotifyCausalInventoryCorrection causal;
+                NotifyInventorySnapshot legacy;
+                NotifyInventorySnapshot& response = acEntry.OperationId != 0 ? causal : legacy;
+                causal.AckOperationId = acEntry.OperationId;
+                response.ServerId = acEntry.Binding.ServerId;
+                response.OwnershipEpoch = acEntry.Binding.Epoch;
+                return TrySendBoundedInventorySnapshot(*pPlayer, response, acInventory);
+            },
+            [pPlayer](const PendingCorrections::Entry& acEntry, PendingCorrections::DropReason aReason)
+            {
+                LogCorrectionDrop(*pPlayer, acEntry, aReason);
+            });
+    }
 }
 
 void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept
@@ -165,22 +243,28 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     auto applied = message.Item;
     // Native removal and drop take a positive int32 count, so keep its magnitude representable.
     applied.Count = std::max(applied.Count, -std::numeric_limits<int32_t>::max());
-    const int32_t cRequestedCount = applied.Count;
+    const int32_t cRequestedCount = message.Item.Count;
     applied.Count = inventoryComponent.ApplyDelta(applied);
 
-    // If the canonical quantity applied differs from what the originating client requested (insufficient stock,
-    // concurrent loot clamp, unmatched removal, or saturation), send a bounded authoritative snapshot back to the
-    // sender so it converges without synthesizing phantom items from deltas. Never overwrite a player's own inventory.
-    if (applied.Count != cRequestedCount)
+    // Keep the obligation across budget windows and transport sends. Any subsequently accepted operation on
+    // this binding advances the ACK to the latest local operation represented by the next canonical snapshot.
+    auto* pSender = acMessage.GetSender();
+    if ((pSender->GetCapabilities() & kCapInventorySnapshotRecovery) != 0)
     {
-        const auto* pCharacterComponent = m_world.try_get<CharacterComponent>(*it);
-        const bool cCanConvergeOrigin = !pOwnerComponent ||
-            ((message.UpdateClients || isRemoteNpcInteraction) && pCharacterComponent && !pCharacterComponent->IsPlayer());
-        if (cCanConvergeOrigin)
-        {
-            TrySendBoundedInventorySnapshot(
-                acMessage.GetSender(), message.ServerId, message.OwnershipEpoch, 0, inventoryComponent);
-        }
+        const auto* pCharacter = m_world.try_get<CharacterComponent>(*it);
+        const bool cClamped = applied.Count != cRequestedCount &&
+            (!pOwnerComponent || ((message.UpdateClients || isRemoteNpcInteraction) && pCharacter && !pCharacter->IsPlayer()));
+        const uint64_t cAck = (pSender->GetCapabilities() & kCapCausalInventoryCorrection) != 0 ? message.OperationId : 0;
+        using PendingCorrections = InventoryCausalOrder::PendingCorrections;
+        const bool cTracked = pSender->GetPendingInventoryCorrections().Track(
+            {message.ServerId, message.OwnershipEpoch}, cAck, cClamped, PendingCorrections::Clock::now(),
+            [pSender](const PendingCorrections::Entry& acEntry, PendingCorrections::DropReason aReason)
+            {
+                LogCorrectionDrop(*pSender, acEntry, aReason);
+            });
+        if (!cTracked)
+            spdlog::warn("Inventory correction queue is full for player {} target {} epoch {} operation {}",
+                         pSender->GetId(), message.ServerId, message.OwnershipEpoch, cAck);
     }
 
     if (applied.Count == 0 || (!message.UpdateClients && !isRemoteNpcInteraction))

@@ -6,6 +6,8 @@
 
 #include "InventorySnapshotRevision.h"
 
+#include "InventoryBindingState.h"
+
 struct ObjectComponent
 {
     ObjectComponent(const uint32_t acId)
@@ -14,5 +16,6 @@ struct ObjectComponent
     }
 
     uint32_t Id;
+    InventoryBindingState InventoryBinding;
     InventorySnapshotRevision ConvergenceRevision;
 };

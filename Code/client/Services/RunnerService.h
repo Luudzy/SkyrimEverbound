@@ -43,6 +43,11 @@ struct RunnerService
      */
     bool Queue(std::function<void()> aFunctor) noexcept;
 
+    template <class T> bool TriggerForSession(uint64_t aSession, T aEvent) noexcept
+    {
+        return QueueForSession(aSession, [event = std::move(aEvent), this]() { m_dispatcher.trigger(std::move(event)); });
+    }
+
     /**
      * @brief Queues a session-scoped lambda that is cancelled on disconnect or shutdown.
      */

@@ -7,6 +7,8 @@
 #include <Structs/Inventory.h>
 #include <chrono>
 
+#include "InventoryBindingState.h"
+
 struct RemoteComponent
 {
     RemoteComponent(uint32_t aId, uint32_t aRefId, uint32_t aOwnershipEpoch) noexcept
@@ -17,12 +19,14 @@ struct RemoteComponent
     }
 
     uint32_t Id;
+    InventoryBindingState InventoryBinding;
     uint32_t CachedRefId;
     uint32_t OwnershipEpoch;
 
     // Zero means no equipment recovery is pending. A new ownership epoch supersedes this marker.
     uint32_t EquipmentRecoveryEpoch{};
     uint32_t EquipmentRecoveryCookie{};
+    uint64_t EquipmentRecoveryWatermark{};
     uint8_t EquipmentRecoveryAttempts{};
     std::chrono::steady_clock::time_point EquipmentRecoveryDeadline{};
     uint64_t LastRecoveredInventoryRevision{};
