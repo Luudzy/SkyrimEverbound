@@ -103,6 +103,7 @@ protected:
 
 private:
     void UpdateTitle() const;
+    void UpdateShutdown(std::chrono::steady_clock::time_point aNow);
     String SanitizeUsername(const String& acUsername) const noexcept;
 
 private:
@@ -123,7 +124,9 @@ private:
     UniquePtr<World> m_pWorld;
 
     std::atomic<bool> m_requestStop;
-    bool m_shutdownNoticeSent{false};
+    bool m_shutdownStarted{false};
+    TiltedPhoques::Vector<ConnectionId_t> m_pendingShutdownNotices;
+    uint32_t m_admittedShutdownNotices{0};
     std::chrono::steady_clock::time_point m_shutdownDeadline{};
     static constexpr std::chrono::milliseconds kShutdownGrace{500};
 

@@ -59,7 +59,7 @@ def test_server_announces_shutdown_to_capable_clients(run_dir):
             out, _ = client.communicate(timeout=30)
             assert "kAccepted" in out
             assert "ServerShutdownNotice grace_ms=500" in out, out[-600:]
-        assert "Shutdown notice sent to 2 client(s)" in srv.log_text()
+        assert "Shutdown notice admitted for 2 client(s)" in srv.log_text()
     finally:
         for client in clients:
             if client.poll() is None:

@@ -563,33 +563,43 @@ void GameServer::OnUpdate()
     }
 
     if (m_requestStop)
+        UpdateShutdown(std::chrono::steady_clock::now());
+}
+
+void GameServer::UpdateShutdown(std::chrono::steady_clock::time_point aNow)
+{
+    if (!m_shutdownStarted)
     {
-        // Tell capable clients the shutdown is deliberate, then keep running briefly so the packet is flushed
-        // before the sockets close. Without this a client only notices the loss by timeout (about 10 s).
-        const auto cStopNow = std::chrono::steady_clock::now();
-        if (!m_shutdownNoticeSent)
+        m_shutdownStarted = true;
+        for (const Player* pPlayer : m_pWorld->GetPlayerManager())
         {
-            m_shutdownNoticeSent = true;
-            m_shutdownDeadline = cStopNow + kShutdownGrace;
-            NotifyServerShutdown notice;
-            notice.GraceMs = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(kShutdownGrace).count());
-            uint32_t notified = 0;
-            for (Player* pPlayer : m_pWorld->GetPlayerManager())
-            {
-                if (pPlayer->GetCapabilities() & kCapServerShutdownNotice)
-                {
-                    pPlayer->Send(notice);
-                    ++notified;
-                }
-            }
-            spdlog::info("Shutdown notice sent to {} client(s)", notified);
-            if (notified == 0)
-                m_shutdownDeadline = cStopNow;
+            if (pPlayer->GetCapabilities() & kCapServerShutdownNotice)
+                m_pendingShutdownNotices.push_back(pPlayer->GetConnectionId());
         }
 
-        if (cStopNow >= m_shutdownDeadline)
-            Close();
+        m_shutdownDeadline = m_pendingShutdownNotices.empty() ? aNow : aNow + kShutdownGrace;
     }
+
+    if (aNow >= m_shutdownDeadline)
+    {
+        spdlog::info("Shutdown notice admitted for {} client(s)", m_admittedShutdownNotices);
+        Close();
+        return;
+    }
+
+    // Retry local refusals while the original grace window is open.
+    NotifyServerShutdown notice;
+    notice.GraceMs = static_cast<uint32_t>(kShutdownGrace.count());
+    std::erase_if(m_pendingShutdownNotices, [this, &notice](ConnectionId_t aConnectionId)
+    {
+        if (!IsAlive(aConnectionId))
+            return true;
+        if (!Send(aConnectionId, notice))
+            return false;
+
+        ++m_admittedShutdownNotices;
+        return true;
+    });
 }
 
 void GameServer::OnConsume(const void* apData, const uint32_t aSize, const ConnectionId_t aConnectionId)
