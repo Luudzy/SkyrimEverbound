@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+from zipfile import ZipFile
 
 spec = importlib.util.spec_from_file_location(
     "package_manifest", Path(__file__).resolve().parents[1] / "scripts" / "package_manifest.py"
@@ -88,3 +89,33 @@ def test_cli_writes_json_sha256sums_and_verifies(tmp_path):
     assert pm.main(["--dir", str(build), "--verify", str(out_json), "--strict"]) == 0
     (build / "a.dll").write_bytes(b"ALPHA")
     assert pm.main(["--dir", str(build), "--verify", str(out_json), "--strict"]) == 1
+
+
+def test_cli_checks_final_zip_against_staging(tmp_path):
+    stage = tmp_path / "stage"
+    (stage / "UI").mkdir(parents=True)
+    (stage / "UI/index.html").write_bytes(b"playable UI")
+    (stage / "runtime.dll").write_bytes(b"runtime")
+    archive = tmp_path / "playable.zip"
+    manifest = tmp_path / "manifest.json"
+    args = [
+        "--dir", str(stage), "--include", "*", "--recursive",
+        "--archive", str(archive), "--out", str(manifest),
+    ]
+
+    with ZipFile(archive, "w") as zip_file:
+        zip_file.write(stage / "UI/index.html", "UI/index.html")
+        zip_file.write(stage / "runtime.dll", "runtime.dll")
+
+    assert pm.main(args) == 0
+    result = json.loads(manifest.read_text(encoding="utf-8"))
+    assert result["archive"] == {"name": archive.name, "sha256": pm.sha256_file(archive)}
+    assert [entry["path"] for entry in result["files"]] == ["UI/index.html", "runtime.dll"]
+
+    with ZipFile(archive, "w") as zip_file:
+        zip_file.writestr("runtime.dll", b"RUNTIME")
+        zip_file.writestr("extra.txt", b"unexpected")
+
+    assert pm.verify_archive(archive, result) == (["UI/index.html"], ["runtime.dll"], ["extra.txt"])
+    assert pm.main(args) == 1
+    assert json.loads(manifest.read_text(encoding="utf-8")) == result

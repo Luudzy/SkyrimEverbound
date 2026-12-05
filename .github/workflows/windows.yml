@@ -168,6 +168,40 @@ jobs:
             "../release-assets/SkyrimTogether-${ARTIFACT_VERSION}-windows-${{ matrix.arch }}${{ env.ASSET_SUFFIX }}-debug-symbols.zip" \
             .)
 
+      - name: Verify Windows playable ZIP
+        if: ${{ inputs.upload-build-for-next-job }}
+        run: |
+          runtime="str-build/SkyrimTogetherReborn"
+          for file in \
+            SkyrimTogether.exe SkyrimTogetherServer.exe STServer.dll TPProcess.exe EarlyLoad.dll \
+            discord_game_sdk.dll libcef.dll chrome_elf.dll icudtl.dat v8_context_snapshot.bin resources.pak locales/en-US.pak \
+            config/STServer.ini UI/index.html UI/runtime.js UI/polyfills.js UI/main.js UI/styles.css; do
+            if ! test -s "$runtime/$file"; then
+              echo "Required release file missing or empty: $runtime/$file" >&2
+              exit 1
+            fi
+          done
+          for file in SkyrimTogether.esp SkyrimTogetherQuestPatches.esp scripts/SkyrimTogetherVerifyLaunchScript.pex; do
+            if ! test -s "str-build/$file"; then
+              echo "Required release file missing or empty: str-build/$file" >&2
+              exit 1
+            fi
+          done
+          python testlab/scripts/package_manifest.py --dir str-build --include '*' --recursive \
+            --archive "release-assets/SkyrimTogether-$ARTIFACT_VERSION-windows-$ARCH$ASSET_SUFFIX.zip" \
+            --out package-verification/manifest.json --sha256sums package-verification/SHA256SUMS.txt
+        env:
+          ARCH: ${{ matrix.arch }}
+
+      - name: Upload Windows playable ZIP verification
+        if: ${{ inputs.upload-build-for-next-job }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-package-verification-${{ env.ARTIFACT_VERSION }}-${{ matrix.arch }}${{ env.ASSET_SUFFIX }}
+          retention-days: 7
+          if-no-files-found: error
+          path: package-verification/
+
       - name: Upload playable build
         if: ${{ inputs.upload-build-for-next-job }}
         uses: actions/upload-artifact@v7

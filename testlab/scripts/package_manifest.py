@@ -7,15 +7,21 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO
+from zipfile import BadZipFile, ZipFile
+
+
+def sha256_stream(stream: BinaryIO) -> str:
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(block)
+    return digest.hexdigest()
 
 
 def sha256_file(path: Path) -> str:
     """Compute the lowercase hex SHA-256 digest of a file."""
-    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+        return sha256_stream(stream)
 
 
 def collect_files(
@@ -117,6 +123,31 @@ def verify_manifest(
     return missing, mismatched, extra
 
 
+def verify_archive(archive_path: Path, manifest: dict) -> tuple[list[str], list[str], list[str]]:
+    """Compare the ZIP file entries directly with the staging manifest."""
+    expected = {entry["path"]: entry for entry in manifest["files"]}
+    with ZipFile(archive_path) as archive:
+        members = {}
+        for member in archive.infolist():
+            if member.is_dir():
+                continue
+            if member.filename in members:
+                raise ValueError(f"Duplicate ZIP file entry: {member.filename}")
+            members[member.filename] = member
+
+        missing = sorted(expected.keys() - members.keys())
+        extra = sorted(members.keys() - expected.keys())
+        mismatched = []
+        for name in sorted(expected.keys() & members.keys()):
+            member = members[name]
+            entry = expected[name]
+            with archive.open(member) as stream:
+                if member.file_size != entry["size"] or sha256_stream(stream) != entry["sha256"]:
+                    mismatched.append(name)
+
+    return missing, mismatched, extra
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate or verify a SHA-256 package manifest.")
     parser.add_argument("--dir", type=Path, required=True, help="Target build directory.")
@@ -129,7 +160,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--recursive", action="store_true", help="Recurse into subdirectories.")
     parser.add_argument("--out", type=Path, help="Write JSON manifest to this path.")
     parser.add_argument("--sha256sums", type=Path, help="Write SHA256SUMS text file to this path.")
-    parser.add_argument("--verify", type=Path, help="Verify --dir against an existing JSON manifest.")
+    verification = parser.add_mutually_exclusive_group()
+    verification.add_argument("--verify", type=Path, help="Verify --dir against an existing JSON manifest.")
+    verification.add_argument("--archive", type=Path, help="Require the generated ZIP to match the staging manifest.")
     parser.add_argument("--strict", action="store_true", help="With --verify, also fail on extra matching files.")
     args = parser.parse_args(argv)
 
@@ -143,6 +176,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if not (missing or mismatched or extra) else 1
 
     manifest = build_manifest(args.dir, patterns=args.include, recursive=args.recursive)
+    if args.archive:
+        try:
+            missing, mismatched, extra = verify_archive(args.archive, manifest)
+        except (BadZipFile, OSError, ValueError) as error:
+            print(f"ZIP verification failed: {error}")
+            return 1
+        if missing or mismatched or extra:
+            print(f"ZIP verification failed: missing={missing}, mismatched={mismatched}, extra={extra}")
+            return 1
+        manifest["archive"] = {"name": args.archive.name, "sha256": sha256_file(args.archive)}
+
     payload = json.dumps(manifest, indent=2) + "\n"
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
