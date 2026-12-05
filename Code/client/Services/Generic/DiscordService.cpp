@@ -120,7 +120,7 @@ void DiscordService::WndProcHandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     // to quit in a timely manner
     if (msg == WM_QUIT)
     {
-        m_bRequestThreadKillHack = true;
+        m_stopRequested.store(true, std::memory_order_relaxed);
         m_bOverlayEnabled = false;
         return;
     }
@@ -164,7 +164,10 @@ bool DiscordService::Init()
     auto* f_pDiscordCreate = (decltype(&DiscordCreate))(GetProcAddress(pHandle, "DiscordCreate"));
 
     if (!f_pDiscordCreate)
+    {
+        FreeLibrary(pHandle);
         return false;
+    }
 
     DiscordCreateParams params{};
     DiscordCreateParamsSetDefault(&params); // initialize version fields
@@ -174,32 +177,39 @@ bool DiscordService::Init()
     params.flags = DiscordCreateFlags_NoRequireDiscord;
     params.event_data = this; // this is our userpointer
     params.user_events = &s_mUserEvents;
-    auto result = f_pDiscordCreate(DISCORD_VERSION, &params, &m_pCore);
+    IDiscordCore* pCore = nullptr;
+    const auto cResult = f_pDiscordCreate(DISCORD_VERSION, &params, &pCore);
 
-    if (result != DiscordResult_Ok || !m_pCore)
+    if (cResult != DiscordResult_Ok || !pCore)
     {
-        spdlog::error("Failed to create Discord instance ({})", static_cast<int>(result));
+        spdlog::error("Failed to create Discord instance ({})", static_cast<int>(cResult));
         FreeLibrary(pHandle);
         return false;
     }
 
 #if 0
-    m_pCore->set_log_hook(m_pCore, EDiscordLogLevel::DiscordLogLevel_Debug, this,
+    pCore->set_log_hook(pCore, EDiscordLogLevel::DiscordLogLevel_Debug, this,
         [](void *, EDiscordLogLevel, const char *msg) { std::printf("NEW DISCORD MSG : %s\n", msg);
                           });
 #endif
 
-    m_pUserMgr = m_pCore->get_user_manager(m_pCore);
-    m_pActivity = m_pCore->get_activity_manager(m_pCore);
-    m_pAppMgr = m_pCore->get_application_manager(m_pCore);
-    m_pOverlayMgr = m_pCore->get_overlay_manager(m_pCore);
+    auto* pUserMgr = pCore->get_user_manager(pCore);
+    auto* pActivity = pCore->get_activity_manager(pCore);
+    auto* pAppMgr = pCore->get_application_manager(pCore);
+    auto* pOverlayMgr = pCore->get_overlay_manager(pCore);
 
-    if (!m_pUserMgr || !m_pActivity || !m_pAppMgr || !m_pOverlayMgr)
+    if (!pUserMgr || !pActivity || !pAppMgr || !pOverlayMgr)
     {
-        m_pCore->destroy(m_pCore);
+        pCore->destroy(pCore);
         FreeLibrary(pHandle);
         return false;
     }
+
+    m_pCore = pCore;
+    m_pUserMgr = pUserMgr;
+    m_pActivity = pActivity;
+    m_pAppMgr = pAppMgr;
+    m_pOverlayMgr = pOverlayMgr;
 
     // set initial presence state
     m_ActivityState.application_id = params.client_id;
@@ -212,7 +222,7 @@ bool DiscordService::Init()
         {
             Base::SetCurrentThreadName("DiscordCallbacks");
 
-            while (!m_bRequestThreadKillHack)
+            while (!m_stopRequested.load(std::memory_order_relaxed))
             {
                 const auto runResult = m_pCore->run_callbacks(m_pCore);
                 if (runResult != DiscordResult_Ok)

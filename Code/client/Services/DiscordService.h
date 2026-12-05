@@ -32,7 +32,7 @@ private:
 
     bool m_bCustomPresence = false;
     bool m_bOverlayEnabled = false;
-    bool m_bRequestThreadKillHack = false;
+    std::atomic<bool> m_stopRequested{false};
 
     IDiscordCore* m_pCore = nullptr;
     IDiscordUserManager* m_pUserMgr = nullptr;
