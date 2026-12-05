@@ -17,6 +17,7 @@
 
 #ifdef _WIN32
 #include <base/dialogues/win/TaskDialog.h>
+#include <spdlog/sinks/stdout_sinks.h>
 #pragma comment(lib, "Comctl32.lib")
 #elif defined(__linux__)
 #include <signal.h>
@@ -63,7 +64,12 @@ struct LogInstance
         RegisterLogger(consoleOut);
 
         auto fileOut = std::make_shared<sinks::rotating_file_sink_mt>(std::string("logs/") + kLogFileName, kLogFileSizeCap, 3);
+#ifdef _WIN32
+        // Avoid synchronous console color ioctls on the server update thread.
+        auto serverOut = std::make_shared<sinks::stdout_sink_mt>();
+#else
         auto serverOut = std::make_shared<sinks::stdout_color_sink_mt>();
+#endif
         auto globalOut = std::make_shared<logger>("", sinks_init_list{serverOut, fileOut});
         globalOut->set_pattern("%^[%Y-%m-%d %H:%M:%S.%e] [%l] [tid %t] %$ %v");
 
