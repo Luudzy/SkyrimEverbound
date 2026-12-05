@@ -9,6 +9,8 @@ end
 set_languages("c99", "cxx20")
 
 if is_plat("windows") then
+    -- Git HEAD can change without touching BuildInfo.h.in.
+    set_policy("build.always_update_configfiles", true)
     add_cxflags("/bigobj")
     add_syslinks("kernel32")
     set_arch("x64")
