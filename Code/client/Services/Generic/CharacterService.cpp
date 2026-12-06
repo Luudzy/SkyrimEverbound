@@ -309,8 +309,9 @@ void CharacterService::ReconcileActorData(
     // Clamp lethal health before SetActorInventory/Kill() so ForceActorValue cannot invoke KillImpl prematurely,
     // and never push a remote essential NPC or remote player to <= 0 HP via ForceActorValue (#645).
     const bool cDeferLethalHealthToKill = cDeathOrder == ActorNativeGuard::DeathReconcileOrder::KillAfter;
+    // EVB-REV-CMB-01 F2: a non-owner never applies the server's lethal health mirror to a living copy (AUD-CMB-01).
     const bool cProtectRemoteZeroHealth = !aIsLocalOwner && !apActor->IsDead() &&
-        (apActor->GetExtension()->IsPlayer() || apActor->IsEssentialEx());
+        ActorNativeGuard::ShouldClampNonOwnerLethalHealth(acActorData.IsDead, apActor->IsDead());
     apActor->SetActorValues(SanitizeActorValuesBeforeKill(acActorData.InitialActorValues, cDeferLethalHealthToKill || cProtectRemoteZeroHealth));
     apActor = cBinding->Resolve(m_world);
     if (apActor != *actorRef)
@@ -919,9 +920,10 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             }
         }
     }
-    // Clamp lethal health until WaitingFor3D observes loaded 3D, and protect remote essential/player actors (#645).
-    const bool cClampSpawnHealth = acMessage.IsDead || pActor->GetNiNode() == nullptr ||
-        acMessage.IsPlayer || pActor->IsEssentialEx();
+    // Clamp lethal health until WaitingFor3D observes loaded 3D, protect remote essential/player actors (#645), and never
+    // apply the server's lethal mirror to a living remote copy (AUD-CMB-01, EVB-REV-CMB-01 F2).
+    const bool cClampSpawnHealth = acMessage.IsDead || pActor->GetNiNode() == nullptr || acMessage.IsPlayer || pActor->IsEssentialEx() ||
+        ActorNativeGuard::ShouldClampNonOwnerLethalHealth(acMessage.IsDead, pActor->IsDead());
     pActor->SetActorValues(SanitizeActorValuesBeforeKill(acMessage.InitialActorValues, cClampSpawnHealth));
     pActor = cResolveSpawnedActor();
     if (!pActor)
@@ -2208,9 +2210,10 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
                 return pActor;
         }
     }
-    // Clamp lethal health until WaitingFor3D observes loaded 3D, and protect remote essential/player actors (#645).
-    const bool cClampSpawnHealth = acMessage.IsDead || pActor->GetNiNode() == nullptr ||
-        acMessage.IsPlayer || pActor->IsEssentialEx();
+    // Clamp lethal health until WaitingFor3D observes loaded 3D, protect remote essential/player actors (#645), and never
+    // apply the server's lethal mirror to a living remote copy (AUD-CMB-01, EVB-REV-CMB-01 F2).
+    const bool cClampSpawnHealth = acMessage.IsDead || pActor->GetNiNode() == nullptr || acMessage.IsPlayer || pActor->IsEssentialEx() ||
+        ActorNativeGuard::ShouldClampNonOwnerLethalHealth(acMessage.IsDead, pActor->IsDead());
     pActor->SetActorValues(SanitizeActorValuesBeforeKill(acMessage.InitialActorValues, cClampSpawnHealth));
     if (!cIsBindingCurrent())
     {
@@ -2611,8 +2614,8 @@ void CharacterService::RunRemoteUpdates() noexcept
 
         // Reset clears values and equipment. Apply the snapshot after revival, delay lethal health until KillAfter,
         // and never drive remote essential NPCs or remote players to <= 0 HP via ForceActorValue (#645).
-        const bool cProtectZeroHealth = cSpawnRequest.IsDead ||
-            (!pActor->IsDead() && (pActor->GetExtension()->IsPlayer() || pActor->IsEssentialEx()));
+        // EVB-REV-CMB-01 F2: a living remote copy never receives the server's lethal mirror (AUD-CMB-01).
+        const bool cProtectZeroHealth = ActorNativeGuard::ShouldClampNonOwnerLethalHealth(cSpawnRequest.IsDead, pActor->IsDead());
         pActor->SetActorValues(SanitizeActorValuesBeforeKill(cSpawnRequest.InitialActorValues, cProtectZeroHealth));
         pActor = cResolvePendingActor();
         if (!pActor || !pActor->GetNiNode())

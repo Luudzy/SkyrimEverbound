@@ -1,6 +1,9 @@
 #pragma once
 
 #include <Events/EventDispatcher.h>
+
+#include <chrono>
+#include <cstdint>
 #include <Games/Events.h>
 
 struct World;
@@ -18,6 +21,7 @@ struct NotifyHealthChangeBroadcast;
 struct NotifyDeathStateChange;
 
 struct Actor;
+struct WaitingFor3D;
 
 /**
  * @brief Broadcast and apply actor values and death state.
@@ -65,7 +69,7 @@ private:
     /**
      * @brief Receives remote actor values changes and applies them locally.
      */
-    void OnActorValueChanges(const NotifyActorValueChanges& acMessage) const noexcept;
+    void OnActorValueChanges(const NotifyActorValueChanges& acMessage) noexcept;
     /**
      * @brief Receives remote max actor values changes and applies them locally.
      */
@@ -79,11 +83,11 @@ private:
     /**
      * @brief Receives health value changes and applies them locally.
      */
-    void OnHealthChangeBroadcast(const NotifyHealthChangeBroadcast& acMessage) const noexcept;
+    void OnHealthChangeBroadcast(const NotifyHealthChangeBroadcast& acMessage) noexcept;
     /**
      * @brief Receives death state changes and applies them locally.
      */
-    void OnDeathStateChange(const NotifyDeathStateChange& acEvent) const noexcept;
+    void OnDeathStateChange(const NotifyDeathStateChange& acEvent) noexcept;
 
     /**
      * @brief Checks and broadcasts new actor values.
@@ -118,6 +122,19 @@ private:
     entt::dispatcher& m_dispatcher;
     TransportService& m_transport;
 
+    /**
+     * @brief AUD-CMB-02: re-anchors a remote copy to its owner's absolute health once its local changes are quiet.
+     */
+    void ApplyOwnerHealth(uint32_t aServerId, uint32_t aOwnershipEpoch, WaitingFor3D* apWaiting, uint32_t aFormId, uint32_t aGeneration,
+                          float aOwnerHealth) noexcept;
+    void RecordLocalHealthChange(uint32_t aServerId) noexcept;
+    [[nodiscard]] int64_t MsSinceLocalHealthChange(uint32_t aServerId) const noexcept;
+
     //! @brief Server ids and collected health changes.
     Map<uint32_t, float> m_smallHealthChanges;
+    //! @brief Server ids and when their health last changed on this client from a delta (AUD-CMB-02).
+    Map<uint32_t, std::chrono::steady_clock::time_point> m_lastLocalHealthChange;
+    //! @brief Server ids of remote copies whose lethal hit by the local player was floored, and when (kill credit, F3).
+    Map<uint32_t, std::chrono::steady_clock::time_point> m_lethalHitCredit;
+    std::chrono::steady_clock::time_point m_nextHealthChangePrune{};
 };

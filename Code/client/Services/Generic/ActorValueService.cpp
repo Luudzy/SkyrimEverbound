@@ -1,6 +1,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include <cmath>
+#include <limits>
 #include <Services/ActorValueService.h>
 #include <EngineBridge/ActorBindingTracker.h>
 #include <ActorNativeGuard.h>
@@ -46,6 +47,10 @@ ActorValueService::ActorValueService(World& aWorld, entt::dispatcher& aDispatche
 void ActorValueService::CreateActorValuesComponent(const entt::entity aEntity, Actor* apActor) noexcept
 {
     auto& actorValuesComponent = m_world.emplace_or_replace<ActorValuesComponent>(aEntity);
+    // AUD-CMB-02: a new owner (spawn or ownership transfer) publishes its health once after kOwnerHealthSettleMs, so
+    // copies that drifted under the previous owner converge on the new authority without waiting for another change.
+    actorValuesComponent.LastHealthChange = std::chrono::steady_clock::now();
+    actorValuesComponent.HealthSettled = false;
 
     for (int i = 0; i < ActorValueInfo::kActorValueCount; i++)
     {
@@ -73,6 +78,8 @@ void ActorValueService::OnLocalComponentAdded(entt::registry& aRegistry, const e
 void ActorValueService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
 {
     m_smallHealthChanges.clear();
+    m_lastLocalHealthChange.clear();
+    m_lethalHitCredit.clear();
     // TODO: this crashes sometimes, no clue why
     m_world.clear<ActorValuesComponent>();
 }
@@ -103,6 +110,27 @@ void ActorValueService::OnUpdate(const UpdateEvent& acEvent) noexcept
     RunSmallHealthUpdates();
     RunDeathStateUpdates();
     RunActorValuesUpdates();
+
+    // Forget quiet periods that have elapsed; a missing entry reads as quiet.
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow >= m_nextHealthChangePrune)
+    {
+        m_nextHealthChangePrune = cNow + std::chrono::seconds(5);
+        for (auto it = m_lastLocalHealthChange.begin(); it != m_lastLocalHealthChange.end();)
+        {
+            if (cNow - it->second >= std::chrono::milliseconds(ActorNativeGuard::kRemoteHealthQuietMs))
+                it = m_lastLocalHealthChange.erase(it);
+            else
+                ++it;
+        }
+        for (auto it = m_lethalHitCredit.begin(); it != m_lethalHitCredit.end();)
+        {
+            if (cNow - it->second >= std::chrono::milliseconds(ActorNativeGuard::kLethalHitCreditMs))
+                it = m_lethalHitCredit.erase(it);
+            else
+                ++it;
+        }
+    }
 }
 
 void ActorValueService::BroadcastActorValues() noexcept
@@ -133,6 +161,7 @@ void ActorValueService::BroadcastActorValues() noexcept
 
         bool isPlayer = pActor->GetExtension() && pActor->GetExtension()->IsPlayer();
 
+        const auto cNow = std::chrono::steady_clock::now();
         for (int i = 0; i < ActorValueInfo::kActorValueCount; i++)
         {
             if (isPlayer && i == ActorValueInfo::kDragonSouls)
@@ -144,6 +173,20 @@ void ActorValueService::BroadcastActorValues() noexcept
             {
                 requestValueChanges.Values.insert({i, newValue});
                 actorValuesComponent.CurrentActorValues.ActorValuesList[i] = newValue;
+                if (i == ActorValueInfo::kHealth)
+                {
+                    actorValuesComponent.LastHealthChange = cNow;
+                    actorValuesComponent.HealthSettled = false;
+                }
+            }
+            else if (i == ActorValueInfo::kHealth &&
+                     ActorNativeGuard::ShouldSendSettledHealth(
+                         actorValuesComponent.HealthSettled,
+                         std::chrono::duration_cast<std::chrono::milliseconds>(cNow - actorValuesComponent.LastHealthChange).count()))
+            {
+                // AUD-CMB-02: one fresh absolute after the last change lets remote copies re-anchor.
+                requestValueChanges.Values.insert({i, newValue});
+                actorValuesComponent.HealthSettled = true;
             }
 
             float newMaxValue = pActor->GetActorPermanentValue(i);
@@ -190,6 +233,13 @@ void ActorValueService::OnHealthChange(const HealthChangeEvent& acEvent) noexcep
     }
 
     uint32_t serverId = serverIdRes.value();
+    if (m_world.all_of<RemoteComponent>(*hitteeIt))
+    {
+        // A hit by the local player on a remote actor changed its copy here before its owner saw it (AUD-CMB-02).
+        RecordLocalHealthChange(serverId);
+        if (acEvent.FlooredLethalHit)
+            m_lethalHitCredit[serverId] = std::chrono::steady_clock::now();
+    }
 
     if (acEvent.DeltaHealth > -1.0f && acEvent.DeltaHealth < 1.0f)
     {
@@ -262,19 +312,25 @@ void ActorValueService::RunDeathStateUpdates() noexcept
         bool isDead = pActor->IsDead();
         if (isDead != localComponent.IsDead)
         {
-            localComponent.IsDead = isDead;
-
-            // The position is logged so a corpse that ends up elsewhere on another client can be measured (STAB-026).
-            spdlog::info("Sending death state {} for local actor {:X}, server id: {:X}, position: ({:.0f}, {:.0f}, {:.0f})", isDead, pActor->formID, localComponent.Id,
-                         pActor->position.x, pActor->position.y, pActor->position.z);
-            Lifecycle::Recorder::Get().Record(Lifecycle::Event::DeathState, Lifecycle::Phase::Point, localComponent.Id, pActor->formID, localComponent.OwnershipEpoch, isDead ? 1u : 0u, 0);
-
             RequestDeathStateChange requestChange;
             requestChange.Id = localComponent.Id;
             requestChange.OwnershipEpoch = localComponent.OwnershipEpoch;
             requestChange.IsDead = isDead;
 
-            m_transport.Send(requestChange);
+            // EVR-01: a refused transition stays pending and is offered again on the next 250 ms poll; the server only
+            // learns of states it admitted, so the mark advances only then.
+            const bool cAdmitted = m_transport.Send(requestChange);
+            localComponent.IsDead = ActorNativeGuard::NextSentDeathState(localComponent.IsDead, isDead, cAdmitted);
+            if (!cAdmitted)
+            {
+                spdlog::debug("Death state {} for local actor {:X}, server id: {:X} was not admitted; retrying", isDead, pActor->formID, localComponent.Id);
+                continue;
+            }
+
+            // The position is logged so a corpse that ends up elsewhere on another client can be measured (STAB-026).
+            spdlog::info("Sending death state {} for local actor {:X}, server id: {:X}, position: ({:.0f}, {:.0f}, {:.0f})", isDead, pActor->formID, localComponent.Id,
+                         pActor->position.x, pActor->position.y, pActor->position.z);
+            Lifecycle::Recorder::Get().Record(Lifecycle::Event::DeathState, Lifecycle::Phase::Point, localComponent.Id, pActor->formID, localComponent.OwnershipEpoch, isDead ? 1u : 0u, 0);
         }
     }
 }
@@ -293,7 +349,7 @@ void ActorValueService::RunActorValuesUpdates() noexcept
     BroadcastActorValues();
 }
 
-void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcast& acMessage) const noexcept
+void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcast& acMessage) noexcept
 {
     if (!std::isfinite(acMessage.DeltaHealth))
     {
@@ -311,17 +367,11 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
                 continue;
 
             auto& waiting = pendingView.get<WaitingFor3D>(entity);
-            auto& values = waiting.SpawnRequest.InitialActorValues.ActorValuesList;
-            const auto health = values.find(ActorValueInfo::kHealth);
-            if (health != values.end())
-            {
-                const float cNextHealth = health->second + acMessage.DeltaHealth;
-                if (std::isfinite(cNextHealth))
-                {
-                    values[ActorValueInfo::kHealth] = cNextHealth;
-                    waiting.MarkSnapshotChanged();
-                }
-            }
+            // EVB-REV-CMB-01 F1: the same floor as a loaded copy; the spawn applies this value when 3D loads.
+            RecordLocalHealthChange(acMessage.Id);
+            if (ActorNativeGuard::FoldPendingRemoteHealth(waiting.SpawnRequest.InitialActorValues.ActorValuesList, ActorValueInfo::kHealth, nullptr,
+                                                          waiting.SpawnRequest.IsDead, acMessage.DeltaHealth))
+                waiting.MarkSnapshotChanged();
             return;
         }
 
@@ -339,63 +389,46 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
     GamePtr<Actor> actorRef(pActor);
     ActorExtension* pPreExt = pActor->GetExtension();
     const bool cWasRemote = pPreExt && pPreExt->IsRemote();
-    const bool cWasPlayer = pPreExt && pPreExt->IsPlayer();
-    const bool cWasEssential = pActor->IsEssentialEx();
     const bool cWasDead = pActor->IsDead();
     auto& bindings = m_world.GetActorBindings();
     const uint32_t cPreSession = bindings.GetSession();
     const uint32_t cPreGen = bindings.GetGeneration(acMessage.Id);
-    uint32_t preEpoch = 0;
 
-    // Check WaitingFor3D BEFORE ForceActorValue: calling ForceActorValue(DAMAGE, kHealth, <= 0)
-    // before 3D is loaded invokes KillImpl with Get3D() == nullptr (skipping Havok ragdoll and
-    // leaving the corpse standing upright). Fold delta into WaitingFor3D instead.
     if (cWasRemote)
     {
+        RecordLocalHealthChange(acMessage.Id);
+        // AUD-CMB-01: the owner decides this actor's death and replicates it as NotifyDeathStateChange (epoch fenced,
+        // deferred until 3D like below). A delta only moves the copy's health and never to zero, so the order in which
+        // deltas arrive here cannot kill a copy whose owner keeps it alive. See ActorNativeGuard::RemoteHealthAfterChange.
         auto remoteView = m_world.view<RemoteComponent>();
         for (const auto entity : remoteView)
         {
             const auto& remote = remoteView.get<RemoteComponent>(entity);
-            if (remote.Id == acMessage.Id)
+            if (remote.Id != acMessage.Id)
+                continue;
+
+            // Check WaitingFor3D BEFORE ForceActorValue: calling ForceActorValue(DAMAGE, kHealth, <= 0)
+            // before 3D is loaded invokes KillImpl with Get3D() == nullptr (skipping Havok ragdoll and
+            // leaving the corpse standing upright). Fold delta into WaitingFor3D instead.
+            if (WaitingFor3D* pWaiting = m_world.try_get<WaitingFor3D>(entity))
             {
-                preEpoch = remote.OwnershipEpoch;
-                if (WaitingFor3D* pWaiting = m_world.try_get<WaitingFor3D>(entity))
-                {
-                    auto& avList = pWaiting->SpawnRequest.InitialActorValues.ActorValuesList;
-                    const auto it = avList.find(ActorValueInfo::kHealth);
-                    const float cBaseHealth = it != avList.end() ? it->second : cCurrentHealth;
-                    const float cDeferredHealth = cBaseHealth + acMessage.DeltaHealth;
-                    if (std::isfinite(cDeferredHealth))
-                    {
-                        avList[ActorValueInfo::kHealth] = ActorNativeGuard::ClampRemoteHealthBeforeForce(
-                            cWasPlayer, cWasEssential, cWasDead, cDeferredHealth);
-                        pWaiting->MarkSnapshotChanged();
-                        if (ActorNativeGuard::ShouldKillRemoteOnZeroHealth(
-                                cWasPlayer, cWasEssential, cWasDead, cDeferredHealth))
-                        {
-                            pWaiting->SpawnRequest.IsDead = true;
-                        }
-                    }
-                    return;
-                }
-                break;
+                if (ActorNativeGuard::FoldPendingRemoteHealth(pWaiting->SpawnRequest.InitialActorValues.ActorValuesList, ActorValueInfo::kHealth,
+                                                              &cCurrentHealth, cWasDead || pWaiting->SpawnRequest.IsDead, acMessage.DeltaHealth))
+                    pWaiting->MarkSnapshotChanged();
+                return;
             }
+            break;
         }
+
+        // Verified 1.7.104.0 Actor::RestoreActorValue (0x1406c5220) invokes Actor::HandleHealthDamage (0x1406cc3d0)
+        // whenever ForceMode::DAMAGE lowers kHealth, so the floor is applied before the call. No forced animation is
+        // opened: a remote death runs through Actor::Kill() from NotifyDeathStateChange, which opens it itself.
+        pActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth,
+                                ActorNativeGuard::RemoteHealthAfterChange(cWasDead, newHealth));
+        return;
     }
 
-    // Verified 1.7.104.0 Actor::RestoreActorValue (0x1406c5220) invokes Actor::HandleHealthDamage (0x1406cc3d0)
-    // whenever ForceMode::DAMAGE lowers kHealth. Clamp essential remote NPCs and remote players above 0 before
-    // ForceActorValue so the engine cannot put them into unrecoverable remote bleedout (#645), and only open
-    // g_forceAnimation when a remote kill is explicitly authorized.
-    const float cForceHealth = cWasRemote
-        ? ActorNativeGuard::ClampRemoteHealthBeforeForce(cWasPlayer, cWasEssential, cWasDead, newHealth)
-        : newHealth;
-    extern thread_local bool g_forceAnimation;
-    const bool cPrevForceAnimation = g_forceAnimation;
-    if (cWasRemote && ActorNativeGuard::ShouldKillRemoteOnZeroHealth(cWasPlayer, cWasEssential, cWasDead, cForceHealth))
-        g_forceAnimation = true;
-    pActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, cForceHealth);
-    g_forceAnimation = cPrevForceAnimation;
+    pActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, newHealth);
 
     // Re-resolve after potentially reentrant ForceActorValue before touching Actor* or killing.
     pActor = Cast<Actor>(TESForm::GetById(cFormId));
@@ -404,54 +437,33 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
 
     const float health = pActor->GetActorValue(ActorValueInfo::kHealth);
     ActorExtension* pExtension = pActor->GetExtension();
-    if (!pExtension || pExtension->IsRemote() != cWasRemote)
+    if (!pExtension || pExtension->IsRemote())
         return;
 
-    // Players and essential NPCs must never be force-killed by a zero-HP broadcast (#645).
-    if (ActorNativeGuard::ShouldKillRemoteOnZeroHealth(
-            pExtension->IsPlayer(), pActor->IsEssentialEx(), pActor->IsDead(), health))
+    // EVB-REV-CMB-01 F5: a received delta may have moved copies even when the owner's own health did not change (for
+    // example a heal capped here), so re-arm the settled absolute.
+    if (const auto cEntity = Utils::FindEntityByServerId(acMessage.Id))
     {
-        if (cWasRemote)
+        if (auto* pValues = m_world.try_get<ActorValuesComponent>(*cEntity))
         {
-            if (preEpoch == 0 || bindings.GetSession() != cPreSession ||
-                !bindings.IsBindingCurrent(acMessage.Id, preEpoch, cPreGen))
-                return;
-
-            entt::entity matchedEntity = entt::null;
-            auto view = m_world.view<RemoteComponent>();
-            for (const auto entity : view)
-            {
-                const auto& remote = view.get<RemoteComponent>(entity);
-                if (remote.Id == acMessage.Id && remote.OwnershipEpoch == preEpoch)
-                {
-                    matchedEntity = entity;
-                    break;
-                }
-            }
-            if (matchedEntity == entt::null)
-                return;
-
-            if (WaitingFor3D* pWaiting = m_world.try_get<WaitingFor3D>(matchedEntity))
-            {
-                pWaiting->SpawnRequest.IsDead = true;
-                pWaiting->MarkSnapshotChanged();
-                return;
-            }
-
-            bindings.ExecuteRemoteDeathState(
-                acMessage.Id, preEpoch, true, [](Actor* apActor) { apActor->Kill(); });
-            return;
+            pValues->LastHealthChange = std::chrono::steady_clock::now();
+            pValues->HealthSettled = false;
         }
-
-        if (bindings.GetSession() != cPreSession || (cPreGen != 0 && bindings.GetGeneration(acMessage.Id) != cPreGen))
-            return;
-
-        Lifecycle::NativeScope scope(Lifecycle::Operation::Kill, acMessage.Id, cFormId, Lifecycle::kUnknown, cPreGen);
-        pActor->Kill();
     }
+
+    // This client owns the actor: it decides death, and RunDeathStateUpdates replicates the transition.
+    // Players and essential NPCs must never be force-killed by a zero-HP broadcast (#645).
+    if (!ActorNativeGuard::ShouldKillRemoteOnZeroHealth(pExtension->IsPlayer(), pActor->IsEssentialEx(), pActor->IsDead(), health))
+        return;
+
+    if (bindings.GetSession() != cPreSession || (cPreGen != 0 && bindings.GetGeneration(acMessage.Id) != cPreGen))
+        return;
+
+    Lifecycle::NativeScope scope(Lifecycle::Operation::Kill, acMessage.Id, cFormId, Lifecycle::kUnknown, cPreGen);
+    pActor->Kill();
 }
 
-void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMessage) const noexcept
+void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMessage) noexcept
 {
     auto view = m_world.view<RemoteComponent>();
 
@@ -474,8 +486,13 @@ void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMes
     for (const auto& [key, value] : acMessage.Values)
     {
         // Syncing dragon souls triggers "Dragon soul collected" event
-        if (key == ActorValueInfo::kDragonSouls || key == ActorValueInfo::kHealth)
+        if (key == ActorValueInfo::kDragonSouls)
             continue;
+        if (key == ActorValueInfo::kHealth)
+        {
+            ApplyOwnerHealth(acMessage.Id, acMessage.OwnershipEpoch, pWaiting, cFormId, cGeneration, value);
+            continue;
+        }
         if (key >= static_cast<uint32_t>(ActorValueInfo::kActorValueCount) || !std::isfinite(value))
         {
             spdlog::warn("{}: ignoring invalid actor value key={} value={} for server id {:X}", __FUNCTION__, key, value, acMessage.Id);
@@ -496,13 +513,62 @@ void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMes
 
         spdlog::debug("Actor value update, server ID: {:X}, key: {}, value: {}", acMessage.Id, key, value);
 
-        if (key == ActorValueInfo::kStamina || key == ActorValueInfo::kMagicka || key == ActorValueInfo::kHealth)
+        if (key == ActorValueInfo::kStamina || key == ActorValueInfo::kMagicka)
         {
             pActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, key, value);
             continue;
         }
         pActor->SetActorValue(key, value);
     }
+}
+
+int64_t ActorValueService::MsSinceLocalHealthChange(uint32_t aServerId) const noexcept
+{
+    const auto it = m_lastLocalHealthChange.find(aServerId);
+    if (it == m_lastLocalHealthChange.end())
+        return std::numeric_limits<int64_t>::max();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - it->second).count();
+}
+
+void ActorValueService::RecordLocalHealthChange(uint32_t aServerId) noexcept
+{
+    m_lastLocalHealthChange[aServerId] = std::chrono::steady_clock::now();
+}
+
+void ActorValueService::ApplyOwnerHealth(
+    uint32_t aServerId, uint32_t aOwnershipEpoch, WaitingFor3D* apWaiting, uint32_t aFormId, uint32_t aGeneration, float aOwnerHealth) noexcept
+{
+    if (!std::isfinite(aOwnerHealth))
+        return;
+    const int64_t cQuietMs = MsSinceLocalHealthChange(aServerId);
+
+    if (apWaiting)
+    {
+        auto& avList = apWaiting->SpawnRequest.InitialActorValues.ActorValuesList;
+        const auto it = avList.find(ActorValueInfo::kHealth);
+        const float cCurrent = it != avList.end() ? it->second : aOwnerHealth + 2.f * ActorNativeGuard::kRemoteHealthTolerance;
+        if (ActorNativeGuard::ShouldReanchorRemoteHealth(apWaiting->SpawnRequest.IsDead, cCurrent, aOwnerHealth, cQuietMs))
+        {
+            avList[ActorValueInfo::kHealth] = ActorNativeGuard::RemoteHealthAfterChange(false, aOwnerHealth);
+            apWaiting->MarkSnapshotChanged();
+        }
+        return;
+    }
+
+    if (aGeneration != 0 && !m_world.GetActorBindings().IsBindingCurrent(aServerId, aOwnershipEpoch, aGeneration))
+        return;
+    Actor* const pActor = Cast<Actor>(TESForm::GetById(aFormId));
+    if (!pActor || !pActor->GetExtension() || !pActor->GetExtension()->IsRemote())
+        return;
+
+    const float cCurrent = pActor->GetActorValue(ActorValueInfo::kHealth);
+    if (!ActorNativeGuard::ShouldReanchorRemoteHealth(pActor->IsDead(), cCurrent, aOwnerHealth, cQuietMs))
+        return;
+
+    spdlog::debug("Re-anchoring remote health of {:X} from {} to owner value {}", aServerId, cCurrent, aOwnerHealth);
+    // Raising health goes through the same native call; the floor keeps a living copy above zero (owner-driven death).
+    pActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth,
+                            ActorNativeGuard::RemoteHealthAfterChange(false, aOwnerHealth));
 }
 
 void ActorValueService::OnActorMaxValueChanges(const NotifyActorMaxValueChanges& acMessage) const noexcept
@@ -553,7 +619,7 @@ void ActorValueService::OnActorMaxValueChanges(const NotifyActorMaxValueChanges&
     }
 }
 
-void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessage) const noexcept
+void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessage) noexcept
 {
     auto view = m_world.view<RemoteComponent>();
 
@@ -592,10 +658,20 @@ void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessa
         return;
     }
 
+    // EVB-REV-CMB-01 F3: keep the local player's kill credit when its floored lethal hit preceded the owner's ruling.
+    Actor* pKiller = nullptr;
+    if (const auto it = m_lethalHitCredit.find(acMessage.Id); it != m_lethalHitCredit.end())
+    {
+        const int64_t cMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - it->second).count();
+        if (acMessage.IsDead && ActorNativeGuard::ShouldCreditLocalKiller(true, cMs))
+            pKiller = PlayerCharacter::Get();
+        m_lethalHitCredit.erase(it);
+    }
+
     m_world.GetActorBindings().ExecuteRemoteDeathState(
         acMessage.Id, acMessage.OwnershipEpoch, acMessage.IsDead,
-        [isDead = acMessage.IsDead](Actor* apActor)
+        [isDead = acMessage.IsDead, pKiller](Actor* apActor)
         {
-            isDead ? apActor->Kill() : apActor->Respawn();
+            isDead ? apActor->Kill(pKiller) : apActor->Respawn();
         });
 }

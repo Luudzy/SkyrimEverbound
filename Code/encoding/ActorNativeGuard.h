@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 
 namespace ActorNativeGuard
@@ -325,7 +326,8 @@ enum class MountReadiness : uint8_t
  * @brief Verified 1.7.104.0 Actor::KillImpl (0x1406a9e50) puts essential actors into bleedout while remote
  * HookActorProcess suppresses Skyrim's local bleedout recovery tick (#645). Never invoke Kill() from a
  * zero-health broadcast on players or essential NPCs; let owner bleedout/recovery and authoritative
- * NotifyDeathStateChange govern essential actors.
+ * NotifyDeathStateChange govern essential actors. Since AUD-CMB-01 only the owner applies this to its local actor;
+ * remote copies never reach zero from a delta (RemoteHealthAfterChange).
  */
 [[nodiscard]] inline constexpr bool ShouldKillRemoteOnZeroHealth(
     const bool aIsPlayer, const bool aIsEssential, const bool aIsDead, const float aHealth) noexcept
@@ -334,18 +336,106 @@ enum class MountReadiness : uint8_t
 }
 
 /**
- * @brief Verified 1.7.104.0 Actor::RestoreActorValue (0x1406c5220, via Actor::ActorValueOwner::ForceCurrent
+ * @brief AUD-CMB-01: the death of a remote actor belongs to its owner. Clients apply the same health deltas in
+ * different orders (the attacker at once, the owner after its own heals and regeneration, observers in relay order)
+ * and crossing zero does not commute, so a non-owner that killed on its own sum could keep a corpse while the owner's
+ * actor fights on. A non-owner therefore never takes a living remote actor to zero health, whether the change is a
+ * broadcast delta or its own player's hit. The owner applies the delta natively, decides death or essential bleedout
+ * (#645) and replicates it with RequestDeathStateChange / NotifyDeathStateChange, which are ownership-epoch fenced.
+ *
+ * Verified 1.7.104.0 Actor::RestoreActorValue (0x1406c5220, via Actor::ActorValueOwner::ForceCurrent
  * vtable[+0xB8] slot 6 = 0x1406c51f0) calls Actor::HandleHealthDamage (vtable[+0x820] = 0x1406cc3d0 ->
- * 0x1406cef50 / 0x1406779c0 KillQueued) whenever ForceMode::DAMAGE lowers kHealth (0x18). For remote
- * essential NPCs and remote players where ShouldKillRemoteOnZeroHealth is false, clamp target health
- * above zero before ForceActorValue so the engine cannot enter unrecoverable remote bleedout (#645).
+ * 0x1406cef50 / 0x1406779c0 KillQueued) whenever ForceMode::DAMAGE lowers kHealth (0x18), so the floor must be applied
+ * before ForceActorValue. Dead actors keep the value they were given.
  */
-[[nodiscard]] inline constexpr float ClampRemoteHealthBeforeForce(
-    const bool aIsPlayer, const bool aIsEssential, const bool aIsDead, const float aTargetHealth) noexcept
+[[nodiscard]] inline constexpr float RemoteHealthAfterChange(const bool aIsDead, const float aTargetHealth) noexcept
 {
-    if (!aIsDead && aTargetHealth <= 0.f && !ShouldKillRemoteOnZeroHealth(aIsPlayer, aIsEssential, aIsDead, aTargetHealth))
-        return 1.f;
-    return aTargetHealth;
+    return !aIsDead && aTargetHealth <= 0.f ? 1.f : aTargetHealth;
+}
+
+/**
+ * @brief EVB-REV-CMB-01 F1: folds a broadcast delta into a pending copy's spawn values (WaitingFor3D) with the same
+ * floor as a loaded copy, so the value applied when its 3D loads cannot kill it. Uses the stored health, else
+ * *apFallback (the live copy's health); without either the values stay untouched. Returns true when health changed.
+ */
+template<class TValues>
+inline bool FoldPendingRemoteHealth(TValues& aValues, const uint32_t aHealthKey, const float* apFallback, const bool aIsDead,
+                                    const float aDelta) noexcept
+{
+    const auto it = aValues.find(aHealthKey);
+    if (it == aValues.end() && !apFallback)
+        return false;
+    const float cNext = (it != aValues.end() ? it->second : *apFallback) + aDelta;
+    if (!std::isfinite(cNext))
+        return false;
+    aValues[aHealthKey] = RemoteHealthAfterChange(aIsDead, cNext);
+    return true;
+}
+
+/**
+ * @brief EVB-REV-CMB-01 F2: the server's health mirror applies every delta (floored at min(previous, 0)) while IsDead
+ * stays false until the owner rules, so a spawn or reconcile can carry lethal health for a living actor. A non-owner
+ * applying it natively would kill its copy outside owner authority: it clamps lethal health on every living copy, and
+ * a server-reported death is applied by Kill() after the values (DeathReconcileOrder::KillAfter). The owner's own
+ * reconcile keeps native application (it recovers a death lost in flight during an ownership transfer).
+ */
+[[nodiscard]] inline constexpr bool ShouldClampNonOwnerLethalHealth(const bool aServerSaysDead, const bool aActorIsDead) noexcept
+{
+    return aServerSaysDead || !aActorIsDead;
+}
+
+/**
+ * @brief AUD-CMB-02: health convergence of remote copies. Deltas reach clients in different orders and RemoteHealthAfterChange
+ * floors them, so a copy can drift from its owner. The owner's absolute health (NotifyActorValueChanges) re-anchors it,
+ * but an absolute captured before the owner applied a delta that this client already applied would undo that delta
+ * (upstream b63ce959, "health on remote actors going back up"). A copy therefore re-anchors only after
+ * kRemoteHealthQuietMs without local health changes for that actor, which exceeds the delta-to-owner plus
+ * owner-to-client latency of a working session; the floor still applies, so death stays owner-driven.
+ */
+inline constexpr int64_t kRemoteHealthQuietMs = 1500;
+// After its health stops changing, the owner re-sends the unchanged absolute once, so copies that were quiet when the
+// last change arrived still receive a fresh value. Larger than kRemoteHealthQuietMs.
+inline constexpr int64_t kOwnerHealthSettleMs = 2000;
+inline constexpr float kRemoteHealthTolerance = 0.5f;
+
+[[nodiscard]] inline constexpr bool ShouldReanchorRemoteHealth(
+    const bool aIsDead, const float aCurrentHealth, const float aOwnerHealth, const int64_t aMsSinceLocalChange) noexcept
+{
+    const float cDifference = aOwnerHealth - aCurrentHealth;
+    return !aIsDead && aMsSinceLocalChange >= kRemoteHealthQuietMs &&
+        (cDifference > kRemoteHealthTolerance || cDifference < -kRemoteHealthTolerance);
+}
+
+static_assert(kOwnerHealthSettleMs > kRemoteHealthQuietMs, "copies must be quiet when the settled absolute arrives");
+
+[[nodiscard]] inline constexpr bool ShouldSendSettledHealth(const bool aSettled, const int64_t aMsSinceHealthChange) noexcept
+{
+    return !aSettled && aMsSinceHealthChange >= kOwnerHealthSettleMs;
+}
+
+/**
+ * @brief EVB-REV-CMB-01 F3: before AUD-CMB-01 the attacker's lethal blow ran the native damage path with the local
+ * player as hitter, so KillImpl recorded the player as killer (crime, OnDeath(akKiller), story-manager kill events).
+ * The copy now dies from the owner's NotifyDeathStateChange; when it arrives within kLethalHitCreditMs of a floored
+ * lethal hit by the local player on that actor, the copy is killed with the player as attacker, as before.
+ */
+inline constexpr int64_t kLethalHitCreditMs = 5000;
+
+[[nodiscard]] inline constexpr bool ShouldCreditLocalKiller(const bool aHasFlooredLethalHit, const int64_t aMsSinceLethalHit) noexcept
+{
+    return aHasFlooredLethalHit && aMsSinceLethalHit >= 0 && aMsSinceLethalHit < kLethalHitCreditMs;
+}
+
+/**
+ * @brief AUD-CMB-01/03: a hit by the local player runs the native damage path on a living remote actor only when it
+ * cannot be lethal. A lethal hit is still broadcast in full, but the local copy is lowered to RemoteHealthAfterChange
+ * instead, so it cannot run KillImpl, enter essential bleedout or open the forced death animation before its owner
+ * decides. Local hittees and remote corpses keep the native path.
+ */
+[[nodiscard]] inline constexpr bool ShouldApplyHitNatively(
+    const bool aHitteeIsRemote, const bool aHitteeIsDead, const bool aWouldKill) noexcept
+{
+    return !aHitteeIsRemote || aHitteeIsDead || !aWouldKill;
 }
 
 /**
@@ -382,5 +472,16 @@ enum class MountReadiness : uint8_t
     const bool aHasPlayer, const bool aIsOnMount, const bool aHasTargetCell) noexcept
 {
     return aHasPlayer && !aIsOnMount && aHasTargetCell;
+}
+
+/**
+ * @brief EVR-01 (Astra audit, 2026-12-05): the owner's last sent death state may advance only when the transport admits
+ * the RequestDeathStateChange. Advancing it before Send made a refused transition permanently ineligible while the
+ * native state stayed the same, and under AUD-CMB-01 the owner's message is the only way a remote copy dies, so a lost
+ * death left a standing 1 HP copy. Returns the new sent mark.
+ */
+[[nodiscard]] inline constexpr bool NextSentDeathState(const bool aSentIsDead, const bool aNativeIsDead, const bool aAdmitted) noexcept
+{
+    return aAdmitted ? aNativeIsDead : aSentIsDead;
 }
 } // namespace ActorNativeGuard

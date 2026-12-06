@@ -14,6 +14,7 @@
 #include <Combat/CombatController.h>
 
 #include <Events/HealthChangeEvent.h>
+#include <ActorNativeGuard.h>
 #include <Services/InventoryMutation.h>
 #include <Events/MountEvent.h>
 #include <Events/DialogueEvent.h>
@@ -927,7 +928,7 @@ bool Actor::IsEssentialEx() const noexcept
     return pBase && pBase->actorData.IsEssential();
 }
 
-void Actor::Kill() noexcept
+void Actor::Kill(Actor* apKiller) noexcept
 {
     // Never kill players
     ActorExtension* pExtension = GetExtension();
@@ -942,7 +943,7 @@ void Actor::Kill() noexcept
     const bool cPrevForceAnimation = g_forceAnimation;
     if (pExtension->IsRemote())
         g_forceAnimation = true;
-    KillImpl(nullptr, 100.f, true, true);
+    KillImpl(apKiller, 100.f, true, true);
     g_forceAnimation = cPrevForceAnimation;
 
     // Papyrus kill will not go through if it is queued by a kill move
@@ -1102,10 +1103,20 @@ bool TP_MAKE_THISCALL(HookDamageActor, Actor, float aDamage, Actor* apHitter, bo
         const auto* pExHitter = apHitter->GetExtension();
         if (pExHitter->IsLocalPlayer())
         {
-            World::Get().GetRunner().Trigger(HealthChangeEvent(apThis->formID, -realDamage));
+            const bool cFloored = !ActorNativeGuard::ShouldApplyHitNatively(pExHittee->IsRemote(), apThis->IsDead(), wouldKill);
+            World::Get().GetRunner().Trigger(HealthChangeEvent(apThis->formID, -realDamage, cFloored));
+            if (cFloored)
+            {
+                // AUD-CMB-01/03: the owner applies this delta natively and decides death or essential bleedout; its
+                // NotifyDeathStateChange kills this copy. Lower the copy without crossing zero, exactly as a broadcast
+                // delta would, and report the would-kill result as for every other hit not applied natively here.
+                apThis->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth,
+                                        ActorNativeGuard::RemoteHealthAfterChange(false, currentHealth - realDamage));
+                return wouldKill;
+            }
             // 1.7.104.0 RealDamageActor (ID 37335) -> RestoreActorValue -> KillImpl dispatches ActionRagdollInstant
-            // via ActorMediator::PerformAction (ID 38949). If the local player lands a lethal blow on a remote NPC,
-            // allow the death ragdoll action through HookPerformAction without echoing a network ActionEvent.
+            // via ActorMediator::PerformAction (ID 38949). Lethal blows on living remote actors returned above; this
+            // keeps the previous forced-animation scope for hits on remote corpses.
             const bool cAllowRemoteKillAnim = pExHittee->IsRemote() && wouldKill;
             const bool cPrevForceAnimation = g_forceAnimation;
             if (cAllowRemoteKillAnim)

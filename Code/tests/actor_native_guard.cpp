@@ -197,20 +197,32 @@ TEST_CASE("ActorNativeGuard enforces #69 loadedCellData, #645 essential zero-HP,
     CHECK(CanMoveActorToCell(true, true, false));
     CHECK(CanMoveActorToCell(true, true, true));
 
-    // #645: Zero-health broadcast must never invoke Kill() on players, essential NPCs, or already-dead actors,
-    // and ClampRemoteHealthBeforeForce must keep essential/player remote health > 0 before ForceActorValue.
+    // #645: Zero-health broadcast must never invoke Kill() on players, essential NPCs, or already-dead actors
+    // (owner-side decision since AUD-CMB-01).
     CHECK(ShouldKillRemoteOnZeroHealth(false, false, false, 0.f));
     CHECK(ShouldKillRemoteOnZeroHealth(false, false, false, -25.f));
     CHECK_FALSE(ShouldKillRemoteOnZeroHealth(false, false, false, 1.f));
     CHECK_FALSE(ShouldKillRemoteOnZeroHealth(true, false, false, 0.f));
     CHECK_FALSE(ShouldKillRemoteOnZeroHealth(false, true, false, 0.f));
     CHECK_FALSE(ShouldKillRemoteOnZeroHealth(false, false, true, 0.f));
-    CHECK(ClampRemoteHealthBeforeForce(false, true, false, 0.f) == 1.f);
-    CHECK(ClampRemoteHealthBeforeForce(false, true, false, -40.f) == 1.f);
-    CHECK(ClampRemoteHealthBeforeForce(true, false, false, -10.f) == 1.f);
-    CHECK(ClampRemoteHealthBeforeForce(false, true, false, 25.f) == 25.f);
-    CHECK(ClampRemoteHealthBeforeForce(false, false, false, 0.f) == 0.f);
-    CHECK(ClampRemoteHealthBeforeForce(false, false, true, 0.f) == 0.f);
+
+    // AUD-CMB-01 (supersedes the #645 essential/player clamp): a non-owner never takes any living remote actor to
+    // zero before ForceActorValue, ordinary NPCs included. Dead copies keep the value they are given.
+    CHECK(RemoteHealthAfterChange(false, 0.f) == 1.f);
+    CHECK(RemoteHealthAfterChange(false, -40.f) == 1.f);
+    CHECK(RemoteHealthAfterChange(false, -10.f) == 1.f);
+    CHECK(RemoteHealthAfterChange(false, 25.f) == 25.f);
+    CHECK(RemoteHealthAfterChange(false, 0.5f) == 0.5f);
+    CHECK(RemoteHealthAfterChange(true, 0.f) == 0.f);
+    CHECK(RemoteHealthAfterChange(true, -10.f) == -10.f);
+
+    // AUD-CMB-01/03: the local player's lethal hit on a living remote actor never runs the native lethal path
+    // (no KillImpl, no remote essential bleedout, no forced death animation); everything else keeps the native path.
+    CHECK_FALSE(ShouldApplyHitNatively(true, false, true));
+    CHECK(ShouldApplyHitNatively(true, false, false));
+    CHECK(ShouldApplyHitNatively(true, true, true));
+    CHECK(ShouldApplyHitNatively(false, false, true));
+    CHECK(ShouldApplyHitNatively(false, false, false));
 
     // EVB-NAT-06: Deferred spawn worldspace/cell gating allows unloaded exterior cells in the same worldspace
     // while rejecting interior cells and mismatched worldspaces.
