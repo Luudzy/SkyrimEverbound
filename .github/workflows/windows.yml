@@ -28,6 +28,7 @@ on:
 env:
   BUILD_MODE: ${{ inputs.build-mode || 'releasedbg' }}
   SKYRIM_VERSION: ${{ inputs.skyrim-version || 'latest' }}
+  EVERBOUND_DEV_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/everbound-dev' }}
   # MSVC v143 toolset (VS 2022 17.14). The default newer toolset fails on
   # Code/immersive_launcher/loader/MemoryLayout.cpp:35 (C2127), see docs-everbound/EVB-002-build-baseline.md.
   VS_TOOLSET: '14.44'
@@ -40,7 +41,9 @@ jobs:
         arch: [x64]
 
     runs-on: ${{ matrix.os }}
-    if: "!contains(github.event.head_commit.message, 'ci skip')"
+    if: >-
+      ${{ (github.event_name == 'push' && github.ref == 'refs/heads/everbound-dev') ||
+          !contains(github.event.head_commit.message, 'ci skip') }}
     defaults:
       run:
         shell: bash
@@ -63,10 +66,23 @@ jobs:
           git checkout -B master HEAD
 
       - name: Resolve artifact version
-        if: ${{ inputs.upload-build-for-next-job }}
+        id: artifact-version
+        if: ${{ inputs.upload-build-for-next-job || env.EVERBOUND_DEV_PUSH == 'true' }}
         run: |
-          version="$(git describe --tags --always)"
+          if [ "$EVERBOUND_DEV_PUSH" = true ]; then
+            version="$GITHUB_SHA"
+            # A partial upload may leave artifacts from an earlier attempt in this run.
+            if [ "$GITHUB_RUN_ATTEMPT" -gt 1 ]; then
+              version="$version-attempt-$GITHUB_RUN_ATTEMPT"
+            fi
+            echo "TEST_ARTIFACT_SUFFIX=-$version" >> "$GITHUB_ENV"
+            retention=30
+          else
+            version="$(git describe --tags --always)"
+            retention=7
+          fi
           echo "ARTIFACT_VERSION=${version#v}" >> "$GITHUB_ENV"
+          echo "ARTIFACT_RETENTION_DAYS=$retention" >> "$GITHUB_ENV"
           if [ "$SKYRIM_VERSION" != "latest" ]; then
             echo "ASSET_SUFFIX=-sse${SKYRIM_VERSION}" >> "$GITHUB_ENV"
           fi
@@ -112,10 +128,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: unit-test-logs-${{ env.SKYRIM_VERSION }}-${{ env.BUILD_MODE }}-${{ matrix.arch }}
+          name: unit-test-logs-${{ env.SKYRIM_VERSION }}-${{ env.BUILD_MODE }}-${{ matrix.arch }}${{ env.TEST_ARTIFACT_SUFFIX }}
           path: ${{ runner.temp }}/unit-test-logs/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS || '7' }}
 
       - name: Generate default server config
         run: |
@@ -143,22 +159,25 @@ jobs:
           cp -r Code/skyrim_ui/dist/UI "$STR_BUILD_DIR"
 
       - name: Package build and organize directories
-        if: ${{ inputs.upload-build-for-next-job }}
+        if: ${{ steps.artifact-version.outcome == 'success' }}
         run: |
           mkdir -p str-build/SkyrimTogetherReborn str-pdb
           mv "$STR_BUILD_DIR"/* str-build/SkyrimTogetherReborn/
           cp -r GameFiles/Skyrim/* str-build/
 
       - name: Remove unnecessary build files, keep .pdb
-        if: ${{ inputs.upload-build-for-next-job }}
+        if: ${{ steps.artifact-version.outcome == 'success' }}
         run: |
           mv str-build/SkyrimTogetherReborn/SkyrimTogether.pdb str-pdb/
           mv str-build/SkyrimTogetherReborn/SkyrimTogetherServer.pdb str-pdb/
+          if [ "$EVERBOUND_DEV_PUSH" = true ]; then
+            mv str-build/SkyrimTogetherReborn/{STServer,EarlyLoad,TPProcess}.pdb str-pdb/
+          fi
           rm -f str-build/SkyrimTogetherReborn/*.pdb str-build/SkyrimTogetherReborn/*.lib str-build/SkyrimTogetherReborn/*.exp
           rm -f str-build/SkyrimTogetherReborn/*Tests.exe
 
       - name: Create Windows release zips
-        if: ${{ inputs.upload-build-for-next-job }}
+        if: ${{ steps.artifact-version.outcome == 'success' }}
         run: |
           mkdir -p release-assets
           (cd str-build && 7z a -tzip \
@@ -169,7 +188,7 @@ jobs:
             .)
 
       - name: Verify Windows playable ZIP
-        if: ${{ inputs.upload-build-for-next-job }}
+        if: ${{ steps.artifact-version.outcome == 'success' }}
         run: |
           runtime="str-build/SkyrimTogetherReborn"
           for file in \
@@ -187,6 +206,10 @@ jobs:
               exit 1
             fi
           done
+          if [ "$EVERBOUND_DEV_PUSH" = true ]; then
+            python testlab/scripts/verify_build_identity.py \
+              "$runtime/SkyrimTogether.exe" "$runtime/SkyrimTogetherServer.exe" "$runtime/STServer.dll"
+          fi
           python testlab/scripts/package_manifest.py --dir str-build --include '*' --recursive \
             --archive "release-assets/SkyrimTogether-$ARTIFACT_VERSION-windows-$ARCH$ASSET_SUFFIX.zip" \
             --out package-verification/manifest.json --sha256sums package-verification/SHA256SUMS.txt
@@ -194,32 +217,32 @@ jobs:
           ARCH: ${{ matrix.arch }}
 
       - name: Upload Windows playable ZIP verification
-        if: ${{ inputs.upload-build-for-next-job }}
+        if: ${{ steps.artifact-version.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: windows-package-verification-${{ env.ARTIFACT_VERSION }}-${{ matrix.arch }}${{ env.ASSET_SUFFIX }}
-          retention-days: 7
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS || '7' }}
           if-no-files-found: error
           path: package-verification/
 
       - name: Upload playable build
-        if: ${{ inputs.upload-build-for-next-job }}
+        if: ${{ steps.artifact-version.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: SkyrimTogether-${{ env.ARTIFACT_VERSION }}-windows-${{ matrix.arch }}${{ env.ASSET_SUFFIX }}
           # Direct downloads should receive the existing zip without another zip layer
           archive: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
-          retention-days: 7
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS || '7' }}
           if-no-files-found: error
           path: release-assets/SkyrimTogether-${{ env.ARTIFACT_VERSION }}-windows-${{ matrix.arch }}${{ env.ASSET_SUFFIX }}.zip
 
       - name: Upload debug symbols
-        if: ${{ inputs.upload-build-for-next-job }}
+        if: ${{ steps.artifact-version.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: SkyrimTogether-${{ env.ARTIFACT_VERSION }}-windows-${{ matrix.arch }}${{ env.ASSET_SUFFIX }}-debug-symbols
           # Direct downloads should receive the existing zip without another zip layer
           archive: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
-          retention-days: 7
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS || '7' }}
           if-no-files-found: error
           path: release-assets/SkyrimTogether-${{ env.ARTIFACT_VERSION }}-windows-${{ matrix.arch }}${{ env.ASSET_SUFFIX }}-debug-symbols.zip
