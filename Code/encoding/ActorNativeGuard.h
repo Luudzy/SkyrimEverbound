@@ -747,4 +747,16 @@ inline constexpr uint32_t kSaveLoadDeferInitFormsFlag = 1u << 4;
         return false;
     return !aHasPlayerCell || aTargetCellFormId == 0u || aTargetCellFormId != aPlayerCellFormId;
 }
+
+/**
+ * @brief Adapted from TiltedEvolutionScriptFixes 869aa9ea: quantize party HUD health percentage to whole percents
+ * in [0, 100] rounding upward so any positive fractional HP stays >= 1 (0 still means dead) while combat
+ * regeneration does not trigger continuous CEF overlay redraws every tick. Non-finite or <= 0 values map to 0.
+ */
+[[nodiscard]] inline float QuantizeHealthPercent(const float aRawPercentage) noexcept
+{
+    if (!std::isfinite(aRawPercentage) || aRawPercentage <= 0.f)
+        return 0.f;
+    return std::min(100.f, std::ceil(aRawPercentage));
+}
 } // namespace ActorNativeGuard

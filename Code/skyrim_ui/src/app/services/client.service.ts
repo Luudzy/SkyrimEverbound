@@ -510,9 +510,18 @@ export class ClientService implements OnDestroy {
     });
   }
 
+  private normalizeHealthPercent(health: number): number {
+    if (!Number.isFinite(health) || health <= 0) {
+      return 0;
+    }
+    return Math.min(100, Math.ceil(health));
+  }
+
   private onSetHealth(playerId: number, health: number) {
     this.zone.run(() => {
-      this.healthChange.next(new Player({ id: playerId, health: health }));
+      this.healthChange.next(
+        new Player({ id: playerId, health: this.normalizeHealthPercent(health) }),
+      );
     });
   }
 
@@ -552,7 +561,11 @@ export class ClientService implements OnDestroy {
     }
     this.zone.run(() => {
       this.isLoadedChange.next(
-        new Player({ id: playerId, isLoaded: true, health: health }),
+        new Player({
+          id: playerId,
+          isLoaded: true,
+          health: this.normalizeHealthPercent(health),
+        }),
       );
     });
   }

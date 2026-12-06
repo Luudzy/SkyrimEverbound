@@ -105,6 +105,7 @@ private:
 
     bool m_active = false;
     bool m_inGame = false;
+    float m_previousHealthPercentage{-1.f};
 
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_connectedConnection;

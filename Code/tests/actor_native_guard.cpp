@@ -460,4 +460,18 @@ TEST_CASE("ActorNativeGuard gates LoadCell deferred form init and foreign worlds
     CHECK_FALSE(ShouldSkipAssignedRemoteInteriorMove(false, true, 0x165A9u, 0x165A9u));
     CHECK_FALSE(ShouldSkipAssignedRemoteInteriorMove(true, true, 0x165A8u, 0x165A9u));
     CHECK_FALSE(ShouldSkipAssignedRemoteInteriorMove(true, false, 0x165A8u, 0u));
+
+    // 869aa9ea: quantize HUD health percentage upward to whole [0, 100] so 0 still means dead,
+    // fractional combat regen does not redraw every tick, and non-finite/negative/over-100 values are bounded.
+    CHECK(QuantizeHealthPercent(0.f) == Approx(0.f));
+    CHECK(QuantizeHealthPercent(-5.f) == Approx(0.f));
+    CHECK(QuantizeHealthPercent(std::numeric_limits<float>::quiet_NaN()) == Approx(0.f));
+    CHECK(QuantizeHealthPercent(std::numeric_limits<float>::infinity()) == Approx(0.f));
+    CHECK(QuantizeHealthPercent(-std::numeric_limits<float>::infinity()) == Approx(0.f));
+    CHECK(QuantizeHealthPercent(0.01f) == Approx(1.f));
+    CHECK(QuantizeHealthPercent(0.4f) == Approx(1.f));
+    CHECK(QuantizeHealthPercent(50.f) == Approx(50.f));
+    CHECK(QuantizeHealthPercent(99.01f) == Approx(100.f));
+    CHECK(QuantizeHealthPercent(100.f) == Approx(100.f));
+    CHECK(QuantizeHealthPercent(135.f) == Approx(100.f));
 }

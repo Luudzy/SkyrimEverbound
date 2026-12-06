@@ -1,5 +1,7 @@
 #include <TiltedOnlinePCH.h>
 
+#include <cmath>
+
 #include <Services/OverlayService.h>
 
 #include <OverlayApp.hpp>
@@ -96,14 +98,18 @@ String GetCellName(const GameId& aWorldSpaceId, const GameId& aCellId) noexcept
 
 float CalculateHealthPercentage(Actor* apActor) noexcept
 {
+    if (!apActor)
+        return 0.f;
+
     const float maxHealth = apActor->GetActorPermanentValue(ActorValueInfo::kHealth);
     const float tempModHealth = apActor->healthModifiers.temporaryModifier;
+    const float totalHealth = maxHealth + tempModHealth;
 
-    if (maxHealth == 0.f)
+    if (maxHealth <= 0.f || totalHealth <= 0.f)
         return 0.f;
     const float health = apActor->GetActorValue(ActorValueInfo::kHealth);
 
-    float percentage = health / (maxHealth + tempModHealth) * 100.f;
+    float percentage = health / totalHealth * 100.f;
     if (percentage < 0.f)
         percentage = 0.f;
 
@@ -266,7 +272,7 @@ void OverlayService::SetPlayerHealthPercentage(uint32_t aFormId) const noexcept
         return;
     }
 
-    float percentage = CalculateHealthPercentage(pActor);
+    const float percentage = ActorNativeGuard::QuantizeHealthPercent(CalculateHealthPercentage(pActor));
 
     auto view = m_world.view<FormIdComponent, PlayerComponent>();
     auto entityIt = std::find_if(view.begin(), view.end(), [view, aFormId](auto aEntity) { return view.get<FormIdComponent>(aEntity).Id == aFormId; });
@@ -304,6 +310,7 @@ void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
 
 void OverlayService::OnDisconnectedEvent(const DisconnectedEvent&) noexcept
 {
+    m_previousHealthPercentage = -1.f;
     static_cast<::OverlayClient*>(m_pOverlay->GetClient())->ClearConnectRequest();
     m_pOverlay->ExecuteAsync("disconnect");
 }
@@ -323,7 +330,7 @@ void OverlayService::OnWaitingFor3DRemoved(entt::registry& aRegistry, entt::enti
         return;
     }
 
-    float percentage = CalculateHealthPercentage(pActor);
+    const float percentage = ActorNativeGuard::QuantizeHealthPercent(CalculateHealthPercentage(pActor));
 
     auto pArguments = CefListValue::Create();
     pArguments->SetInt(0, pPlayerComponent->Id);
@@ -472,7 +479,7 @@ void OverlayService::OnNotifyTeleport(const NotifyTeleport& acMessage) noexcept
 
 void OverlayService::OnNotifyPlayerHealthUpdate(const NotifyPlayerHealthUpdate& acMessage) noexcept
 {
-    const float percentage = acMessage.Percentage >= 0.f ? acMessage.Percentage : 0.f;
+    const float percentage = ActorNativeGuard::QuantizeHealthPercent(acMessage.Percentage);
 
     auto pArguments = CefListValue::Create();
     pArguments->SetInt(0, acMessage.PlayerId);
@@ -482,12 +489,14 @@ void OverlayService::OnNotifyPlayerHealthUpdate(const NotifyPlayerHealthUpdate& 
 
 void OverlayService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept
 {
+    m_previousHealthPercentage = -1.f;
     if (acEvent.IsLeader)
         m_world.GetOverlayService().GetOverlayApp()->ExecuteAsync("partyCreated");
 }
 
 void OverlayService::OnPartyLeftEvent(const PartyLeftEvent& acEvent) noexcept
 {
+    m_previousHealthPercentage = -1.f;
     m_world.GetOverlayService().GetOverlayApp()->ExecuteAsync("partyLeft");
 }
 
@@ -532,16 +541,16 @@ void OverlayService::RunPlayerHealthUpdates() noexcept
 
     lastSendTimePoint = now;
 
-    static float s_previousPercentage = -1.f;
-
-    const float newPercentage = CalculateHealthPercentage(PlayerCharacter::Get());
-    if (newPercentage == s_previousPercentage)
+    // The party UI shows a bar, so whole percents are enough. Round up so that 0 still means dead.
+    // Without rounding, regeneration in combat changes the value on every tick and each update
+    // makes the overlay redraw (adapted from TiltedEvolutionScriptFixes 869aa9ea).
+    const float newPercentage = ActorNativeGuard::QuantizeHealthPercent(CalculateHealthPercentage(PlayerCharacter::Get()));
+    if (newPercentage == m_previousHealthPercentage)
         return;
-
-    s_previousPercentage = newPercentage;
 
     RequestPlayerHealthUpdate request{};
     request.Percentage = newPercentage;
 
-    m_transport.Send(request);
+    if (m_transport.Send(request))
+        m_previousHealthPercentage = newPercentage;
 }

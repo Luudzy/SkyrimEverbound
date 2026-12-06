@@ -6,6 +6,7 @@ import {
   Observable,
   of,
   pluck,
+  Subject,
   Subscription,
 } from 'rxjs';
 import { filter, map } from 'rxjs/operators';
@@ -23,6 +24,9 @@ import { Sound, SoundService } from './sound.service';
 })
 export class GroupService implements OnDestroy {
   public group = new BehaviorSubject<Group | undefined>(undefined);
+
+  /** Emits the id of a party member whose whole-percent health actually changed. */
+  public memberHealthChange = new Subject<number>();
 
   private debugSubscription: Subscription;
   private connectionSubscription: Subscription;
@@ -65,6 +69,7 @@ export class GroupService implements OnDestroy {
     this.levelSubscription.unsubscribe();
     this.cellSubscription.unsubscribe();
     this.loadedSubscription.unsubscribe();
+    this.memberHealthChange.complete();
   }
 
   private onDebug() {
@@ -100,9 +105,12 @@ export class GroupService implements OnDestroy {
         if (group) {
           const foundPlayer = this.playerListService.getPlayerById(player.id);
 
-          if (foundPlayer) {
+          if (foundPlayer && foundPlayer.health !== player.health) {
             foundPlayer.health = player.health;
-            this.updateGroup();
+            if (group.members.includes(foundPlayer.id)) {
+              this.updateGroup();
+              this.memberHealthChange.next(foundPlayer.id);
+            }
           }
         }
       },
