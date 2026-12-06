@@ -3,6 +3,8 @@
 
 #include <ActorNativeGuard.h>
 
+#include <array>
+
 using namespace ActorNativeGuard;
 
 TEST_CASE("ActorNativeGuard enforces 1.7.104 InitiateMountPackage readiness preconditions", "[actor.native]")
@@ -243,4 +245,104 @@ TEST_CASE("ActorNativeGuard enforces #69 loadedCellData, #645 essential zero-HP,
     CHECK_FALSE(CanPlayerTeleportToPeer(true, true, true));
     CHECK_FALSE(CanPlayerTeleportToPeer(false, false, true));
     CHECK_FALSE(CanPlayerTeleportToPeer(true, false, false));
+}
+
+TEST_CASE("ActorNativeGuard defers a temporary remote spawn whose native actor was lost (BUG-05)", "[actor.native]")
+{
+    using namespace ActorNativeGuard;
+    // A remote player's temporary actor vanished during OnCharacterSpawn: keep the reliable spawn for RunSpawnUpdates.
+    CHECK(ShouldDeferLostRemoteSpawn(true, true, false));
+    // Static references are rediscovered and request assignment again; nothing to defer.
+    CHECK_FALSE(ShouldDeferLostRemoteSpawn(false, true, false));
+    // A disconnect or reconnect during the native calls invalidates the spawn.
+    CHECK_FALSE(ShouldDeferLostRemoteSpawn(true, false, false));
+    // A reentrant spawn already bound this server id: deferring would create a duplicate actor.
+    CHECK_FALSE(ShouldDeferLostRemoteSpawn(true, true, true));
+}
+
+TEST_CASE("ActorNativeGuard never keeps or reuses a lost temporary spawn's form id (EVB-REV-BUG05-01 F1)", "[actor.native]")
+{
+    using namespace ActorNativeGuard;
+    // 2026-12-05: FF000CF5 was lost by the player spawn and reused by a Noble NPC 2 ms later.
+    CHECK(ShouldReleaseLostSpawnCache(0xFF000CF5u, 0xFF000CF5u));
+    // The entity already moved on to another actor: leave its binding alone.
+    CHECK_FALSE(ShouldReleaseLostSpawnCache(0xFF000D00u, 0xFF000CF5u));
+    CHECK_FALSE(ShouldReleaseLostSpawnCache(0u, 0u));
+    // A cached id is usable only while it resolves, no other entity binds or caches it, and a temporary id is still ours.
+    CHECK(IsCachedSpawnActorUsable(true, false, false, true, true));
+    CHECK(IsCachedSpawnActorUsable(true, false, false, false, false)); // static reference: remote flag not required
+    CHECK_FALSE(IsCachedSpawnActorUsable(true, true, false, true, true));
+    CHECK_FALSE(IsCachedSpawnActorUsable(false, false, false, true, true));
+    // F1-R2-1: an undiscovered engine actor reused the temporary id (resolves, unbound, but not created as remote).
+    CHECK_FALSE(IsCachedSpawnActorUsable(true, false, false, true, false));
+    // F1-R2-1: another pending remote spawn caches the same id.
+    CHECK_FALSE(IsCachedSpawnActorUsable(true, false, true, true, true));
+    CHECK(IsTemporaryReferenceId(0xFF000CF5u));
+    CHECK_FALSE(IsTemporaryReferenceId(0x0009B0DDu));
+}
+
+TEST_CASE("ActorNativeGuard binds a discovered temporary actor only to its single remote claimant (EVB-REV-BUG05-01 F1-R2-1)", "[actor.native]")
+{
+    using namespace ActorNativeGuard;
+    CHECK(DecideCachedActorBinding(1, true, true) == CachedActorBinding::Bind);
+    // An engine NPC that reused a lost temporary id must be discovered as itself, never hijacked as the remote player.
+    CHECK(DecideCachedActorBinding(1, true, false) == CachedActorBinding::ReleaseAndDiscover);
+    CHECK(DecideCachedActorBinding(2, true, false) == CachedActorBinding::ReleaseAndDiscover);
+    // Two pending entities claim one of our actors: nobody can prove ownership, so each recreates its own.
+    CHECK(DecideCachedActorBinding(2, true, true) == CachedActorBinding::ReleaseAndDelete);
+    // Static references keep the pre-existing behaviour.
+    CHECK(DecideCachedActorBinding(1, false, false) == CachedActorBinding::Bind);
+}
+
+TEST_CASE("ActorNativeGuard lets a new spawn refresh a stuck pending remote actor (EVB-REV-BUG05-01 F2)", "[actor.native]")
+{
+    using namespace ActorNativeGuard;
+    // Pending, never created (or out of deferred attempts): the server's next spawn must not be dropped.
+    CHECK(ShouldRefreshPendingRemoteSpawn(true, false, false, false));
+    // Created and waiting for 3D, or already bound to a form: keep the existing actor (no duplicate).
+    CHECK_FALSE(ShouldRefreshPendingRemoteSpawn(true, false, true, false));
+    CHECK_FALSE(ShouldRefreshPendingRemoteSpawn(true, true, false, false));
+    // Fully spawned remote actors keep the existing "already spawned" behaviour.
+    CHECK_FALSE(ShouldRefreshPendingRemoteSpawn(false, true, true, false));
+    // N2: a spawn older than the pending entity's ownership epoch never replaces it.
+    CHECK_FALSE(ShouldRefreshPendingRemoteSpawn(true, false, false, true));
+}
+
+TEST_CASE("ActorNativeGuard resolves a temporary id shared by pending claims independently of order (EVB-REV-BUG05-01 F1-R3-1)", "[actor.native]")
+{
+    using namespace ActorNativeGuard;
+    struct Claim
+    {
+        uint32_t CachedRefId;
+    };
+    const auto cCachedOf = [](Claim& aClaim) -> uint32_t& { return aClaim.CachedRefId; };
+    constexpr uint32_t kShared = 0xFF000CF5u;
+
+    // Both processing orders of RunSpawnUpdates: P1 lost X, our own Actor::Create reused X for P2, both cache it.
+    for (const bool cReversed : {false, true})
+    {
+        std::array<Claim, 3> claims{Claim{kShared}, Claim{kShared}, Claim{0xFF000D00u}};
+        const std::array<size_t, 2> cOrder = cReversed ? std::array<size_t, 2>{1, 0} : std::array<size_t, 2>{0, 1};
+        uint32_t deletions = 0;
+        for (const size_t cSelf : cOrder)
+        {
+            if (claims[cSelf].CachedRefId != kShared)
+                continue;
+            const auto cDecision = ResolveCachedClaims(claims, cCachedOf, kShared, true, true);
+            deletions += cDecision == CachedActorBinding::ReleaseAndDelete ? 1u : 0u;
+        }
+        // Nobody keeps the shared actor, it is deleted exactly once, and the unrelated claim is untouched.
+        CHECK(claims[0].CachedRefId == 0u);
+        CHECK(claims[1].CachedRefId == 0u);
+        CHECK(claims[2].CachedRefId == 0xFF000D00u);
+        CHECK(deletions == 1u);
+    }
+
+    // A single remote claimant keeps its actor; an engine reuse of the id is released for every claimant.
+    std::array<Claim, 2> single{Claim{kShared}, Claim{0u}};
+    CHECK(ResolveCachedClaims(single, cCachedOf, kShared, true, true) == CachedActorBinding::Bind);
+    CHECK(single[0].CachedRefId == kShared);
+    CHECK(ResolveCachedClaims(single, cCachedOf, kShared, true, false) == CachedActorBinding::ReleaseAndDiscover);
+    CHECK(single[0].CachedRefId == 0u);
+    CHECK(ReleaseCachedClaims(single, cCachedOf, 0u) == 0u);
 }

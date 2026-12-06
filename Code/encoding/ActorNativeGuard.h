@@ -439,6 +439,126 @@ inline constexpr int64_t kLethalHitCreditMs = 5000;
 }
 
 /**
+ * @brief BUG-05 (2026-12-05 two-client session): a reliable CharacterSpawnRequest for a temporary actor (players,
+ * summons, dynamic NPCs) must survive the loss of the native reference OnCharacterSpawn created for it (MoveTo,
+ * SetActorValues or Respawn can end with the form id gone or reused). The server sends the spawn once per relevance
+ * change, so dropping it hid a remote player until that player changed cells again. Defer to RunSpawnUpdates, which
+ * creates the actor once its position is in the loaded area, unless the session changed or another binding for the
+ * same server id appeared meanwhile. Static references keep their pre-existing abort behaviour and are not deferred.
+ */
+[[nodiscard]] inline constexpr bool ShouldDeferLostRemoteSpawn(
+    const bool aCreatedTempActor, const bool aSessionCurrent, const bool aServerIdAlreadyBound) noexcept
+{
+    return aCreatedTempActor && aSessionCurrent && !aServerIdAlreadyBound;
+}
+
+/**
+ * @brief EVB-REV-BUG05-01 F1: a temporary actor lost while CreateCharacterForEntity prepares it must not stay cached.
+ * Its form id is reused at once (the 2026-12-05 log shows reuse within 2 ms), and a stale CachedRefId would make
+ * RunSpawnUpdates move, and OnActorAdded bind, the unrelated actor that now owns it. Release only our own id.
+ */
+[[nodiscard]] inline constexpr bool ShouldReleaseLostSpawnCache(const uint32_t aCachedRefId, const uint32_t aLostFormId) noexcept
+{
+    return aLostFormId != 0u && aCachedRefId == aLostFormId;
+}
+
+/** @brief Temporary references (created by Actor::Create for remote spawns) live in the 0xFF form id range. */
+[[nodiscard]] inline constexpr bool IsTemporaryReferenceId(const uint32_t aFormId) noexcept
+{
+    return (aFormId & 0xFF000000u) == 0xFF000000u;
+}
+
+/**
+ * @brief EVB-REV-BUG05-01 F1 / F1-R2-1: a pending entity may reuse its cached actor only while the form id resolves, no
+ * other entity binds or caches it, and, for a temporary id, the actor is still one we created as remote (Actor::Create
+ * marks it remote; an engine actor that reused the id starts with a cleared extension). Otherwise the id belongs to
+ * someone else and must not be moved or bound.
+ */
+[[nodiscard]] inline constexpr bool IsCachedSpawnActorUsable(
+    const bool aResolves, const bool aBoundByOtherEntity, const bool aCachedByOtherEntity, const bool aIsTemporaryId,
+    const bool aIsRemote) noexcept
+{
+    return aResolves && !aBoundByOtherEntity && !aCachedByOtherEntity && (!aIsTemporaryId || aIsRemote);
+}
+
+enum class CachedActorBinding : uint8_t
+{
+    Bind,               // exactly one pending entity claims the actor and it is ours
+    ReleaseAndDiscover, // a temporary id reused by an actor we did not create: drop the claims, treat it as new
+    ReleaseAndDelete,   // several pending entities claim one of our temporary actors: none can prove ownership
+};
+
+/**
+ * @brief EVB-REV-BUG05-01 F1-R2-1: OnActorAdded binds a discovered actor to the pending entity whose CachedRefId matches.
+ * For a temporary id that match is only trusted when a single entity claims it and the actor is remote. Ambiguous claims
+ * on our own actor delete it so every claimant recreates its own; a non-remote actor is a foreign reuse. Non-temporary
+ * (static) references keep the pre-existing behaviour.
+ */
+[[nodiscard]] inline constexpr CachedActorBinding DecideCachedActorBinding(
+    const uint32_t aClaimants, const bool aIsTemporaryId, const bool aIsRemote) noexcept
+{
+    if (!aIsTemporaryId)
+        return CachedActorBinding::Bind;
+    if (!aIsRemote)
+        return CachedActorBinding::ReleaseAndDiscover;
+    return aClaimants <= 1u ? CachedActorBinding::Bind : CachedActorBinding::ReleaseAndDelete;
+}
+
+/**
+ * @brief EVB-REV-BUG05-01 F1-R3-1: clears aFormId from every claim in aClaims. aCachedRefOf(claim) returns a reference to
+ * that claim's cached form id. Returns the number of claims released.
+ */
+template <class Range, class Projection>
+uint32_t ReleaseCachedClaims(Range&& aClaims, Projection&& aCachedRefOf, const uint32_t aFormId) noexcept
+{
+    uint32_t released = 0;
+    if (aFormId == 0u)
+        return released;
+    for (auto&& claim : aClaims)
+    {
+        uint32_t& cachedRefId = aCachedRefOf(claim);
+        if (cachedRefId == aFormId)
+        {
+            cachedRefId = 0u;
+            ++released;
+        }
+    }
+    return released;
+}
+
+/**
+ * @brief EVB-REV-BUG05-01 F1-R3-1: one order-independent decision for a cached actor id shared by pending claims. Counts
+ * every claim on aFormId, applies DecideCachedActorBinding and, unless it binds, releases the id from all claimants at
+ * once, so the outcome never depends on which claimant is processed first. The caller deletes the actor on
+ * ReleaseAndDelete.
+ */
+template <class Range, class Projection>
+CachedActorBinding ResolveCachedClaims(
+    Range&& aClaims, Projection&& aCachedRefOf, const uint32_t aFormId, const bool aIsTemporaryId, const bool aIsRemote) noexcept
+{
+    uint32_t claimants = 0;
+    for (auto&& claim : aClaims)
+        claimants += aCachedRefOf(claim) == aFormId ? 1u : 0u;
+    const auto cDecision = DecideCachedActorBinding(claimants, aIsTemporaryId, aIsRemote);
+    if (cDecision != CachedActorBinding::Bind)
+        ReleaseCachedClaims(aClaims, aCachedRefOf, aFormId);
+    return cDecision;
+}
+
+/**
+ * @brief EVB-REV-BUG05-01 F2: the server re-sends CharacterSpawnRequest on grid shifts and cell changes without a
+ * prior NotifyRemoveCharacter. A pending entity (WaitingFor3D, no FormIdComponent) without a usable cached actor, for
+ * example one that exhausted its deferred creation attempts, must take the new spawn instead of rejecting it as
+ * already spawned, or the remote actor stays hidden.
+ */
+[[nodiscard]] inline constexpr bool ShouldRefreshPendingRemoteSpawn(
+    const bool aHasWaitingFor3D, const bool aHasFormIdComponent, const bool aCachedActorUsable,
+    const bool aPendingEpochNewerThanMessage) noexcept
+{
+    return aHasWaitingFor3D && !aHasFormIdComponent && !aCachedActorUsable && !aPendingEpochNewerThanMessage;
+}
+
+/**
  * @brief Gates deferred remote spawns in RunSpawnUpdates without dropping unloaded exterior cells.
  * Exterior TESObjectCELL forms are lazy-loaded in Skyrim SE so TESForm::GetById may return nullptr;
  * reject interior cells (resolved worldspace == 0) and any known worldspace mismatch, while allowing
