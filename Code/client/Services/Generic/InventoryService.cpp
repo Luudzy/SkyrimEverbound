@@ -21,6 +21,7 @@
 #include <Events/EquipmentChangeEvent.h>
 
 #include <World.h>
+#include <ActorNativeGuard.h>
 #include <EngineBridge/ActorBindingTracker.h>
 #include <Games/Skyrim/Interface/UI.h>
 #include <PlayerCharacter.h>
@@ -931,14 +932,14 @@ void InventoryService::RunWeaponStateUpdates() noexcept
         bool isWeaponDrawn = pActor->actorState.IsWeaponDrawn();
         if (isWeaponDrawn != localComponent.IsWeaponDrawn)
         {
-            localComponent.IsWeaponDrawn = isWeaponDrawn;
-
             DrawWeaponRequest request;
             request.Id = localComponent.Id;
             request.IsWeaponDrawn = isWeaponDrawn;
             request.OwnershipEpoch = localComponent.OwnershipEpoch;
 
-            m_transport.Send(request);
+            // QA-DEF-02 (EVR-01 sibling): advance local drawn cache only when transport admits the request.
+            localComponent.IsWeaponDrawn = ActorNativeGuard::NextAdmittedWeaponDrawnState(
+                localComponent.IsWeaponDrawn, isWeaponDrawn, m_transport.Send(request));
         }
     }
 }

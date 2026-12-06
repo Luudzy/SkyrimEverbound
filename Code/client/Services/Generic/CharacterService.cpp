@@ -129,11 +129,36 @@ void CharacterService::DeleteRemoteEntityComponents(entt::entity aEntity) const 
 
 void CharacterService::DeclineOwnership(const uint32_t aServerId, const uint32_t aOwnershipEpoch) const noexcept
 {
+    constexpr size_t kMaxPendingOwnershipDeclines = 1024;
+
     RequestOwnershipTransfer request{};
     request.ServerId = aServerId;
     request.OwnershipEpoch = aOwnershipEpoch;
     request.Reason = OwnershipReleaseReason::DeclineGrant;
-    m_transport.Send(request);
+    if (m_transport.Send(request))
+    {
+        if (const auto it = m_pendingOwnershipDeclines.find(aServerId);
+            it != m_pendingOwnershipDeclines.end() && it->second <= aOwnershipEpoch)
+            m_pendingOwnershipDeclines.erase(it);
+        return;
+    }
+
+    // QA-DEF-03 (EVR-01 sibling): retain refused DeclineGrant requests so RunPendingOwnershipDeclines
+    // retries them instead of leaving split-brain ownership between server and client.
+    if (auto it = m_pendingOwnershipDeclines.find(aServerId); it != m_pendingOwnershipDeclines.end())
+    {
+        if (aOwnershipEpoch > it->second)
+            it.value() = aOwnershipEpoch;
+    }
+    else if (m_pendingOwnershipDeclines.size() < kMaxPendingOwnershipDeclines)
+    {
+        m_pendingOwnershipDeclines.emplace(aServerId, aOwnershipEpoch);
+    }
+    else
+    {
+        spdlog::warn("Pending ownership decline queue full ({}); dropped decline for server id {:X} epoch {}",
+            kMaxPendingOwnershipDeclines, aServerId, aOwnershipEpoch);
+    }
 }
 
 namespace
@@ -601,6 +626,7 @@ void CharacterService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     RunSpawnUpdates();
     RunLocalUpdates();
     RunFactionsUpdates();
+    RunPendingOwnershipDeclines();
     RunRemoteUpdates(acUpdateEvent);
     RunExperienceUpdates();
     ApplyCachedWeaponDraws(acUpdateEvent);
@@ -680,6 +706,7 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     }
 
     m_pendingLeveledConforms.clear();
+    m_pendingOwnershipDeclines.clear();
     m_weaponDrawUpdates.clear();
 }
 
@@ -1458,6 +1485,8 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
 void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage) const noexcept
 {
+    m_pendingOwnershipDeclines.erase(acMessage.ServerId);
+
     auto view = m_world.view<RemoteComponent>();
 
     const auto itor = std::find_if(std::begin(view), std::end(view), [id = acMessage.ServerId, view](entt::entity entity) { return view.get<RemoteComponent>(entity).Id == id; });
@@ -2930,6 +2959,7 @@ void CharacterService::RunFactionsUpdates() const noexcept
     lastSendTimePoint = now;
 
     RequestFactionsChanges message;
+    Vector<std::pair<entt::entity, Factions>> pendingFactionCaches;
 
     auto factionedActors = m_world.view<LocalComponent, CacheComponent, FormIdComponent>();
     for (auto entity : factionedActors)
@@ -2949,14 +2979,86 @@ void CharacterService::RunFactionsUpdates() const noexcept
         if (cacheComponent.FactionsContent == factions)
             continue;
 
-        cacheComponent.FactionsContent = factions;
-
-        // If not send the current factions and replace the cached factions
+        // QA-DEF-03 (EVR-01 sibling): defer advancing cacheComponent.FactionsContent until
+        // m_transport.Send(message) admits the packet.
         message.Changes[localComponent.Id] = factions;
+        pendingFactionCaches.emplace_back(entity, std::move(factions));
     }
 
-    if (!message.Changes.empty())
-        m_transport.Send(message);
+    if (!message.Changes.empty() && m_transport.Send(message))
+    {
+        for (auto& [entity, factions] : pendingFactionCaches)
+        {
+            if (m_world.valid(entity))
+            {
+                if (auto* pCache = m_world.try_get<CacheComponent>(entity))
+                    pCache->FactionsContent = std::move(factions);
+            }
+        }
+    }
+}
+
+void CharacterService::RunPendingOwnershipDeclines() noexcept
+{
+    if (m_pendingOwnershipDeclines.empty() || !m_transport.IsConnected())
+        return;
+
+    constexpr auto cRetryInterval = 250ms;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_lastDeclineRetryTime < cRetryInterval)
+        return;
+    m_lastDeclineRetryTime = now;
+
+    for (auto it = m_pendingOwnershipDeclines.begin(); it != m_pendingOwnershipDeclines.end();)
+    {
+        const uint32_t cServerId = it->first;
+        const uint32_t cDeclinedEpoch = it->second;
+
+        bool hasEntity = false;
+        bool isLocalOwner = false;
+        uint32_t currentEpoch = 0;
+
+        for (const auto entity : m_world.view<LocalComponent>())
+        {
+            const auto& local = m_world.get<LocalComponent>(entity);
+            if (local.Id == cServerId)
+            {
+                hasEntity = true;
+                isLocalOwner = true;
+                currentEpoch = local.OwnershipEpoch;
+                break;
+            }
+        }
+        if (!hasEntity)
+        {
+            for (const auto entity : m_world.view<RemoteComponent>())
+            {
+                const auto& remote = m_world.get<RemoteComponent>(entity);
+                if (remote.Id == cServerId)
+                {
+                    hasEntity = true;
+                    isLocalOwner = false;
+                    currentEpoch = remote.OwnershipEpoch;
+                    break;
+                }
+            }
+        }
+
+        if (!ActorNativeGuard::ShouldRetryPendingOwnershipDecline(hasEntity, isLocalOwner, currentEpoch, cDeclinedEpoch))
+        {
+            it = m_pendingOwnershipDeclines.erase(it);
+            continue;
+        }
+
+        RequestOwnershipTransfer request{};
+        request.ServerId = cServerId;
+        request.OwnershipEpoch = cDeclinedEpoch;
+        request.Reason = OwnershipReleaseReason::DeclineGrant;
+        if (m_transport.Send(request))
+            it = m_pendingOwnershipDeclines.erase(it);
+        else
+            ++it;
+    }
 }
 
 void CharacterService::RunSpawnUpdates() const noexcept

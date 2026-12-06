@@ -19,6 +19,7 @@
 #include <Messages/NotifySettingsChange.h>
 #include <Messages/NotifyServerShutdown.h>
 #include <ModDiagnostics.h>
+#include <PreAuthGate.h>
 #include <Protocol.h>
 #include <SendBuffer.h>
 #include <console/ConsoleRegistry.h>
@@ -611,9 +612,7 @@ void GameServer::OnConsume(const void* apData, const uint32_t aSize, const Conne
     // unauthenticated peer could make the server allocate in proportion to a forged element count.
     if (m_pWorld->GetPlayerManager().GetByConnectionId(aConnectionId) == nullptr)
     {
-        Buffer::Reader peek(&buf);
-        uint64_t opcode = kClientOpcodeMax;
-        if (!peek.ReadBits(opcode, 8) || opcode != kAuthenticationRequest)
+        if (!Protocol::IsPreAuthPacketAllowed(apData, aSize))
             return;
     }
 

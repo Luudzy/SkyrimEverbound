@@ -474,4 +474,20 @@ TEST_CASE("ActorNativeGuard gates LoadCell deferred form init and foreign worlds
     CHECK(QuantizeHealthPercent(99.01f) == Approx(100.f));
     CHECK(QuantizeHealthPercent(100.f) == Approx(100.f));
     CHECK(QuantizeHealthPercent(135.f) == Approx(100.f));
+
+    // QA-DEF-02: weapon drawn cache advances only when transport admits DrawWeaponRequest.
+    CHECK(NextAdmittedWeaponDrawnState(false, true, true));
+    CHECK_FALSE(NextAdmittedWeaponDrawnState(false, true, false));
+    CHECK_FALSE(NextAdmittedWeaponDrawnState(true, false, true));
+    CHECK(NextAdmittedWeaponDrawnState(true, false, false));
+
+    // QA-DEF-03: retry refused DeclineGrant while entity is destroyed or still non-owner at <= declined epoch;
+    // stop once the server advances past declined epoch or the client locally owns that exact epoch.
+    CHECK(ShouldRetryPendingOwnershipDecline(false, false, 0u, 3u));
+    CHECK(ShouldRetryPendingOwnershipDecline(true, false, 3u, 3u));
+    CHECK(ShouldRetryPendingOwnershipDecline(true, false, 2u, 3u));
+    CHECK(ShouldRetryPendingOwnershipDecline(true, true, 2u, 3u));
+    CHECK_FALSE(ShouldRetryPendingOwnershipDecline(true, true, 3u, 3u));
+    CHECK_FALSE(ShouldRetryPendingOwnershipDecline(true, false, 4u, 3u));
+    CHECK_FALSE(ShouldRetryPendingOwnershipDecline(true, true, 4u, 3u));
 }

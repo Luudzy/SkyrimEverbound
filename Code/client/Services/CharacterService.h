@@ -107,6 +107,7 @@ private:
     void RunLocalUpdates() const noexcept;
     void RunRemoteUpdates(const UpdateEvent& acUpdateEvent) noexcept;
     void RunFactionsUpdates() const noexcept;
+    void RunPendingOwnershipDeclines() noexcept;
     void RunSpawnUpdates() const noexcept;
     void RunExperienceUpdates() noexcept;
     void ApplyCachedWeaponDraws(const UpdateEvent& acUpdateEvent) noexcept;
@@ -136,6 +137,10 @@ private:
     // Actor form ID -> pick form ID. The active stage lives in ActorExtension.
     // Written from const message handlers, drained by ProcessLeveledConforms.
     mutable Map<uint32_t, uint32_t> m_pendingLeveledConforms{};
+
+    // QA-DEF-03: server ID -> declined ownership epoch for DeclineGrant requests refused by transport.
+    mutable Map<uint32_t, uint32_t> m_pendingOwnershipDeclines{};
+    std::chrono::steady_clock::time_point m_lastDeclineRetryTime{};
 
     entt::scoped_connection m_referenceAddedConnection;
     entt::scoped_connection m_referenceRemovedConnection;

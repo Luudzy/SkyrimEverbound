@@ -759,4 +759,33 @@ inline constexpr uint32_t kSaveLoadDeferInitFormsFlag = 1u << 4;
         return 0.f;
     return std::min(100.f, std::ceil(aRawPercentage));
 }
+
+/**
+ * @brief QA-DEF-02 (EVR-01 sibling): local weapon drawn cache may advance only when transport admits
+ * DrawWeaponRequest; otherwise a refused toggle is retried on the next update tick.
+ */
+[[nodiscard]] inline constexpr bool NextAdmittedWeaponDrawnState(
+    const bool aCachedIsDrawn, const bool aNativeIsDrawn, const bool aAdmitted) noexcept
+{
+    return aAdmitted ? aNativeIsDrawn : aCachedIsDrawn;
+}
+
+/**
+ * @brief QA-DEF-03 (EVR-01 sibling): determines whether a transport-refused DeclineGrant
+ * (RequestOwnershipTransfer) for aDeclinedEpoch should still be retried.
+ * Retries while the entity is gone (e.g. destroyed on OnAssignCharacter decline) or still non-owner at
+ * <= aDeclinedEpoch; drops once the server moves past aDeclinedEpoch or the client owns aDeclinedEpoch.
+ */
+[[nodiscard]] inline constexpr bool ShouldRetryPendingOwnershipDecline(
+    const bool aHasEntity, const bool aIsLocalOwner,
+    const uint32_t aCurrentEpoch, const uint32_t aDeclinedEpoch) noexcept
+{
+    if (!aHasEntity)
+        return true;
+    if (aCurrentEpoch > aDeclinedEpoch)
+        return false;
+    if (aIsLocalOwner && aCurrentEpoch == aDeclinedEpoch)
+        return false;
+    return true;
+}
 } // namespace ActorNativeGuard

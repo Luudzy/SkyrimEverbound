@@ -162,6 +162,8 @@ void ActorValueService::BroadcastActorValues() noexcept
         bool isPlayer = pActor->GetExtension() && pActor->GetExtension()->IsPlayer();
 
         const auto cNow = std::chrono::steady_clock::now();
+        bool healthChanged = false;
+        bool healthSettledTriggered = false;
         for (int i = 0; i < ActorValueInfo::kActorValueCount; i++)
         {
             if (isPlayer && i == ActorValueInfo::kDragonSouls)
@@ -172,12 +174,8 @@ void ActorValueService::BroadcastActorValues() noexcept
             if (newValue != oldValue)
             {
                 requestValueChanges.Values.insert({i, newValue});
-                actorValuesComponent.CurrentActorValues.ActorValuesList[i] = newValue;
                 if (i == ActorValueInfo::kHealth)
-                {
-                    actorValuesComponent.LastHealthChange = cNow;
-                    actorValuesComponent.HealthSettled = false;
-                }
+                    healthChanged = true;
             }
             else if (i == ActorValueInfo::kHealth &&
                      ActorNativeGuard::ShouldSendSettledHealth(
@@ -186,26 +184,36 @@ void ActorValueService::BroadcastActorValues() noexcept
             {
                 // AUD-CMB-02: one fresh absolute after the last change lets remote copies re-anchor.
                 requestValueChanges.Values.insert({i, newValue});
-                actorValuesComponent.HealthSettled = true;
+                healthSettledTriggered = true;
             }
 
             float newMaxValue = pActor->GetActorPermanentValue(i);
             float oldMaxValue = actorValuesComponent.CurrentActorValues.ActorMaxValuesList[i];
             if (newMaxValue != oldMaxValue)
-            {
                 requestMaxValueChanges.Values.insert({i, newMaxValue});
-                actorValuesComponent.CurrentActorValues.ActorMaxValuesList[i] = newMaxValue;
+        }
+
+        // QA-DEF-01 (EVR-01 sibling): commit cached values and HealthSettled only after transport admission,
+        // so a refused value/re-anchor broadcast is retried instead of leaving remote copies permanently drifted.
+        if (!requestValueChanges.Values.empty() && m_transport.Send(requestValueChanges))
+        {
+            for (const auto& [cKey, cValue] : requestValueChanges.Values)
+                actorValuesComponent.CurrentActorValues.ActorValuesList[cKey] = cValue;
+            if (healthChanged)
+            {
+                actorValuesComponent.LastHealthChange = cNow;
+                actorValuesComponent.HealthSettled = false;
+            }
+            else if (healthSettledTriggered)
+            {
+                actorValuesComponent.HealthSettled = true;
             }
         }
 
-        if (requestValueChanges.Values.size() > 0)
+        if (!requestMaxValueChanges.Values.empty() && m_transport.Send(requestMaxValueChanges))
         {
-            m_transport.Send(requestValueChanges);
-        }
-
-        if (requestMaxValueChanges.Values.size() > 0)
-        {
-            m_transport.Send(requestMaxValueChanges);
+            for (const auto& [cKey, cValue] : requestMaxValueChanges.Values)
+                actorValuesComponent.CurrentActorValues.ActorMaxValuesList[cKey] = cValue;
         }
     }
 }
@@ -270,20 +278,26 @@ void ActorValueService::RunSmallHealthUpdates() noexcept
 
     lastSendTimePoint = now;
 
-    if (!m_smallHealthChanges.empty())
+    if (!m_transport.IsConnected() || m_smallHealthChanges.empty())
+        return;
+
+    // QA-DEF-04 (EVR-01 sibling): erase only admitted fractional health deltas so transient
+    // transport refusals do not silently drop accumulated DoT/poison/bleed damage.
+    for (auto it = m_smallHealthChanges.begin(); it != m_smallHealthChanges.end();)
     {
-        for (auto& value : m_smallHealthChanges)
+        RequestHealthChangeBroadcast requestHealthChange;
+        requestHealthChange.Id = it->first;
+        requestHealthChange.DeltaHealth = it->second;
+
+        if (m_transport.Send(requestHealthChange))
         {
-            RequestHealthChangeBroadcast requestHealthChange;
-            requestHealthChange.Id = value.first;
-            requestHealthChange.DeltaHealth = value.second;
-
-            m_transport.Send(requestHealthChange);
-
-            spdlog::debug("Sent out delta health through timer, {:X}:{:f}", value.first, value.second);
+            spdlog::debug("Sent out delta health through timer, {:X}:{:f}", it->first, it->second);
+            it = m_smallHealthChanges.erase(it);
         }
-
-        m_smallHealthChanges.clear();
+        else
+        {
+            ++it;
+        }
     }
 }
 
