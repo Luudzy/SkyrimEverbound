@@ -10,6 +10,7 @@
 #include <Services/TransportService.h>
 
 #include <Games/References.h>
+#include <AI/AIProcess.h>
 #include <Games/Misc/SubtitleManager.h>
 
 #include <Forms/TESNPC.h>
@@ -297,17 +298,29 @@ void CharacterService::ReconcileActorData(
     const entt::entity aEntity, Actor* apActor, const uint32_t aOwnershipEpoch, const ActorData& acActorData, const bool aApplyInventory, const bool aIsLocalOwner) noexcept
 {
     WaitingFor3D* pWaitingFor3D = m_world.try_get<WaitingFor3D>(aEntity);
-    if (!pWaitingFor3D && !aIsLocalOwner && apActor && acActorData.IsDead && !apActor->GetNiNode())
+    if (!pWaitingFor3D && !aIsLocalOwner && apActor)
     {
-        const auto* pRemote = m_world.try_get<RemoteComponent>(aEntity);
-        if (!pRemote || pRemote->OwnershipEpoch != aOwnershipEpoch)
-            return;
+        const bool cHas3DForDefer = apActor->GetNiNode() != nullptr;
+        const bool cPendingLeveledConform = m_pendingLeveledConforms.find(apActor->formID) != m_pendingLeveledConforms.end();
+        const bool cHasProcess = apActor->currentProcess != nullptr;
+        const int8_t cProcessLevel = cHasProcess ? apActor->currentProcess->movementType : -1;
+        const bool cHasMiddleProcess = cHasProcess && apActor->currentProcess->middleProcess != nullptr;
+        const bool cHasReadyGraph = apActor->animationGraphHolder.IsReady();
+        const bool cCorpseReadyToKill = ActorNativeGuard::IsRemoteCorpseReadyToKill(
+            cHas3DForDefer, cHasProcess, cProcessLevel, cHasMiddleProcess, cHasReadyGraph, cPendingLeveledConform);
+        if (ActorNativeGuard::ShouldDeferRemoteReconcileToWaitingFor3D(
+                aIsLocalOwner, cHas3DForDefer, acActorData.IsDead, apActor->IsDead(), cCorpseReadyToKill, cPendingLeveledConform))
+        {
+            const auto* pRemote = m_world.try_get<RemoteComponent>(aEntity);
+            if (!pRemote || pRemote->OwnershipEpoch != aOwnershipEpoch)
+                return;
 
-        CharacterSpawnRequest pending;
-        pending.ServerId = pRemote->Id;
-        pending.OwnershipEpoch = aOwnershipEpoch;
-        // Assignment supplies values and inventory. Factions stay native until a faction update arrives.
-        pWaitingFor3D = &m_world.emplace<WaitingFor3D>(aEntity, pending, false);
+            CharacterSpawnRequest pending;
+            pending.ServerId = pRemote->Id;
+            pending.OwnershipEpoch = aOwnershipEpoch;
+            // Assignment supplies values and inventory. Factions stay native until a faction update arrives.
+            pWaitingFor3D = &m_world.emplace<WaitingFor3D>(aEntity, pending, false);
+        }
     }
 
     if (pWaitingFor3D)
@@ -316,6 +329,7 @@ void CharacterService::ReconcileActorData(
         {
             pWaitingFor3D->DeferredEquipment.clear();
             pWaitingFor3D->DeferredEquipmentOverflowed = false;
+            pWaitingFor3D->CorpseReadyWaitMs = 0.0;
         }
 
         pWaitingFor3D->SpawnRequest.InitialActorValues = acActorData.InitialActorValues;
@@ -587,7 +601,7 @@ void CharacterService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     RunSpawnUpdates();
     RunLocalUpdates();
     RunFactionsUpdates();
-    RunRemoteUpdates();
+    RunRemoteUpdates(acUpdateEvent);
     RunExperienceUpdates();
     ApplyCachedWeaponDraws(acUpdateEvent);
     ProcessLeveledConforms();
@@ -813,6 +827,11 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
             return pCurrent == *assignedActorRef ? pCurrent : nullptr;
         };
 
+        // The owner's leveled pick rides the assignment response for actors we discovered ourselves.
+        // Queue any leveled conform before ReconcileActorData so it defers inventory/death into WaitingFor3D
+        // instead of applying them to the pre-swap actor (EVB-REV-BATCH-A-01 F3).
+        ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
+
         ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, actorData, true, false);
         pActor = cResolveAssignedActor();
         if (!pActor)
@@ -820,10 +839,6 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
 
         if (!MoveActor(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position))
             spdlog::warn(__FUNCTION__ ": actor {:X} was not moved to its assigned position, the destination cell could not be resolved", cAssignedFormId);
-
-        // The owner's leveled pick rides the assignment response for actors we discovered ourselves.
-        if (Actor* pAssignedActor = cResolveAssignedActor())
-            ApplyLeveledNpcPick(pAssignedActor, acMessage.LeveledNpcPickId);
     }
 }
 
@@ -1418,11 +1433,11 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
     const auto cRemoteBinding = pActor ? ReconciliationBinding::Capture(m_world, cEntity, acMessage.OwnershipEpoch) : std::nullopt;
     GamePtr<Actor> remoteActorRef(pActor);
+    if (pActor)
+        ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
     ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, acMessage.CurrentActorData, pActor && pActor->GetNiNode(), false);
     pActor = cRemoteBinding ? cRemoteBinding->Resolve(m_world) : nullptr;
-    if (pActor && pActor == *remoteActorRef)
-        ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
-    else
+    if (!pActor || pActor != *remoteActorRef)
         pActor = nullptr;
 
     LogActorLifecycle("owner_changed", pActor ? pActor->formID : kLifecycleUnknown, acMessage.ServerId, acMessage.OwnershipEpoch, acMessage.OwnerPlayerId);
@@ -2632,7 +2647,7 @@ void CharacterService::RunLocalUpdates() const noexcept
         m_transport.Send(movementMessage, TiltedPhoques::kUnreliableNoNagle);
 }
 
-void CharacterService::RunRemoteUpdates() noexcept
+void CharacterService::RunRemoteUpdates(const UpdateEvent& acUpdateEvent) noexcept
 {
     // Each remote actor is played back on its owner's timeline, only as far behind as its snapshots need, see PlaybackClock.
     // Playback can only rely on snapshots that have been handled, so it runs on the time they were last picked up at.
@@ -2713,7 +2728,7 @@ void CharacterService::RunRemoteUpdates() noexcept
 
         const auto* pForm = m_world.try_get<FormIdComponent>(entity);
         const auto* pRemote = m_world.try_get<RemoteComponent>(entity);
-        const auto* pWaiting = m_world.try_get<WaitingFor3D>(entity);
+        auto* pWaiting = m_world.try_get<WaitingFor3D>(entity);
         if (!pForm || !pRemote || !pWaiting)
             continue;
 
@@ -2743,12 +2758,51 @@ void CharacterService::RunRemoteUpdates() noexcept
 
         Actor* pActor = cResolvePendingActor();
         if (!pActor || !pActor->GetNiNode())
+        {
+            pWaiting->CorpseReadyWaitMs = 0.0;
             continue;
+        }
+
+        // Swap to the owner's leveled pick before applying inventory/equipment/death (2c281fea):
+        // ProcessLeveledConforms disables and re-enables the actor, which resets 3D and resurrects a corpse.
+        const bool cPendingLeveledConform = m_pendingLeveledConforms.find(cFormId) != m_pendingLeveledConforms.end();
+        if (ActorNativeGuard::ShouldDeferWaitingFor3DForLeveledConform(cPendingLeveledConform))
+        {
+            pWaiting->CorpseReadyWaitMs = 0.0;
+            continue;
+        }
 
         // Copy only the pending data used by this pass. Native calls can replace or mutate the ECS component.
         const CharacterSpawnRequest cSpawnRequest = pWaiting->SpawnRequest;
         const bool cHasFactions = pWaiting->HasFactions;
         const auto cDeathOrder = ActorNativeGuard::GetDeathReconcileOrder(pActor->IsDead(), cSpawnRequest.IsDead, false);
+        if (cDeathOrder == ActorNativeGuard::DeathReconcileOrder::KillAfter && !pActor->IsDead())
+        {
+            // Verified 1.7.104.0 KillImpl (37896): physical furniture exit + ragdoll only run in a high process
+            // (AIProcess::movementType == 0) with loaded 3D and a ready animation graph (ffdeead1).
+            // EVB-REV-BATCH-A-01 F1: bound the loaded-3D wait so WaitingFor3D cannot stall forever.
+            const bool cHasProcess = pActor->currentProcess != nullptr;
+            const int8_t cProcessLevel = cHasProcess ? pActor->currentProcess->movementType : -1;
+            const bool cHasMiddleProcess = cHasProcess && pActor->currentProcess->middleProcess != nullptr;
+            const bool cHasReadyGraph = pActor->animationGraphHolder.IsReady();
+            const auto cKillReadiness = ActorNativeGuard::DecideRemoteCorpseKillReadiness(
+                true, cHasProcess, cProcessLevel, cHasMiddleProcess, cHasReadyGraph, cPendingLeveledConform,
+                acUpdateEvent.Delta * 1000.0, pWaiting->CorpseReadyWaitMs);
+            if (cKillReadiness == ActorNativeGuard::RemoteCorpseKillDecision::Defer)
+                continue;
+            if (cKillReadiness == ActorNativeGuard::RemoteCorpseKillDecision::FallbackTimeout)
+            {
+                spdlog::warn(
+                    "Remote corpse {:X} (server {:X}) timed out after {:.0f} ms waiting for high-process/graph readiness "
+                    "(process={}, level={}, middle={}, graph={}); applying fallback Kill()",
+                    cFormId, cServerId, pWaiting->CorpseReadyWaitMs, cHasProcess, static_cast<int>(cProcessLevel),
+                    cHasMiddleProcess, cHasReadyGraph);
+            }
+        }
+        else
+        {
+            pWaiting->CorpseReadyWaitMs = 0.0;
+        }
         if (cDeathOrder == ActorNativeGuard::DeathReconcileOrder::RespawnFirst)
         {
             bindings.ExecuteRemoteDeathState(cServerId, cEpoch, false, [](Actor* apActor) { apActor->Respawn(); });

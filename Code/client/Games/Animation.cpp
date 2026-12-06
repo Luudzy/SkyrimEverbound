@@ -19,6 +19,9 @@ static TPerformAction* RealPerformAction;
 
 // TODO: make scoped override
 thread_local bool g_forceAnimation = false;
+// Tracks the result of PerformAction for a specific actor during Actor::SetWeaponDrawnEx (#810).
+thread_local Actor* g_trackedActionActor = nullptr;
+thread_local int g_trackedActionResult = -1;
 
 uint8_t TP_MAKE_THISCALL(HookPerformAction, ActorMediator, TESActionData* apAction)
 {
@@ -27,7 +30,12 @@ uint8_t TP_MAKE_THISCALL(HookPerformAction, ActorMediator, TESActionData* apActi
     {
         // Native actions on replicas may run under the override, but must never be published.
         if (g_forceAnimation)
-            return TiltedPhoques::ThisCall(RealPerformAction, apThis, apAction);
+        {
+            const uint8_t cResult = TiltedPhoques::ThisCall(RealPerformAction, apThis, apAction);
+            if (g_trackedActionActor == pActor)
+                g_trackedActionResult = cResult;
+            return cResult;
+        }
         return 0;
     }
 
@@ -45,6 +53,8 @@ uint8_t TP_MAKE_THISCALL(HookPerformAction, ActorMediator, TESActionData* apActi
     actor->SaveAnimationVariables(action.Variables);
 
     const uint8_t cResult = TiltedPhoques::ThisCall(RealPerformAction, apThis, apAction);
+    if (g_trackedActionActor == pActor)
+        g_trackedActionResult = cResult;
 
     // A nested action may change which actor is current or relinquish local ownership.
     if (*apAction->actor != *actor || actor->formID != action.ActorId || actor->GetExtension()->IsRemote() || apAction->someFlag == 1)

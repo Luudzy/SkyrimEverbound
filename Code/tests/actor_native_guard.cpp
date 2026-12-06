@@ -4,6 +4,7 @@
 #include <ActorNativeGuard.h>
 
 #include <array>
+#include <limits>
 
 using namespace ActorNativeGuard;
 
@@ -345,4 +346,82 @@ TEST_CASE("ActorNativeGuard resolves a temporary id shared by pending claims ind
     CHECK(ResolveCachedClaims(single, cCachedOf, kShared, true, false) == CachedActorBinding::ReleaseAndDiscover);
     CHECK(single[0].CachedRefId == 0u);
     CHECK(ReleaseCachedClaims(single, cCachedOf, 0u) == 0u);
+}
+
+TEST_CASE("ActorNativeGuard restores weapon drawn state on refused forced action and gates remote corpse kill readiness", "[actor.native]")
+{
+    using namespace ActorNativeGuard;
+
+    // #810 / EVB-REV-BATCH-A-01 F4a: Restore requested stable weapon state when an already-matching draw/sheathe
+    // action is refused or unissued (trackedActionResult <= 0); any positive result means an action succeeded.
+    CHECK(ShouldRestoreWeaponDrawnAfterForcedCall(true, -2));
+    CHECK(ShouldRestoreWeaponDrawnAfterForcedCall(true, -1));
+    CHECK(ShouldRestoreWeaponDrawnAfterForcedCall(true, 0));
+    CHECK_FALSE(ShouldRestoreWeaponDrawnAfterForcedCall(true, 1));
+    CHECK_FALSE(ShouldRestoreWeaponDrawnAfterForcedCall(true, 2));
+    CHECK_FALSE(ShouldRestoreWeaponDrawnAfterForcedCall(false, -1));
+    CHECK_FALSE(ShouldRestoreWeaponDrawnAfterForcedCall(false, 0));
+
+    // 2c281fea: Defer WaitingFor3D while leveled NPC conform is still in flight.
+    CHECK(ShouldDeferWaitingFor3DForLeveledConform(true));
+    CHECK_FALSE(ShouldDeferWaitingFor3DForLeveledConform(false));
+
+    // ffdeead1 / 1.7.104.0 KillImpl (37896): physical furniture exit + ragdoll require 3D, High process (0),
+    // middleProcess, ready animation graph, and no pending leveled conform.
+    CHECK(IsRemoteCorpseReadyToKill(true, true, 0, true, true, false));
+    CHECK_FALSE(IsRemoteCorpseReadyToKill(false, true, 0, true, true, false));
+    CHECK_FALSE(IsRemoteCorpseReadyToKill(true, false, 0, true, true, false));
+    CHECK_FALSE(IsRemoteCorpseReadyToKill(true, true, 1, true, true, false));  // MiddleHigh
+    CHECK_FALSE(IsRemoteCorpseReadyToKill(true, true, 2, true, true, false));  // MiddleLow
+    CHECK_FALSE(IsRemoteCorpseReadyToKill(true, true, -1, true, true, false)); // Invalid
+    CHECK_FALSE(IsRemoteCorpseReadyToKill(true, true, 0, false, true, false));
+    CHECK_FALSE(IsRemoteCorpseReadyToKill(true, true, 0, true, false, false));
+    CHECK_FALSE(IsRemoteCorpseReadyToKill(true, true, 0, true, true, true));
+}
+
+TEST_CASE("ActorNativeGuard bounds WaitingFor3D corpse readiness wait and defers remote reconcile safely (EVB-REV-BATCH-A-01 F1/F3)", "[actor.native]")
+{
+    using namespace ActorNativeGuard;
+
+    // F1: Loaded corpse with unready process/graph defers, clamps single-frame hitches to 250 ms,
+    // ignores invalid deltas, resets when 3D unloads or leveled conform starts, and falls back at 3000 ms.
+    double waitedMs = 0.0;
+    CHECK(DecideRemoteCorpseKillReadiness(true, true, 1, true, false, false, 5000.0, waitedMs) == RemoteCorpseKillDecision::Defer);
+    CHECK(waitedMs == Approx(kRemoteCorpseKillMaxFrameMs));
+
+    CHECK(DecideRemoteCorpseKillReadiness(true, true, 1, true, false, false, -10.0, waitedMs) == RemoteCorpseKillDecision::Defer);
+    CHECK(DecideRemoteCorpseKillReadiness(true, true, 1, true, false, false, std::numeric_limits<double>::quiet_NaN(), waitedMs) == RemoteCorpseKillDecision::Defer);
+    CHECK(DecideRemoteCorpseKillReadiness(true, true, 1, true, false, false, std::numeric_limits<double>::infinity(), waitedMs) == RemoteCorpseKillDecision::Defer);
+    CHECK(waitedMs == Approx(kRemoteCorpseKillMaxFrameMs));
+
+    // Unloading 3D or queuing leveled conform resets the timer so a distant/rebuilding actor does not time out.
+    CHECK(DecideRemoteCorpseKillReadiness(false, true, 1, true, false, false, 100.0, waitedMs) == RemoteCorpseKillDecision::Defer);
+    CHECK(waitedMs == Approx(0.0));
+    CHECK(DecideRemoteCorpseKillReadiness(true, true, 1, true, false, false, 200.0, waitedMs) == RemoteCorpseKillDecision::Defer);
+    CHECK(waitedMs == Approx(200.0));
+    CHECK(DecideRemoteCorpseKillReadiness(true, true, 0, true, true, true, 200.0, waitedMs) == RemoteCorpseKillDecision::Defer);
+    CHECK(waitedMs == Approx(0.0));
+
+    // Becoming ready resets the timer and returns Ready immediately.
+    CHECK(DecideRemoteCorpseKillReadiness(true, true, 1, true, false, false, 200.0, waitedMs) == RemoteCorpseKillDecision::Defer);
+    CHECK(DecideRemoteCorpseKillReadiness(true, true, 0, true, true, false, 16.0, waitedMs) == RemoteCorpseKillDecision::Ready);
+    CHECK(waitedMs == Approx(0.0));
+
+    // Sustained loaded-3D unready state falls back cleanly at kRemoteCorpseKillReadyTimeoutMs (3000 ms).
+    for (int i = 0; i < 11; ++i)
+        CHECK(DecideRemoteCorpseKillReadiness(true, true, 1, true, false, false, 250.0, waitedMs) == RemoteCorpseKillDecision::Defer);
+    CHECK(waitedMs == Approx(2750.0));
+    CHECK(DecideRemoteCorpseKillReadiness(true, true, 1, true, false, false, 250.0, waitedMs) == RemoteCorpseKillDecision::FallbackTimeout);
+    CHECK(waitedMs == Approx(kRemoteCorpseKillReadyTimeoutMs));
+
+    // F3: ReconcileActorData on remote actors defers into WaitingFor3D when a leveled conform is pending
+    // (living or dead) or when a remote corpse lacks 3D or high-process/graph readiness, never for local owners.
+    CHECK_FALSE(ShouldDeferRemoteReconcileToWaitingFor3D(true, false, true, false, false, true));
+    CHECK(ShouldDeferRemoteReconcileToWaitingFor3D(false, true, false, false, true, true));
+    CHECK(ShouldDeferRemoteReconcileToWaitingFor3D(false, true, true, true, true, true));
+    CHECK(ShouldDeferRemoteReconcileToWaitingFor3D(false, false, true, false, false, false));
+    CHECK(ShouldDeferRemoteReconcileToWaitingFor3D(false, true, true, false, false, false));
+    CHECK_FALSE(ShouldDeferRemoteReconcileToWaitingFor3D(false, true, true, false, true, false));
+    CHECK_FALSE(ShouldDeferRemoteReconcileToWaitingFor3D(false, true, true, true, false, false));
+    CHECK_FALSE(ShouldDeferRemoteReconcileToWaitingFor3D(false, true, false, false, false, false));
 }

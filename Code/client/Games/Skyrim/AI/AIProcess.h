@@ -35,4 +35,5 @@ struct HighProcessData
     GameArray<std::tuple<uint32_t, void*>> KnowledgeArray; // BSTuple, std::tuple is prolly wrong
 };
 
+static_assert(offsetof(AIProcess, middleProcess) == 0x8);
 static_assert(offsetof(AIProcess, movementType) == 0x137);

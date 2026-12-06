@@ -16,13 +16,19 @@ struct WaitingFor3D
     }
 
     // Spawn state is mutated on the update thread. A fresh version fences both replacement and edits.
-    void MarkSnapshotChanged() noexcept { SnapshotVersion = ++s_nextSnapshotVersion; }
+    // Do not reset CorpseReadyWaitMs here: routine health/AV/inventory/faction deltas must not postpone
+    // the bounded corpse-readiness fallback timeout (EVB-REV-BATCH-A-02 F2).
+    void MarkSnapshotChanged() noexcept
+    {
+        SnapshotVersion = ++s_nextSnapshotVersion;
+    }
 
     CharacterSpawnRequest SpawnRequest{};
     GameId LastKnownWorldSpaceId{};
     GameId LastKnownCellId{};
     bool HasFactions;
     uint8_t FailedCreateAttempts{0};
+    double CorpseReadyWaitMs{0.0};
     uint64_t SnapshotVersion{++s_nextSnapshotVersion};
 
     // Equipment changes of the current ownership epoch that arrived before the 3D was ready. SpawnRequest.InventoryContent

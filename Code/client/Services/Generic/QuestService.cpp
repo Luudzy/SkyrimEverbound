@@ -526,12 +526,17 @@ HeldStages* QuestService::GetHeldStages(uint32_t aQuestFormId, TESQuest* apQuest
     if (it == m_heldStages.end())
         return nullptr;
 
-    // Setting a stage on a stopped quest starts it again, and scenes also end because their quest stopped
+    // Setting a stage on a stopped quest starts it again, and scenes also end because their quest stopped.
+    // Also drop held stages if a RunOnce quest became Completed locally while remaining enabled (EVB-REV-BATCH-A-01 F2).
     HeldStages& held = it.value();
-    if (!apQuest || apQuest->IsStopped())
+    const bool cQuestMissing = apQuest == nullptr;
+    const bool cQuestStopped = !cQuestMissing && apQuest->IsStopped();
+    const bool cIsRunOnce = !cQuestMissing && (apQuest->flags & TESQuest::Flags::RunOnce) != 0;
+    const bool cIsCompleted = !cQuestMissing && (apQuest->flags & TESQuest::Flags::Completed) != 0;
+    if (QuestStageHold::ShouldDropHeldStages(cQuestMissing, cQuestStopped, cIsRunOnce, cIsCompleted))
     {
         if (!held.Stages.empty())
-            spdlog::info("Dropping held member quest stages for {:X}, quest stopped or missing", aQuestFormId);
+            spdlog::info("Dropping held member quest stages for {:X}, quest stopped, missing, or completed RunOnce", aQuestFormId);
 
         m_heldStages.erase(it);
         return nullptr;
@@ -585,6 +590,17 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     if (!pQuest)
     {
         spdlog::error("Failed to find quest, base id: {:X}, mod id: {:X}", aUpdate.Id.BaseId, aUpdate.Id.ModId);
+        return;
+    }
+
+    // Never restart or advance a RunOnce quest that is already Completed locally (96eff8c7),
+    // which would otherwise re-grant rewards when joining a party behind this client's progress.
+    const bool cIsStartOrStage = aUpdate.Status == NotifyQuestUpdate::Started || aUpdate.Status == NotifyQuestUpdate::StageUpdate;
+    if (QuestStageHold::ShouldIgnoreCompletedRunOnceUpdate(
+            cIsStartOrStage, (pQuest->flags & TESQuest::Flags::RunOnce) != 0, (pQuest->flags & TESQuest::Flags::Completed) != 0))
+    {
+        spdlog::info("Remote quest {:X} is a completed run once quest here, ignoring status {} stage {}",
+                     formId, static_cast<uint32_t>(aUpdate.Status), aUpdate.Stage);
         return;
     }
 
@@ -690,6 +706,7 @@ static constexpr std::array kNonSyncableQuestIds = std::to_array<uint32_t>({
     0x2BA16,   // Werewolf transformation quest
     0x20071D0, // Vampire transformation quest
     0x3AC44,   // MS13BleakFallsBarrowLeverScene
+    0xAA0B3,   // Riften Scripted Scene North Gate: per-player guard toll scene that loops stage 200 across party (d192f7b4)
     // 0xFE014801,  // Unknown dynamic ID, kept as note, maybe lookup correct ID this game?
     0xF2593 // Skill experience quest
 });

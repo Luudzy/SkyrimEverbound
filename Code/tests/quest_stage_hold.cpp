@@ -113,3 +113,26 @@ TEST_CASE("Progress restarts the wait", "[quest.hold]")
     REQUIRE(pending.Expire() == std::vector<uint16_t>{10, 11});
     REQUIRE(pending.Empty());
 }
+
+TEST_CASE("Completed RunOnce quests ignore remote Started and StageUpdate packets (96eff8c7)", "[quest.hold]")
+{
+    using QuestStageHold::ShouldDropHeldStages;
+    using QuestStageHold::ShouldIgnoreCompletedRunOnceUpdate;
+
+    // Completed RunOnce quest ignores Started/StageUpdate so rewards are not duplicated.
+    CHECK(ShouldIgnoreCompletedRunOnceUpdate(true, true, true));
+    // Stopped packets still pass through; incomplete or repeatable quests remain unaffected.
+    CHECK_FALSE(ShouldIgnoreCompletedRunOnceUpdate(false, true, true));
+    CHECK_FALSE(ShouldIgnoreCompletedRunOnceUpdate(true, false, true));
+    CHECK_FALSE(ShouldIgnoreCompletedRunOnceUpdate(true, true, false));
+    CHECK_FALSE(ShouldIgnoreCompletedRunOnceUpdate(true, false, false));
+
+    // EVB-REV-BATCH-A-01 F2: held member stages must be dropped when the quest is missing, stopped,
+    // or a RunOnce quest that became Completed locally even while still enabled (not yet stopped).
+    CHECK(ShouldDropHeldStages(true, false, false, false));
+    CHECK(ShouldDropHeldStages(false, true, false, false));
+    CHECK(ShouldDropHeldStages(false, false, true, true));
+    CHECK_FALSE(ShouldDropHeldStages(false, false, true, false));
+    CHECK_FALSE(ShouldDropHeldStages(false, false, false, true));
+    CHECK_FALSE(ShouldDropHeldStages(false, false, false, false));
+}

@@ -310,6 +310,8 @@ ExPlayerCharacter* Actor::AsExPlayerCharacter() noexcept
 }
 
 extern thread_local bool g_forceAnimation;
+extern thread_local Actor* g_trackedActionActor;
+extern thread_local int g_trackedActionResult;
 
 void Actor::SetWeaponDrawnEx(bool aDraw) noexcept
 {
@@ -318,7 +320,10 @@ void Actor::SetWeaponDrawnEx(bool aDraw) noexcept
 
     spdlog::debug("Setting weapon drawn: {:X}:{}, current state: {}", formID, aDraw, actorState.IsWeaponDrawn());
 
-    if (actorState.IsWeaponDrawn() == aDraw)
+    // When the actor already reports the requested state, flip it so the native call re-issues the
+    // draw/sheathe action and forces the animation to sync.
+    const bool cAlreadyMatching = actorState.IsWeaponDrawn() == aDraw;
+    if (cAlreadyMatching)
     {
         actorState.SetWeaponDrawn(!aDraw);
 
@@ -326,10 +331,30 @@ void Actor::SetWeaponDrawnEx(bool aDraw) noexcept
     }
 
     const bool cPrevForceAnimation = g_forceAnimation;
+    Actor* const cpPrevTrackedActor = g_trackedActionActor;
+    const int cPrevTrackedResult = g_trackedActionResult;
+
+    g_trackedActionActor = this;
+    g_trackedActionResult = -1;
     if (const auto* pExt = GetExtension(); pExt && pExt->IsRemote())
         g_forceAnimation = true;
+
     SetWeaponDrawn(aDraw);
+
+    const int cActionResult = g_trackedActionResult;
     g_forceAnimation = cPrevForceAnimation;
+    g_trackedActionActor = cpPrevTrackedActor;
+    g_trackedActionResult = cPrevTrackedResult;
+
+    if (ActorNativeGuard::ShouldRestoreWeaponDrawnAfterForcedCall(cAlreadyMatching, cActionResult))
+    {
+        // The behavior graph refused the forced action (e.g. "Unequip" while already sheathed), or no action
+        // was issued. Restore the stable requested state so the actor does not stay in a transitional state
+        // that blocks AI weapon draws after ownership handoff (#810).
+        actorState.SetWeaponDrawn(aDraw);
+
+        spdlog::debug("Forced weapon draw action refused, restoring state: {:X}:{}, current state: {}", formID, aDraw, actorState.IsWeaponDrawn());
+    }
 }
 
 static thread_local bool s_execInitPackage = false;

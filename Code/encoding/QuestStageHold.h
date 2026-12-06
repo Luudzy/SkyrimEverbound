@@ -75,4 +75,22 @@ struct PendingFragments
         return stages;
     }
 };
+
+// Verified on SE 1.7.104.0 TESQuest::SetCompleted (ID 24991, 0x1403d0630) and TESQuest::SetRunning (ID 25003,
+// 0x1403d0cb0): TESQuest::flags (+0xDC) stores Completed (1<<1) and RunOnce (1<<8). Adapted from
+// TiltedEvolutionScriptFixes 96eff8c7: never restart or advance a RunOnce quest that is already Completed
+// locally from a party Started/StageUpdate packet, which would re-grant quest rewards.
+[[nodiscard]] inline constexpr bool ShouldIgnoreCompletedRunOnceUpdate(
+    const bool aIsStartOrStage, const bool aIsRunOnce, const bool aIsCompleted) noexcept
+{
+    return aIsStartOrStage && aIsRunOnce && aIsCompleted;
+}
+
+// EVB-REV-BATCH-A-01 F2: drop held member stages whenever the quest is missing, stopped, or a RunOnce quest
+// that became Completed locally (even if still enabled for epilogue/dialogue or draining on NotifyQuestUpdate::Stopped).
+[[nodiscard]] inline constexpr bool ShouldDropHeldStages(
+    const bool aQuestMissing, const bool aQuestStopped, const bool aIsRunOnce, const bool aIsCompleted) noexcept
+{
+    return aQuestMissing || aQuestStopped || ShouldIgnoreCompletedRunOnceUpdate(true, aIsRunOnce, aIsCompleted);
+}
 } // namespace QuestStageHold

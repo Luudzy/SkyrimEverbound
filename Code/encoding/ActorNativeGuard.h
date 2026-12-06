@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace ActorNativeGuard
@@ -603,5 +605,100 @@ CachedActorBinding ResolveCachedClaims(
 [[nodiscard]] inline constexpr bool NextSentDeathState(const bool aSentIsDead, const bool aNativeIsDead, const bool aAdmitted) noexcept
 {
     return aAdmitted ? aNativeIsDead : aSentIsDead;
+}
+
+/**
+ * @brief Upstream #810 (adapted from TiltedEvolutionScriptFixes 0e39db71): when SetWeaponDrawnEx flips an
+ * already-matching weapon state so the native call re-issues the draw/sheathe action, a refused behavior graph
+ * action (or no action issued, trackedActionResult <= 0) leaves the actor stuck in a transitional weapon state
+ * where its AI can no longer draw after ownership handoff. Restore the requested stable state on refusal.
+ */
+[[nodiscard]] inline constexpr bool ShouldRestoreWeaponDrawnAfterForcedCall(
+    const bool aAlreadyMatching, const int aTrackedActionResult) noexcept
+{
+    return aAlreadyMatching && aTrackedActionResult <= 0;
+}
+
+/**
+ * @brief Adapted from TiltedEvolutionScriptFixes 2c281fea: while a leveled NPC conform is pending
+ * (DisableImpl -> ApplyPick -> EnableImpl -> WaitingFor3D rebuild), defer draining WaitingFor3D so we never
+ * equip or kill the pre-swap actor before EnableImpl resets it.
+ */
+[[nodiscard]] inline constexpr bool ShouldDeferWaitingFor3DForLeveledConform(const bool aPendingLeveledConform) noexcept
+{
+    return aPendingLeveledConform;
+}
+
+/**
+ * @brief Verified on SE 1.7.104.0 Actor::KillImpl (ID 37896, VA 0x1406a9e50; 0x1406ab0cf-0x1406ab0ef):
+ * KillImpl only enters its physical death path (furniture exit + Havok ragdoll) when the actor has 3D,
+ * a loaded AIProcess at process level 0 (High, AIProcess::movementType at +0x137), and a middleProcess.
+ * Adapted from TiltedEvolutionScriptFixes ffdeead1: wait until high-process + graph readiness before killing
+ * a remote copy that spawns already dead, so seated/sleeping corpses exit furniture and ragdoll cleanly.
+ */
+[[nodiscard]] inline constexpr bool IsRemoteCorpseReadyToKill(
+    const bool aHas3D, const bool aHasProcess, const int8_t aProcessLevel,
+    const bool aHasMiddleProcess, const bool aHasReadyGraph, const bool aPendingLeveledConform) noexcept
+{
+    return aHas3D && aHasProcess && aProcessLevel == 0 && aHasMiddleProcess && aHasReadyGraph && !aPendingLeveledConform;
+}
+
+inline constexpr double kRemoteCorpseKillReadyTimeoutMs = 3000.0;
+inline constexpr double kRemoteCorpseKillMaxFrameMs = 250.0;
+
+enum class RemoteCorpseKillDecision : uint8_t
+{
+    Ready = 0,
+    Defer,
+    FallbackTimeout
+};
+
+/**
+ * @brief EVB-REV-BATCH-A-01 F1: bounds how long WaitingFor3D waits for high-process + graph readiness on a
+ * loaded remote corpse. Clamps per-frame delta so a single hitch cannot prematurely expire the wait, resets
+ * while 3D is absent or a leveled conform is pending, and falls back to Kill() once kRemoteCorpseKillReadyTimeoutMs
+ * of loaded-3D time elapses so WaitingFor3D, causal inventory corrections, and deferred equipment never stall forever.
+ */
+[[nodiscard]] inline RemoteCorpseKillDecision DecideRemoteCorpseKillReadiness(
+    const bool aHas3D, const bool aHasProcess, const int8_t aProcessLevel,
+    const bool aHasMiddleProcess, const bool aHasReadyGraph, const bool aPendingLeveledConform,
+    const double aFrameMs, double& aWaitedMs) noexcept
+{
+    if (!aHas3D || aPendingLeveledConform)
+    {
+        aWaitedMs = 0.0;
+        return RemoteCorpseKillDecision::Defer;
+    }
+
+    if (IsRemoteCorpseReadyToKill(aHas3D, aHasProcess, aProcessLevel, aHasMiddleProcess, aHasReadyGraph, aPendingLeveledConform))
+    {
+        aWaitedMs = 0.0;
+        return RemoteCorpseKillDecision::Ready;
+    }
+
+    if (std::isfinite(aFrameMs) && aFrameMs > 0.0)
+        aWaitedMs += std::min(aFrameMs, kRemoteCorpseKillMaxFrameMs);
+
+    if (aWaitedMs >= kRemoteCorpseKillReadyTimeoutMs)
+        return RemoteCorpseKillDecision::FallbackTimeout;
+
+    return RemoteCorpseKillDecision::Defer;
+}
+
+/**
+ * @brief EVB-REV-BATCH-A-01 F3: determines whether ReconcileActorData on a remote actor (OnAssignCharacter or
+ * OnOwnershipTransfer) must emplace WaitingFor3D instead of applying inventory/values/Kill() immediately.
+ * Defers when a leveled NPC conform is pending (Disable/Enable resets inventory and resurrects corpses) or
+ * when a remote corpse lacks 3D or high-process/graph readiness.
+ */
+[[nodiscard]] inline constexpr bool ShouldDeferRemoteReconcileToWaitingFor3D(
+    const bool aIsLocalOwner, const bool aHas3D, const bool aRemoteIsDead, const bool aLocalIsDead,
+    const bool aCorpseReadyToKill, const bool aPendingLeveledConform) noexcept
+{
+    if (aIsLocalOwner)
+        return false;
+    if (aPendingLeveledConform)
+        return true;
+    return aRemoteIsDead && (!aHas3D || (!aLocalIsDead && !aCorpseReadyToKill));
 }
 } // namespace ActorNativeGuard
