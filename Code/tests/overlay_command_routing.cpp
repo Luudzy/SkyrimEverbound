@@ -153,12 +153,14 @@ TEST_CASE("Overlay cancels the same connect request after acceptance", "[overlay
     REQUIRE(cRoute);
     REQUIRE(cRoute->Where == Thread::Session);
     const uint64_t cSession = runner.GetSessionGeneration();
-    int activeRequest = 10;
+    constexpr std::string_view cFirstRequest = "00112233445566778899001122334455";
+    constexpr std::string_view cNextRequest = "aabbccddeeffaabbccddeeffaabbccdd";
+    std::string_view activeRequest = cFirstRequest;
     bool authenticated = false;
     int cancellations = 0;
     bool cancelledAuthenticated = false;
 
-    auto cancelRequest = [&](int aRequest)
+    auto cancelRequest = [&](std::string_view aRequest)
     {
         return Admit(cRoute->Where, runner, cSession, [&, aRequest]()
         {
@@ -170,16 +172,17 @@ TEST_CASE("Overlay cancels the same connect request after acceptance", "[overlay
         });
     };
 
-    REQUIRE(cancelRequest(10));
+    REQUIRE(cancelRequest(cFirstRequest));
     authenticated = true;
 
     CHECK(runner.Drain().Executed == 1);
     CHECK(cancellations == 1);
 
     CHECK(cancelledAuthenticated);
-    activeRequest = 11;
-    REQUIRE(cancelRequest(10));
-    REQUIRE(cancelRequest(0));
-    CHECK(runner.Drain().Executed == 2);
+    activeRequest = cNextRequest;
+    REQUIRE(cancelRequest(cFirstRequest));
+    REQUIRE(cancelRequest(""));
+    REQUIRE(cancelRequest("short"));
+    CHECK(runner.Drain().Executed == 3);
     CHECK(cancellations == 1);
 }

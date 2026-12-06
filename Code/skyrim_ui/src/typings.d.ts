@@ -132,7 +132,7 @@ interface SkyrimTogether {
 
   /** Add listener to when the player connects to a server. */
   on(event: 'connect', callback: SkyrimTogetherTypes.ConnectCallback): void;
-  on(event: 'connectQueueRejected', callback: (request: number) => void): void;
+  on(event: 'connectQueueRejected', callback: (request: string) => void): void;
   on(event: 'launchPartyQueueRejected', callback: (session: string) => void): void;
 
   /** Add listener to when the player disconnects from a server. */
@@ -260,7 +260,7 @@ interface SkyrimTogether {
 
   /** Remove listener from when the player connects to a server. */
   off(event: 'connect', callback?: SkyrimTogetherTypes.ConnectCallback): void;
-  off(event: 'connectQueueRejected', callback?: (request: number) => void): void;
+  off(event: 'connectQueueRejected', callback?: (request: string) => void): void;
   off(event: 'launchPartyQueueRejected', callback?: (session: string) => void): void;
 
   /** Remove listener from when the player disconnects from a server. */
@@ -372,12 +372,12 @@ interface SkyrimTogether {
    * @param port Port.
    * @param password Server password.
    */
-  connect(host: string, port: number, password: string, request?: number): void;
+  connect(host: string, port: number, password: string, request?: string): void;
 
   /**
    * Disconnect from server or cancel connection.
    */
-  disconnect(session?: string, request?: number): void;
+  disconnect(session?: string, request?: string): void;
 
   /**
    * Reveal other players in the immediate area.

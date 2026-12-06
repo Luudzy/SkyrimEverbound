@@ -35,7 +35,7 @@ struct TransportService : Client
 
     [[nodiscard]] bool IsOnline() const noexcept { return m_connected; }
     [[nodiscard]] uint64_t GetCapabilities() const noexcept { return m_negotiatedCapabilities; }
-    void SetServerPassword(const std::string& acPassword) noexcept { m_serverPassword = acPassword; }
+    [[nodiscard]] bool ConnectToServer(const std::string& acEndpoint, const std::string& acPassword = {}) noexcept;
     const uint32_t& GetLocalPlayerId() const noexcept { return m_localPlayerId; }
 
     // Times below are in ms on the networking library's local clock, which keeps running while the game thread is stalled

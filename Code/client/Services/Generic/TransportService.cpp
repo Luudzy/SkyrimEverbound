@@ -70,6 +70,15 @@ TransportService::TransportService(World& aWorld, entt::dispatcher& aDispatcher)
     };
 }
 
+bool TransportService::ConnectToServer(const std::string& acEndpoint, const std::string& acPassword) noexcept
+{
+    if (!Client::Connect(acEndpoint))
+        return false;
+
+    m_serverPassword = acPassword;
+    return true;
+}
+
 bool TransportService::Send(const ClientMessage& acMessage, const TiltedPhoques::EPacketFlags aPacketFlags) const noexcept
 {
     static thread_local ScratchAllocator s_allocator(1 << 18);
@@ -201,6 +210,7 @@ void TransportService::OnConnected()
 
 void TransportService::OnDisconnected(EDisconnectReason aReason)
 {
+    m_serverPassword.clear();
     m_connected = false;
 
     m_negotiatedCapabilities = 0;

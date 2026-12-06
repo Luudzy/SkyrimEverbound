@@ -62,9 +62,14 @@ inline constexpr std::array kRoutes{
     return aSession != 0 && aStamp == std::to_string(aSession);
 }
 
-[[nodiscard]] constexpr bool MatchesConnectRequest(int aRequest, int aCurrentRequest) noexcept
+[[nodiscard]] constexpr bool IsConnectRequest(std::string_view aRequest) noexcept
 {
-    return aRequest > 0 && aRequest == aCurrentRequest;
+    return aRequest.size() == 32;
+}
+
+[[nodiscard]] constexpr bool MatchesConnectRequest(std::string_view aRequest, std::string_view aCurrentRequest) noexcept
+{
+    return IsConnectRequest(aRequest) && aRequest == aCurrentRequest;
 }
 
 template <class Runner, class Task>
