@@ -37,12 +37,13 @@ private:
     {
         std::array<int, OverlayCommands::kMaxArguments> Ints{};
         std::array<std::string, OverlayCommands::kMaxArguments> Strings{};
-        int ConnectRequest{};
+        std::string ConnectRequest;
     };
 
     // Game thread only.
-    void ExecuteCommand(const std::string& acName, const CommandArguments& acArguments) noexcept;
-    void ProcessConnectMessage(const CommandArguments& acArguments);
+    void ExecuteCommand(const std::string& acName, const CommandArguments& acArguments,
+                        const CefRefPtr<CefFrame>& acpReplyFrame) noexcept;
+    bool ProcessConnectMessage(const CommandArguments& acArguments);
     void ProcessRevealPlayersMessage();
     void ProcessChatMessage(const CommandArguments& acArguments);
     void ProcessSetTimeCommand(const CommandArguments& acArguments);
@@ -53,7 +54,7 @@ private:
     // CEF thread: touches no game state.
     void ProcessOpenPlayGuide();
 
-    int m_connectRequest{};
+    std::string m_connectRequest;
     World& m_world;
     std::shared_ptr<OverlayCommands::Ingress> m_pIngress;
 };
