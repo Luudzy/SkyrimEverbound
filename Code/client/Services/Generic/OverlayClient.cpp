@@ -27,6 +27,16 @@ void SendOverlayReply(const CefRefPtr<CefFrame>& acFrame, const char* apEvent, c
     acFrame->SendProcessMessage(PID_RENDERER, pReply);
 }
 
+void SendConnectRejection(const CefRefPtr<CefFrame>& acFrame, const std::string& acRequest)
+{
+    if (!acFrame || acRequest.empty())
+        return;
+
+    auto pPayload = CefListValue::Create();
+    pPayload->SetString(0, acRequest);
+    SendOverlayReply(acFrame, "connectQueueRejected", pPayload);
+}
+
 void SendPartyLaunchRejection(const CefRefPtr<CefFrame>& acFrame, const std::string& acStamp)
 {
     if (!acFrame || acStamp.size() > 20)
@@ -52,7 +62,7 @@ OverlayClient::~OverlayClient() noexcept
 
 void OverlayClient::ClearConnectRequest() noexcept
 {
-    m_connectRequest = 0;
+    m_connectRequest.clear();
 }
 
 bool OverlayClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefProcessId source_process, CefRefPtr<CefProcessMessage> message)
@@ -80,7 +90,11 @@ bool OverlayClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
     const auto pEventArgs = pArguments->GetList(1);
     const size_t cArgumentCount = pEventArgs ? pEventArgs->GetSize() : 0;
     if (eventName == "connect" && cArgumentCount > cRoute->PayloadSize)
-        arguments.ConnectRequest = pEventArgs->GetInt(cRoute->PayloadSize);
+    {
+        arguments.ConnectRequest = pEventArgs->GetString(cRoute->PayloadSize).ToString();
+        if (!OverlayCommands::IsConnectRequest(arguments.ConnectRequest))
+            return true;
+    }
 
     std::string rendererStamp;
     if (cRoute->Where == OverlayCommands::Thread::Session)
@@ -89,9 +103,13 @@ bool OverlayClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
             ? pEventArgs->GetString(cRoute->PayloadSize).ToString()
             : std::string{};
         if (eventName == "disconnect" && rendererStamp.empty() && cArgumentCount == 2)
-            arguments.ConnectRequest = pEventArgs->GetInt(1);
+        {
+            arguments.ConnectRequest = pEventArgs->GetString(1).ToString();
+            if (!OverlayCommands::IsConnectRequest(arguments.ConnectRequest))
+                return true;
+        }
 
-        if (arguments.ConnectRequest <= 0 && !OverlayCommands::MatchesSession(rendererStamp, session))
+        if (arguments.ConnectRequest.empty() && !OverlayCommands::MatchesSession(rendererStamp, session))
         {
             if (eventName == "launchParty")
                 SendPartyLaunchRejection(frame, rendererStamp);
@@ -99,7 +117,7 @@ bool OverlayClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
         }
     }
 
-    const int cConnectRequest = arguments.ConnectRequest;
+    const std::string cConnectRequest = arguments.ConnectRequest;
     if (pEventArgs)
     {
         const size_t cCount = std::min({cArgumentCount, cRoute->PayloadSize, OverlayCommands::kMaxArguments});
@@ -112,9 +130,10 @@ bool OverlayClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
     }
 
     CefRefPtr<OverlayClient> self(this);
-    auto command = [self, name = eventName, arguments = std::move(arguments)]()
+    const auto cpReplyFrame = eventName == "connect" && !cConnectRequest.empty() ? frame : CefRefPtr<CefFrame>{};
+    auto command = [self, name = eventName, arguments = std::move(arguments), cpReplyFrame]()
     {
-        self->m_pIngress->WhileOpen([&]() { self->ExecuteCommand(name, arguments); });
+        self->m_pIngress->WhileOpen([&]() { self->ExecuteCommand(name, arguments, cpReplyFrame); });
     };
 
     bool queued = false;
@@ -125,12 +144,8 @@ bool OverlayClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
     if (!queued)
     {
         spdlog::warn("Overlay UI command '{}' was not queued", eventName);
-        if (eventName == "connect" && cConnectRequest > 0)
-        {
-            auto pPayload = CefListValue::Create();
-            pPayload->SetInt(0, cConnectRequest);
-            SendOverlayReply(frame, "connectQueueRejected", pPayload);
-        }
+        if (eventName == "connect")
+            SendConnectRejection(cpReplyFrame, cConnectRequest);
         else if (eventName == "launchParty")
             SendPartyLaunchRejection(frame, rendererStamp);
     }
@@ -138,13 +153,20 @@ bool OverlayClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
     return true;
 }
 
-void OverlayClient::ExecuteCommand(const std::string& acName, const CommandArguments& acArguments) noexcept
+void OverlayClient::ExecuteCommand(const std::string& acName, const CommandArguments& acArguments,
+                                   const CefRefPtr<CefFrame>& acpReplyFrame) noexcept
 {
     if (acName == "connect")
-        ProcessConnectMessage(acArguments);
+    {
+        if (!ProcessConnectMessage(acArguments))
+        {
+            spdlog::warn("Overlay connection request was refused by the transport");
+            SendConnectRejection(acpReplyFrame, acArguments.ConnectRequest);
+        }
+    }
     else if (acName == "disconnect")
     {
-        if (acArguments.ConnectRequest == 0 || OverlayCommands::MatchesConnectRequest(acArguments.ConnectRequest, m_connectRequest))
+        if (acArguments.ConnectRequest.empty() || OverlayCommands::MatchesConnectRequest(acArguments.ConnectRequest, m_connectRequest))
             m_world.GetTransport().Close();
     }
     else if (acName == "revealPlayers")
@@ -173,7 +195,7 @@ void OverlayClient::ExecuteCommand(const std::string& acName, const CommandArgum
         spdlog::warn("OverlayClient: no game-thread handler for UI command '{}'", acName);
 }
 
-void OverlayClient::ProcessConnectMessage(const CommandArguments& acArguments)
+bool OverlayClient::ProcessConnectMessage(const CommandArguments& acArguments)
 {
     std::string baseIp = acArguments.Strings[0];
     if (baseIp == "localhost")
@@ -186,10 +208,11 @@ void OverlayClient::ProcessConnectMessage(const CommandArguments& acArguments)
 
     std::string endpoint = baseIp + ":" + std::to_string(port);
 
-    auto& transport = m_world.GetTransport();
-    transport.SetServerPassword(password);
-    if (transport.Connect(endpoint))
-        m_connectRequest = acArguments.ConnectRequest;
+    if (!m_world.GetTransport().ConnectToServer(endpoint, password))
+        return false;
+
+    m_connectRequest = acArguments.ConnectRequest;
+    return true;
 }
 
 void OverlayClient::ProcessRevealPlayersMessage()

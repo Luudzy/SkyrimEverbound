@@ -109,8 +109,7 @@ export class ClientService implements OnDestroy {
   private _password: string;
 
   private _remainingReconnectionAttempt = environment.nbReconnectionAttempts;
-  private connectRequest = 0;
-  private pendingConnectRequest = 0;
+  private pendingConnectRequest = '';
   private partyLaunchPending = false;
 
   /**
@@ -208,8 +207,9 @@ export class ClientService implements OnDestroy {
    * @param password Password or admin password
    */
   public connect(host: string, port: number, password = ''): void {
-    this.connectRequest = this.connectRequest === 0x7fffffff ? 1 : this.connectRequest + 1;
-    this.pendingConnectRequest = this.connectRequest;
+    // Requests and their replies can survive a renderer reload.
+    this.pendingConnectRequest = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, '0')).join('');
     this.isConnectionInProgressChange.next(true);
     this._host = host;
     this._port = port;
@@ -367,7 +367,7 @@ export class ClientService implements OnDestroy {
     this.zone.run(async () => {
       this._remainingReconnectionAttempt = environment.nbReconnectionAttempts;
       setOverlaySession(session);
-      this.pendingConnectRequest = 0;
+      this.pendingConnectRequest = '';
       this.isConnectionInProgressChange.next(false);
       this.connectionStateChange.next(true);
 
@@ -375,10 +375,10 @@ export class ClientService implements OnDestroy {
     });
   }
 
-  private onConnectQueueRejected(request: number): void {
+  private onConnectQueueRejected(request: string): void {
     this.zone.run(() => {
-      if (request !== this.pendingConnectRequest || request === 0) return;
-      this.pendingConnectRequest = 0;
+      if (!request || request !== this.pendingConnectRequest) return;
+      this.pendingConnectRequest = '';
       this.isConnectionInProgressChange.next(false);
       this.connectionQueueRejected.next();
     });
@@ -389,7 +389,7 @@ export class ClientService implements OnDestroy {
    */
   private onDisconnect(isError: boolean): void {
     void this.zone.run(async () => {
-      this.pendingConnectRequest = 0;
+      this.pendingConnectRequest = '';
       setOverlaySession('');
       this.finishPartyLaunch();
       this.localPlayerId = undefined;
