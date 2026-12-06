@@ -425,3 +425,39 @@ TEST_CASE("ActorNativeGuard bounds WaitingFor3D corpse readiness wait and defers
     CHECK_FALSE(ShouldDeferRemoteReconcileToWaitingFor3D(false, true, true, true, false, false));
     CHECK_FALSE(ShouldDeferRemoteReconcileToWaitingFor3D(false, true, false, false, false, false));
 }
+
+TEST_CASE("ActorNativeGuard gates LoadCell deferred form init and foreign worldspace/interior remote moves", "[actor.native]")
+{
+    using namespace ActorNativeGuard;
+
+    // f1554ea6 (verified on SE 1.7.104.0): flush BGSSaveLoadGame::InitDeferredForms only when singleton exists
+    // and none of kLoading (1<<1), kInitingForms (1<<3), or kDeferInitForms (1<<4) are set.
+    CHECK(ShouldInitDeferredFormsAfterLoadCell(true, 0u));
+    CHECK(ShouldInitDeferredFormsAfterLoadCell(true, 1u << 0));
+    CHECK(ShouldInitDeferredFormsAfterLoadCell(true, 1u << 2));
+    CHECK_FALSE(ShouldInitDeferredFormsAfterLoadCell(false, 0u));
+    CHECK_FALSE(ShouldInitDeferredFormsAfterLoadCell(true, kSaveLoadLoadingFlag));
+    CHECK_FALSE(ShouldInitDeferredFormsAfterLoadCell(true, kSaveLoadInitingFormsFlag));
+    CHECK_FALSE(ShouldInitDeferredFormsAfterLoadCell(true, kSaveLoadDeferInitFormsFlag));
+    CHECK_FALSE(ShouldInitDeferredFormsAfterLoadCell(true, kSaveLoadLoadingFlag | kSaveLoadDeferInitFormsFlag));
+
+    // 6edab7bb: skip moving non-player actors to an exterior worldspace the local player isn't in,
+    // while allowing same-worldspace moves and local PlayerCharacter (0x14) teleports.
+    CHECK(ShouldSkipMoveToOtherWorldSpace(false, true, true, false));
+    CHECK(ShouldSkipMoveToOtherWorldSpace(false, true, false, false));
+    CHECK_FALSE(ShouldSkipMoveToOtherWorldSpace(false, true, true, true));
+    CHECK_FALSE(ShouldSkipMoveToOtherWorldSpace(false, false, true, false));
+    CHECK_FALSE(ShouldSkipMoveToOtherWorldSpace(true, true, true, false));
+    CHECK_FALSE(ShouldSkipMoveToOtherWorldSpace(true, true, false, false));
+
+    // bbb4c994 / EVB-REV-BATCH-B-01 F1: fail closed on interior assignments whenever the local player has no
+    // attached cell, the target interior cell could not be resolved (0), or it differs from the player's cell.
+    CHECK(ShouldSkipAssignedRemoteInteriorMove(false, true, 0x165A8u, 0x165A9u));
+    CHECK(ShouldSkipAssignedRemoteInteriorMove(false, true, 0u, 0x165A9u));
+    CHECK(ShouldSkipAssignedRemoteInteriorMove(false, true, 0u, 0u));
+    CHECK(ShouldSkipAssignedRemoteInteriorMove(false, false, 0x165A8u, 0u));
+    CHECK(ShouldSkipAssignedRemoteInteriorMove(false, false, 0u, 0u));
+    CHECK_FALSE(ShouldSkipAssignedRemoteInteriorMove(false, true, 0x165A9u, 0x165A9u));
+    CHECK_FALSE(ShouldSkipAssignedRemoteInteriorMove(true, true, 0x165A8u, 0x165A9u));
+    CHECK_FALSE(ShouldSkipAssignedRemoteInteriorMove(true, false, 0x165A8u, 0u));
+}

@@ -837,8 +837,20 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         if (!pActor)
             return;
 
-        if (!MoveActor(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position))
-            spdlog::warn(__FUNCTION__ ": actor {:X} was not moved to its assigned position, the destination cell could not be resolved", cAssignedFormId);
+        // Locally discovered remote actor: if its owner has it in an interior the local player is not in,
+        // skip MoveActor to avoid an unload/follower-readd loop that crashes worker-thread 3D loads (bbb4c994).
+        const PlayerCharacter* const pPlayer = PlayerCharacter::Get();
+        const TESObjectCELL* const pPlayerCell = pPlayer ? pPlayer->parentCell : nullptr;
+        const uint32_t cAssignedCellId = !acMessage.WorldSpaceId ? m_world.GetModSystem().GetGameId(acMessage.CellId) : 0u;
+        if (ActorNativeGuard::ShouldSkipAssignedRemoteInteriorMove(
+                static_cast<bool>(acMessage.WorldSpaceId), pPlayerCell != nullptr, cAssignedCellId, pPlayerCell ? pPlayerCell->formID : 0u))
+        {
+            spdlog::info(
+                __FUNCTION__ ": not moving remote actor {:X} to owner's interior {:X}, the player isn't in it",
+                cAssignedFormId, acMessage.CellId.BaseId);
+        }
+        else if (!MoveActor(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position))
+            spdlog::warn(__FUNCTION__ ": actor {:X} was not moved to its assigned position", cAssignedFormId);
     }
 }
 
@@ -1876,7 +1888,7 @@ void CharacterService::OnNotifyActorTeleport(const NotifyActorTeleport& acMessag
 
     if (!moved)
     {
-        spdlog::warn(__FUNCTION__ ": teleport not performed for actor {:X}, the destination cell could not be resolved", cActorId);
+        spdlog::warn(__FUNCTION__ ": teleport skipped for actor {:X} (destination cell unavailable or outside player's worldspace)", cActorId);
         return;
     }
 
@@ -1915,6 +1927,16 @@ bool CharacterService::MoveActor(const Actor* apActor, const GameId& acWorldSpac
     {
         const uint32_t cWorldSpaceId = m_world.GetModSystem().GetGameId(acWorldSpaceId);
         TESWorldSpace* const pWorldSpace = Cast<TESWorldSpace>(TESForm::GetById(cWorldSpaceId));
+        const PlayerCharacter* const pPlayer = PlayerCharacter::Get();
+        const bool cSameWorldSpace = pPlayer && pWorldSpace == pPlayer->GetWorldSpace();
+        if (ActorNativeGuard::ShouldSkipMoveToOtherWorldSpace(
+                apActor->formID == 0x14, pWorldSpace != nullptr, pPlayer != nullptr, cSameWorldSpace))
+        {
+            spdlog::info(
+                __FUNCTION__ ": skipped moving actor {:X} to worldspace {:X}, the player isn't in it",
+                apActor->formID, cWorldSpaceId);
+            return false;
+        }
         if (pWorldSpace)
         {
             GridCellCoords coordinates = GridCellCoords::CalculateGridCellCoords(acPosition);

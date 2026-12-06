@@ -701,4 +701,50 @@ enum class RemoteCorpseKillDecision : uint8_t
         return true;
     return aRemoteIsDead && (!aHas3D || (!aLocalIsDead && !aCorpseReadyToKill));
 }
+
+// Verified on SE 1.7.104.0 BGSSaveLoadGame::InitDeferredForms (ID 35567, 0x140615af0), singleton (ID 403330,
+// 0x143223e18), and callers (0x1401ab283-0x1401ab29f, 0x140204830-0x140204845, 0x1402be09e-0x1402be0c3):
+// BGSSaveLoadGame::flags (+0x340) uses kLoading (1<<1), kInitingForms (1<<3), and kDeferInitForms (1<<4).
+inline constexpr uint32_t kSaveLoadLoadingFlag = 1u << 1;
+inline constexpr uint32_t kSaveLoadInitingFormsFlag = 1u << 3;
+inline constexpr uint32_t kSaveLoadDeferInitFormsFlag = 1u << 4;
+
+/**
+ * @brief Adapted from TiltedEvolutionScriptFixes f1554ea6 (verified on SE 1.7.104.0): flush queued deferred form
+ * changes after TESWorldSpace::LoadCell only when BGSSaveLoadGame exists and is neither loading a save,
+ * already initializing forms, nor explicitly deferring form initialization.
+ */
+[[nodiscard]] inline constexpr bool ShouldInitDeferredFormsAfterLoadCell(
+    const bool aHasSaveLoadGame, const uint32_t aSaveLoadFlags) noexcept
+{
+    constexpr uint32_t kBlockedFlags = kSaveLoadLoadingFlag | kSaveLoadInitingFormsFlag | kSaveLoadDeferInitFormsFlag;
+    return aHasSaveLoadGame && (aSaveLoadFlags & kBlockedFlags) == 0u;
+}
+
+/**
+ * @brief Adapted from TiltedEvolutionScriptFixes 6edab7bb: do not LoadCell or MoveTo a remote non-player actor
+ * into an exterior worldspace the local player is not currently in (avoids foreign-worldspace promote-task crashes
+ * and stranding actors in the local save). Local PlayerCharacter (0x14) teleports remain allowed.
+ */
+[[nodiscard]] inline constexpr bool ShouldSkipMoveToOtherWorldSpace(
+    const bool aIsPlayer, const bool aHasTargetWorldSpace, const bool aHasPlayer, const bool aSameWorldSpace) noexcept
+{
+    if (aIsPlayer || !aHasTargetWorldSpace)
+        return false;
+    return !aHasPlayer || !aSameWorldSpace;
+}
+
+/**
+ * @brief Adapted from TiltedEvolutionScriptFixes bbb4c994: when a locally discovered remote actor is assigned
+ * while its owner has it in an interior cell the local player is not in, skip MoveActor so we do not trigger a
+ * rapid unload/follower-readd loop that crashes worker-thread 3D loads.
+ */
+[[nodiscard]] inline constexpr bool ShouldSkipAssignedRemoteInteriorMove(
+    const bool aHasTargetWorldSpace, const bool aHasPlayerCell,
+    const uint32_t aTargetCellFormId, const uint32_t aPlayerCellFormId) noexcept
+{
+    if (aHasTargetWorldSpace)
+        return false;
+    return !aHasPlayerCell || aTargetCellFormId == 0u || aTargetCellFormId != aPlayerCellFormId;
+}
 } // namespace ActorNativeGuard
