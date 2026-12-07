@@ -48,7 +48,7 @@ flowchart LR
     class Server,Companions participant
 ```
 
-Ative o Modo Protagonista com `Gameplay:bProtagonistMode=true`. A simulação dos NPCs pode passar de um cliente para outro à medida que os jogadores entram ou saem de uma área. O protocolo pode descartar ações atrasadas do cliente que antes simulava o ator. [Protocolo de rede](docs/NETWORK.md)
+O servidor Everbound 1.0 mantém o Modo Protagonista ativo para a progressão de quests em grupo. A simulação dos NPCs pode passar de um cliente para outro à medida que os jogadores entram ou saem de uma área. O protocolo pode descartar ações atrasadas do cliente que antes simulava o ator. [Protocolo de rede](docs/NETWORK.md)
 
 ## Alvo atual de testes
 

@@ -41,7 +41,7 @@
 ### Procedimento de rollback (ambiente descartável)
 
 1. Encerre servidor (`/quit`) e feche `SkyrimTogether.exe` / `TPProcess.exe` (confirme 0 processos órfãos).
-2. Remova a pasta do candidato atual (`bin-<sha>`) e restaure a pasta do candidato anterior verificado (ou upstream `v1.8.4` limpo).
+2. Arquive a pasta do candidato atual. Reative o conjunto anterior verificado de cliente e servidor e confira a configuração correspondente.
 3. Valide que nenhum arquivo da pasta `Data` do jogo base nem dos saves pessoais foi alterado (`saves_guard.py`).
 
 ---
@@ -66,3 +66,28 @@
 ```
 
 Todo bug reproduzível de gravidade P0/P1 reportado em beta **reabre automaticamente** o gate de evidência afetado.
+
+## 5. Instalação e atualização de candidato 1.0
+
+Use o ZIP jogável Windows x64 do SHA de referência indicado pela equipe. Compare o nome do artefato e o manifesto com o SHA registrado na matriz de finalização. O ZIP deve conter cliente, servidor, UI e os arquivos de dados do mod. Os símbolos ficam no artefato separado para diagnóstico. O pacote Windows #44 de a68c07f9 é a referência de distribuição. O ambiente-alvo usa Skyrim SE 1.7.104.0 em Windows x64. USSEP, SSE Engine Fixes e SkyUI são opcionais.
+
+1. Extraia o pacote em uma pasta exclusiva para esse SHA. Verifique os arquivos contra manifest.json e SHA256SUMS.txt. No checkout do projeto, use python testlab/scripts/package_manifest.py --dir <pasta-extraída> --verify <manifest.json> --strict.
+2. Instale os arquivos do mod no perfil isolado conforme o layout do pacote, com SkyrimTogether.exe e TPProcess.exe no mesmo diretório da UI e dos componentes CEF. Execute o launcher pelo perfil usado para os testes.
+3. Preserve uma cópia da configuração do servidor. Com o servidor parado, mantenha o pacote antigo arquivado e instale o novo cliente e servidor juntos. Use as mesmas versões para todos os jogadores, inclusive quem reconectar depois de um upgrade.
+4. Para voltar, encerre a sessão via /quit, confirme a saída do servidor e dos clientes e reative o pacote anterior completo, acompanhado de sua configuração. Mantenha saves e arquivos originais do Skyrim fora das trocas de pasta. Registre a volta no relatório de execução.
+
+### Configuração do servidor
+
+Em uma cópia descartável, use SkyrimTogetherServer.exe --generate-config para gerar config/STServer.ini. O servidor Everbound 1.0 mantém bProtagonistMode=true. Configurações antigas com valor falso são normalizadas na inicialização e o console bloqueia alterações dessa opção. Ajuste senha, nome e porta na seção [GameServer], mantenha acesso anônimo segundo sua configuração e compartilhe a senha somente com os participantes. Na primeira sessão, confira o SHA, o Modo Protagonista e a conexão de cada jogador pelos logs. Para sessões de teste, use rede local ou loopback e perfis de personagem descartáveis.
+
+### Falhas de instalação e diagnóstico
+
+| Sinal | Verificação |
+| --- | --- |
+| UI vazia | Confirme a pasta UI e as bibliotecas CEF no manifesto do mesmo pacote e verifique a saída de TPProcess. |
+| Versão incompatível | Compare a identidade do launcher com o servidor e aplique a atualização pareada. |
+| Servidor não recebe o cliente | Confira IP, porta UDP configurada, instância que está ouvindo e senha do ambiente. |
+| Ator ou cadáver em posição incorreta | Registre anfitrião/convidado, célula, hora, SHA, ServerId/epoch se disponíveis e qual lado perdeu interação ou visão. |
+| Crash ou congelamento | Preserve logs de ambos os clientes e servidor, passos, horário, código de saída e arquivo de dump quando disponível. Identifique o pacote de símbolos do mesmo SHA para análise privada. |
+
+As notas finais de versão dependem do SHA congelado. Os itens nativos ainda abertos, a capacidade testada, os riscos de inventário e o status de performance devem ser copiados da matriz e dos resultados daquele candidato.
