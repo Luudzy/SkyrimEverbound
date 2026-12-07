@@ -1136,7 +1136,9 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
 
         item.Count = -aCount;
 
-        QueueReferenceInventoryChange(capture, apThis, InventoryChangeEvent(apThis->formID, std::move(item)), apMoveToRef);
+        const bool cIsDrop = ActorNativeGuard::ShouldMarkRemoveItemAsDrop(
+            apThis->formType == Actor::Type, aReason == ITEM_REMOVE_REASON::kDropping);
+        QueueReferenceInventoryChange(capture, apThis, InventoryChangeEvent(apThis->formID, std::move(item), cIsDrop), apMoveToRef);
     }
 
     spdlog::debug("Removing inventory item {:X} from {:X}", apItem->formID, apThis->formID);

@@ -41,6 +41,11 @@ struct WaitingFor3D
     // actor's equipment may be stale until an authoritative snapshot is applied.
     bool DeferredEquipmentOverflowed{false};
 
+    // Astra C3: preserves the local player's kill credit across WaitingFor3D until KillAfter runs,
+    // fenced to the ownership epoch that ruled the actor dead.
+    bool CreditLocalKiller{false};
+    uint32_t KillerCreditEpoch{0};
+
 private:
     inline static uint64_t s_nextSnapshotVersion{};
 };

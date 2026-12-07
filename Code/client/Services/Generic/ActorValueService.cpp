@@ -7,6 +7,8 @@
 #include <ActorNativeGuard.h>
 #include <LifecycleRecorder.h>
 #include <World.h>
+#include <AI/AIProcess.h>
+#include <Misc/MiddleProcess.h>
 #include <Forms/ActorValueInfo.h>
 #include <Games/References.h>
 #include <Components.h>
@@ -63,6 +65,9 @@ void ActorValueService::CreateActorValuesComponent(const entt::entity aEntity, A
 
 void ActorValueService::OnLocalComponentAdded(entt::registry& aRegistry, const entt::entity aEntity) noexcept
 {
+    if (aRegistry.all_of<PendingRemoteDeath>(aEntity))
+        aRegistry.remove<PendingRemoteDeath>(aEntity);
+
     const auto& formIdComponent = aRegistry.get<FormIdComponent>(aEntity);
     Actor* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
 
@@ -80,6 +85,7 @@ void ActorValueService::OnDisconnected(const DisconnectedEvent& acEvent) noexcep
     m_smallHealthChanges.clear();
     m_lastLocalHealthChange.clear();
     m_lethalHitCredit.clear();
+    m_world.clear<PendingRemoteDeath>();
     // TODO: this crashes sometimes, no clue why
     m_world.clear<ActorValuesComponent>();
 }
@@ -102,13 +108,18 @@ void ActorValueService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcep
         });
 
     if (it != std::end(view))
+    {
         m_world.remove<ActorValuesComponent>(*it);
+        if (m_world.all_of<PendingRemoteDeath>(*it))
+            m_world.remove<PendingRemoteDeath>(*it);
+    }
 }
 
 void ActorValueService::OnUpdate(const UpdateEvent& acEvent) noexcept
 {
     RunSmallHealthUpdates();
     RunDeathStateUpdates();
+    RunPendingRemoteDeaths(acEvent.Delta * 1000.0);
     RunActorValuesUpdates();
 
     // Forget quiet periods that have elapsed; a missing entry reads as quiet.
@@ -633,6 +644,109 @@ void ActorValueService::OnActorMaxValueChanges(const NotifyActorMaxValueChanges&
     }
 }
 
+bool ActorValueService::ConsumeLethalHitCredit(const uint32_t aServerId, const bool aIsDead) noexcept
+{
+    bool credit = false;
+    if (const auto it = m_lethalHitCredit.find(aServerId); it != m_lethalHitCredit.end())
+    {
+        const int64_t cMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - it->second).count();
+        if (aIsDead && ActorNativeGuard::ShouldCreditLocalKiller(true, cMs))
+            credit = true;
+        m_lethalHitCredit.erase(it);
+    }
+    return credit;
+}
+
+void ActorValueService::RunPendingRemoteDeaths(const double aDeltaMs) noexcept
+{
+    if (!m_transport.IsConnected())
+        return;
+
+    Vector<entt::entity> entities;
+    auto view = m_world.view<PendingRemoteDeath>();
+    entities.reserve(view.size());
+    for (const entt::entity entity : view)
+        entities.push_back(entity);
+
+    auto& bindings = m_world.GetActorBindings();
+    for (const entt::entity entity : entities)
+    {
+        if (!m_world.valid(entity))
+            continue;
+        auto* pPending = m_world.try_get<PendingRemoteDeath>(entity);
+        if (!pPending)
+            continue;
+
+        const auto* pForm = m_world.try_get<FormIdComponent>(entity);
+        const auto* pRemote = m_world.try_get<RemoteComponent>(entity);
+        if (!pForm || !pRemote || m_world.all_of<LocalComponent>(entity) || m_world.all_of<WaitingFor3D>(entity) ||
+            bindings.GetSession() != pPending->Session ||
+            !bindings.IsBindingCurrent(pRemote->Id, pPending->OwnershipEpoch, pPending->BindingGeneration) ||
+            pRemote->OwnershipEpoch != pPending->OwnershipEpoch)
+        {
+            m_world.remove<PendingRemoteDeath>(entity);
+            continue;
+        }
+
+        Actor* pActor = Cast<Actor>(TESForm::GetById(pForm->Id));
+        if (!pActor || !pActor->GetExtension()->IsRemote())
+        {
+            m_world.remove<PendingRemoteDeath>(entity);
+            continue;
+        }
+        if (pPending->NativeInstanceId != 0 &&
+            !ActorNativeGuard::IsSameNativeInstance(pActor->GetExtension()->GetInstanceId(), pPending->NativeInstanceId))
+        {
+            m_world.remove<PendingRemoteDeath>(entity);
+            continue;
+        }
+        if (pActor->IsDead())
+        {
+            m_world.remove<PendingRemoteDeath>(entity);
+            continue;
+        }
+
+        const bool cHas3D = pActor->GetNiNode() != nullptr;
+        const bool cHasProcess = pActor->currentProcess != nullptr;
+        const int8_t cProcessLevel = cHasProcess ? pActor->currentProcess->movementType : -1;
+        const bool cHasMiddleProcess = cHasProcess && pActor->currentProcess->middleProcess != nullptr;
+        const bool cHasReadyGraph = pActor->animationGraphHolder.IsReady();
+        const bool cPendingLeveledConform =
+            pActor->GetExtension()->Reconciliation != ActorExtension::ReconciliationStage::None;
+
+        const auto cDecision = ActorNativeGuard::DecideRemoteCorpseKillReadiness(
+            cHas3D, cHasProcess, cProcessLevel, cHasMiddleProcess, cHasReadyGraph, cPendingLeveledConform,
+            aDeltaMs, pPending->ReadyWaitMs);
+        if (cDecision == ActorNativeGuard::RemoteCorpseKillDecision::Defer)
+            continue;
+
+        if (cDecision == ActorNativeGuard::RemoteCorpseKillDecision::FallbackTimeout)
+        {
+            spdlog::warn(
+                "Deferred remote death for {:X} (server {:X}, epoch {}) timed out after {:.0f} ms waiting for readiness "
+                "(has3D={}, process={}, level={}, middle={}, graph={}); applying fallback Kill()",
+                pForm->Id, pRemote->Id, pPending->OwnershipEpoch, pPending->ReadyWaitMs,
+                cHas3D, cHasProcess, static_cast<int>(cProcessLevel), cHasMiddleProcess, cHasReadyGraph);
+        }
+
+        const uint32_t cServerId = pRemote->Id;
+        const uint32_t cEpoch = pPending->OwnershipEpoch;
+        const bool cCreditLocalKiller = ActorNativeGuard::ShouldCreditDeferredRemoteKiller(
+            pPending->CreditLocalKiller, pPending->OwnershipEpoch, cEpoch);
+
+        // Remove PendingRemoteDeath BEFORE calling native Kill() so reentrant callbacks cannot re-enter.
+        m_world.remove<PendingRemoteDeath>(entity);
+
+        Actor* pKiller = cCreditLocalKiller ? PlayerCharacter::Get() : nullptr;
+        bindings.ExecuteRemoteDeathState(
+            cServerId, cEpoch, true,
+            [pKiller](Actor* apActor)
+            {
+                apActor->Kill(pKiller);
+            });
+    }
+}
+
 void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessage) noexcept
 {
     auto view = m_world.view<RemoteComponent>();
@@ -657,12 +771,25 @@ void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessa
         return;
     }
 
+    // EVB-REV-CMB-01 F3 & Astra C3: consume local killer credit once, even if death defers into WaitingFor3D or PendingRemoteDeath.
+    const bool cCreditLocalKiller = ConsumeLethalHitCredit(acMessage.Id, acMessage.IsDead);
+
     if (WaitingFor3D* pWaiting = m_world.try_get<WaitingFor3D>(*it))
     {
         // Defer Kill()/Respawn() until 3D is loaded so 1.7.104.0 Actor::KillImpl activates Havok ragdoll.
         pWaiting->SpawnRequest.IsDead = acMessage.IsDead;
-        if (!acMessage.IsDead)
+        if (acMessage.IsDead)
         {
+            if (cCreditLocalKiller)
+            {
+                pWaiting->CreditLocalKiller = true;
+                pWaiting->KillerCreditEpoch = acMessage.OwnershipEpoch;
+            }
+        }
+        else
+        {
+            pWaiting->CreditLocalKiller = false;
+            pWaiting->KillerCreditEpoch = 0;
             auto& values = pWaiting->SpawnRequest.InitialActorValues.ActorValuesList;
             const auto health = values.find(ActorValueInfo::kHealth);
             if (health != values.end() && health->second <= 0.f)
@@ -672,15 +799,53 @@ void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessa
         return;
     }
 
-    // EVB-REV-CMB-01 F3: keep the local player's kill credit when its floored lethal hit preceded the owner's ruling.
-    Actor* pKiller = nullptr;
-    if (const auto it = m_lethalHitCredit.find(acMessage.Id); it != m_lethalHitCredit.end())
+    if (!acMessage.IsDead)
     {
-        const int64_t cMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - it->second).count();
-        if (acMessage.IsDead && ActorNativeGuard::ShouldCreditLocalKiller(true, cMs))
-            pKiller = PlayerCharacter::Get();
-        m_lethalHitCredit.erase(it);
+        if (m_world.all_of<PendingRemoteDeath>(*it))
+            m_world.remove<PendingRemoteDeath>(*it);
     }
+    else if (const auto* pForm = m_world.try_get<FormIdComponent>(*it))
+    {
+        if (Actor* pActor = Cast<Actor>(TESForm::GetById(pForm->Id)))
+        {
+            const bool cInstanceMatch = pForm->NativeInstanceId == 0 ||
+                ActorNativeGuard::IsSameNativeInstance(pActor->GetExtension()->GetInstanceId(), pForm->NativeInstanceId);
+            if (cInstanceMatch && ActorNativeGuard::ShouldDeferRemoteDeathWithout3D(
+                    true, pActor->GetExtension()->IsRemote(), pActor->IsDead(), pActor->GetNiNode() != nullptr))
+            {
+                auto& bindings = m_world.GetActorBindings();
+                const uint32_t cGen = bindings.GetGeneration(acMessage.Id);
+                const uint32_t cSession = bindings.GetSession();
+                if (cGen != 0)
+                {
+                    auto* pExisting = m_world.try_get<PendingRemoteDeath>(*it);
+                    const bool cSamePending = pExisting &&
+                        pExisting->OwnershipEpoch == acMessage.OwnershipEpoch &&
+                        pExisting->BindingGeneration == cGen &&
+                        pExisting->Session == cSession &&
+                        pExisting->NativeInstanceId == pForm->NativeInstanceId;
+                    if (cSamePending)
+                    {
+                        pExisting->CreditLocalKiller = pExisting->CreditLocalKiller || cCreditLocalKiller;
+                        return;
+                    }
+                    auto& pending = m_world.emplace_or_replace<PendingRemoteDeath>(*it);
+                    pending.OwnershipEpoch = acMessage.OwnershipEpoch;
+                    pending.BindingGeneration = cGen;
+                    pending.Session = cSession;
+                    pending.NativeInstanceId = pForm->NativeInstanceId;
+                    pending.CreditLocalKiller = cCreditLocalKiller;
+                    pending.ReadyWaitMs = 0.0;
+                    spdlog::info(
+                        "Deferred remote death for {:X} (server {:X}, epoch {}, gen {}) because 3D is currently unloaded (Astra C2)",
+                        pForm->Id, acMessage.Id, acMessage.OwnershipEpoch, cGen);
+                    return;
+                }
+            }
+        }
+    }
+
+    Actor* pKiller = cCreditLocalKiller ? PlayerCharacter::Get() : nullptr;
 
     m_world.GetActorBindings().ExecuteRemoteDeathState(
         acMessage.Id, acMessage.OwnershipEpoch, acMessage.IsDead,

@@ -107,6 +107,11 @@ private:
      * @brief Checks and broadcasts death state changes.
      */
     void RunDeathStateUpdates() noexcept;
+    /**
+     * @brief Astra C2: applies deferred remote deaths once 3D and high-process readiness are reached.
+     */
+    void RunPendingRemoteDeaths(double aDeltaMs) noexcept;
+    [[nodiscard]] bool ConsumeLethalHitCredit(uint32_t aServerId, bool aIsDead) noexcept;
 
     /**
      * @brief Checks and broadcasts actor values.

@@ -844,4 +844,38 @@ inline constexpr uint32_t kSaveLoadDeferInitFormsFlag = 1u << 4;
     ++aAttempts;
     return true;
 }
+
+/**
+ * @brief Astra C2: defer immediate NotifyDeathStateChange(IsDead=true) when the bound remote actor
+ * currently has no loaded 3D (GetNiNode() == nullptr), because 1.7.104.0 Actor::KillImpl (ID 37896)
+ * skips Havok ragdoll without 3D. Revivals, already-dead actors, local actors, and actors with 3D
+ * execute immediately.
+ */
+[[nodiscard]] inline constexpr bool ShouldDeferRemoteDeathWithout3D(
+    const bool aIsDead, const bool aIsRemote, const bool aActorAlreadyDead, const bool aHas3D) noexcept
+{
+    return aIsDead && aIsRemote && !aActorAlreadyDead && !aHas3D;
+}
+
+/**
+ * @brief Astra C3: preserve local player killer credit across WaitingFor3D / PendingRemoteDeath
+ * only for the exact ownership epoch that ruled the actor dead.
+ */
+[[nodiscard]] inline constexpr bool ShouldCreditDeferredRemoteKiller(
+    const bool aCreditLocalKiller, const uint32_t aCreditEpoch, const uint32_t aCurrentEpoch) noexcept
+{
+    return aCreditLocalKiller && aCurrentEpoch != 0u && aCreditEpoch == aCurrentEpoch;
+}
+
+/**
+ * @brief STAB-028: HookRemoveInventoryItem (ID 19689) handles Papyrus ObjectReference.DropObject
+ * and engine drops via ITEM_REMOVE_REASON::kDropping when Actor::DropObject (HookDropObject) was not
+ * the entry point (HookDropObject already holds ScopedInventoryOverride to avoid duplicates).
+ * Mark actor kDropping removals as drops so remote peers spawn the dropped ground item.
+ */
+[[nodiscard]] inline constexpr bool ShouldMarkRemoveItemAsDrop(
+    const bool aIsActor, const bool aIsDroppingReason) noexcept
+{
+    return aIsActor && aIsDroppingReason;
+}
 } // namespace ActorNativeGuard

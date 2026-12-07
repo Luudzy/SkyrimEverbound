@@ -541,6 +541,13 @@ void CharacterService::ReconcileActorData(
             pWaitingFor3D->DeferredEquipment.clear();
             pWaitingFor3D->DeferredEquipmentOverflowed = false;
             pWaitingFor3D->CorpseReadyWaitMs = 0.0;
+            pWaitingFor3D->CreditLocalKiller = false;
+            pWaitingFor3D->KillerCreditEpoch = 0;
+        }
+        if (!acActorData.IsDead)
+        {
+            pWaitingFor3D->CreditLocalKiller = false;
+            pWaitingFor3D->KillerCreditEpoch = 0;
         }
 
         pWaitingFor3D->SpawnRequest.InitialActorValues = acActorData.InitialActorValues;
@@ -3124,6 +3131,8 @@ void CharacterService::RunRemoteUpdates(const UpdateEvent& acUpdateEvent) noexce
         // Copy only the pending data used by this pass. Native calls can replace or mutate the ECS component.
         const CharacterSpawnRequest cSpawnRequest = pWaiting->SpawnRequest;
         const bool cHasFactions = pWaiting->HasFactions;
+        const bool cCreditLocalKiller = pWaiting->CreditLocalKiller;
+        const uint32_t cKillerCreditEpoch = pWaiting->KillerCreditEpoch;
         const auto cDeathOrder = ActorNativeGuard::GetDeathReconcileOrder(pActor->IsDead(), cSpawnRequest.IsDead, false);
         if (cDeathOrder == ActorNativeGuard::DeathReconcileOrder::KillAfter && !pActor->IsDead())
         {
@@ -3205,7 +3214,10 @@ void CharacterService::RunRemoteUpdates(const UpdateEvent& acUpdateEvent) noexce
 
         if (cDeathOrder == ActorNativeGuard::DeathReconcileOrder::KillAfter && !pActor->IsDead())
         {
-            bindings.ExecuteRemoteDeathState(cServerId, cEpoch, true, [](Actor* apActor) { apActor->Kill(); });
+            Actor* pKiller = ActorNativeGuard::ShouldCreditDeferredRemoteKiller(cCreditLocalKiller, cKillerCreditEpoch, cEpoch)
+                ? PlayerCharacter::Get()
+                : nullptr;
+            bindings.ExecuteRemoteDeathState(cServerId, cEpoch, true, [pKiller](Actor* apActor) { apActor->Kill(pKiller); });
             pActor = cResolvePendingActor();
             if (!pActor)
                 continue;

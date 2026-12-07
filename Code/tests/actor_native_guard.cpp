@@ -682,3 +682,25 @@ TEST_CASE("ActorNativeGuard allows dead remote SetPosition and converges settled
     CHECK(cooldownMs == Approx(0.0));
     CHECK(attempts == 0);
 }
+
+TEST_CASE("ActorNativeGuard enforces Astra C2 deferred 3D-absent death, C3 killer credit, and STAB-028 drop hook policy", "[actor.native][combat][stab028]")
+{
+    // Astra C2: defer immediate NotifyDeathStateChange(IsDead=true) only when bound remote actor lacks 3D and is not already dead.
+    CHECK(ShouldDeferRemoteDeathWithout3D(true, true, false, false));
+    CHECK_FALSE(ShouldDeferRemoteDeathWithout3D(true, true, false, true));
+    CHECK_FALSE(ShouldDeferRemoteDeathWithout3D(true, true, true, false));
+    CHECK_FALSE(ShouldDeferRemoteDeathWithout3D(true, false, false, false));
+    CHECK_FALSE(ShouldDeferRemoteDeathWithout3D(false, true, false, false));
+
+    // Astra C3: preserve deferred local killer credit only for the exact non-zero ownership epoch.
+    CHECK(ShouldCreditDeferredRemoteKiller(true, 4u, 4u));
+    CHECK_FALSE(ShouldCreditDeferredRemoteKiller(false, 4u, 4u));
+    CHECK_FALSE(ShouldCreditDeferredRemoteKiller(true, 3u, 4u));
+    CHECK_FALSE(ShouldCreditDeferredRemoteKiller(true, 0u, 0u));
+
+    // STAB-028: mark RemoveItem as a drop only for Actor references with ITEM_REMOVE_REASON::kDropping.
+    CHECK(ShouldMarkRemoveItemAsDrop(true, true));
+    CHECK_FALSE(ShouldMarkRemoveItemAsDrop(true, false));
+    CHECK_FALSE(ShouldMarkRemoveItemAsDrop(false, true));
+    CHECK_FALSE(ShouldMarkRemoveItemAsDrop(false, false));
+}
