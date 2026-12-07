@@ -176,6 +176,7 @@ struct TESObjectREFR : TESForm
     Lock* GetLock() const noexcept;
     TESContainer* GetContainer() const noexcept;
     int64_t GetItemCountInInventory(TESForm* apItem) const noexcept;
+    int64_t SafeGetItemCountInInventory(TESForm* apItem) const noexcept;
     TESObjectCELL* GetParentCellEx() const noexcept;
 
     void SaveAnimationVariables(AnimationVariables& aWriter) const noexcept;

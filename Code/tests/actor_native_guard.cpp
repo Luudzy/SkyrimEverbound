@@ -704,3 +704,37 @@ TEST_CASE("ActorNativeGuard enforces Astra C2 deferred 3D-absent death, C3 kille
     CHECK_FALSE(ShouldMarkRemoveItemAsDrop(false, true));
     CHECK_FALSE(ShouldMarkRemoveItemAsDrop(false, false));
 }
+
+TEST_CASE("ActorNativeGuard enforces INV-I3 override emission suppression and post-call effective transfer deltas", "[actor.native][inventory][invi3]")
+{
+    CHECK(ShouldEmitInventoryHookEvent(false));
+    CHECK_FALSE(ShouldEmitInventoryHookEvent(true));
+
+    // Exact two-leg transfer: 5 -> 3 on source (-2), 1 -> 3 on target (+2) for req=2
+    const auto exact = ComputeEffectiveTransferDeltas(5, 3, 1, 3, 2, true);
+    CHECK(exact.SourceDelta == -2);
+    CHECK(exact.TargetDelta == 2);
+    CHECK_FALSE(exact.IsPartialSource);
+    CHECK_FALSE(exact.IsPartialTarget);
+
+    // Partial removal/addition: requested 5, source only had 2 (2 -> 0), target gained 2 (0 -> 2)
+    const auto partial = ComputeEffectiveTransferDeltas(2, 0, 0, 2, 5, true);
+    CHECK(partial.SourceDelta == -2);
+    CHECK(partial.TargetDelta == 2);
+    CHECK(partial.IsPartialSource);
+    CHECK(partial.IsPartialTarget);
+
+    // Source removed 3, target Add silently dropped 1 (e.g., quest/container filter) -> target partial!
+    const auto asym = ComputeEffectiveTransferDeltas(4, 1, 0, 2, 3, true);
+    CHECK(asym.SourceDelta == -3);
+    CHECK(asym.TargetDelta == 2);
+    CHECK_FALSE(asym.IsPartialSource);
+    CHECK(asym.IsPartialTarget);
+
+    // Single-leg removal (no target ref)
+    const auto single = ComputeEffectiveTransferDeltas(3, 2, 0, 0, 1, false);
+    CHECK(single.SourceDelta == -1);
+    CHECK(single.TargetDelta == 0);
+    CHECK_FALSE(single.IsPartialSource);
+    CHECK_FALSE(single.IsPartialTarget);
+}

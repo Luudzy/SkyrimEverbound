@@ -25,6 +25,7 @@
 #include <Games/Skyrim/CellRespawnOverrides.h>
 
 #include <ModCompat/BehaviorVar.h>
+#include <ActorNativeGuard.h>
 
 int32_t PlayerCharacter::LastUsedCombatSkill = -1;
 
@@ -165,43 +166,76 @@ void PlayerCharacter::RemoveWaypoint() noexcept
 
 char TP_MAKE_THISCALL(HookPickUpObject, PlayerCharacter, TESObjectREFR* apObject, int32_t aCount, bool aUnk1, bool aUnk2)
 {
-    auto& modSystem = World::Get().GetModSystem();
+    const bool cOverridden = ScopedInventoryOverride::IsOverriden();
+    TESForm* const cpBaseForm = apObject ? apObject->baseForm : nullptr;
+    const uint32_t cObjFormId = apObject ? apObject->formID : 0u;
+    const bool cObjTemp = apObject && apObject->IsTemporary();
+    const bool cTrace = spdlog::should_log(spdlog::level::debug) && cpBaseForm != nullptr;
+    const int64_t cBefore = cTrace ? apThis->SafeGetItemCountInInventory(cpBaseForm) : 0;
+    const uint64_t cSession = World::Get().GetRunner().CaptureSession();
+    uint32_t tracedServerId = 0;
+    uint32_t tracedEpoch = 0;
+    Inventory::Entry tracedEntry{};
 
-    Inventory::Entry item{};
-    modSystem.GetServerModId(apObject->baseForm->formID, item.BaseId);
-    item.Count = aCount;
-
-    if (apObject->GetExtraDataList() && !ScopedExtraDataOverride::IsOverriden())
+    if (ActorNativeGuard::ShouldEmitInventoryHookEvent(cOverridden) && cpBaseForm)
     {
-        ScopedExtraDataOverride _;
-        apThis->GetItemFromExtraData(item, apObject->GetExtraDataList());
-    }
+        auto& modSystem = World::Get().GetModSystem();
 
-    // This is here so that objects that are picked up on both clients, aka non temps, are synced through activation sync.
-    // The inventory change event should always be sent to the server, otherwise the server inventory won't be updated.
-    bool shouldUpdateClients = apObject->IsTemporary() && !ScopedActivateOverride::IsOverriden();
+        Inventory::Entry item{};
+        modSystem.GetServerModId(cpBaseForm->formID, item.BaseId);
+        item.Count = aCount;
 
-    // The player still needs its server entity and ownership epoch so stale inventory events can be rejected. Like every
-    // other inventory producer, the change is stamped and admitted by InventoryMutation (causal order, FIFO with the
-    // stamp); a change that bypassed it would carry no operation id and never reach the server.
-    InventoryMutation::Tracker::Capture capture;
-    auto& runner = World::Get().GetRunner();
-    const uint64_t cSession = runner.CaptureSession();
-    if (const auto ownershipToken = Utils::GetLocalOwnershipToken(apThis->formID))
-    {
-        InventoryChangeEvent event(apThis->formID, std::move(item), false, shouldUpdateClients);
-        event.ServerId = ownershipToken->ServerId;
-        event.OwnershipEpoch = ownershipToken->OwnershipEpoch;
-        InventoryMutation::Queue(capture, runner, cSession, std::move(event));
-    }
-    else
-    {
-        InventoryMutation::g_tracker.AwaitFence(capture, apThis->formID);
+        if (apObject->GetExtraDataList() && !ScopedExtraDataOverride::IsOverriden())
+        {
+            ScopedExtraDataOverride _;
+            apThis->GetItemFromExtraData(item, apObject->GetExtraDataList());
+        }
+
+        if (cTrace)
+            tracedEntry = item;
+
+        // This is here so that objects that are picked up on both clients, aka non temps, are synced through activation sync.
+        // The inventory change event should always be sent to the server, otherwise the server inventory won't be updated.
+        bool shouldUpdateClients = cObjTemp && !ScopedActivateOverride::IsOverriden();
+
+        // The player still needs its server entity and ownership epoch so stale inventory events can be rejected. Like every
+        // other inventory producer, the change is stamped and admitted by InventoryMutation (causal order, FIFO with the
+        // stamp); a change that bypassed it would carry no operation id and never reach the server.
+        InventoryMutation::Tracker::Capture capture;
+        auto& runner = World::Get().GetRunner();
+        if (const auto ownershipToken = Utils::GetLocalOwnershipToken(apThis->formID))
+        {
+            tracedServerId = ownershipToken->ServerId;
+            tracedEpoch = ownershipToken->OwnershipEpoch;
+            InventoryChangeEvent event(apThis->formID, std::move(item), false, shouldUpdateClients);
+            event.ServerId = ownershipToken->ServerId;
+            event.OwnershipEpoch = ownershipToken->OwnershipEpoch;
+            InventoryMutation::Queue(capture, runner, cSession, std::move(event));
+        }
+        else
+        {
+            InventoryMutation::g_tracker.AwaitFence(capture, apThis->formID);
+        }
     }
 
     ScopedInventoryOverride _;
 
-    return TiltedPhoques::ThisCall(RealPickUpObject, apThis, apObject, aCount, aUnk1, aUnk2);
+    const char cRet = TiltedPhoques::ThisCall(RealPickUpObject, apThis, apObject, aCount, aUnk1, aUnk2);
+
+    // Do NOT dereference apObject after RealPickUpObject returns: 1.7.104.0 pickup can destroy/recycle temp refs inline.
+    if (cTrace)
+    {
+        const int64_t cAfter = apThis->SafeGetItemCountInInventory(cpBaseForm);
+        spdlog::debug(
+            "inv_hook_trace hook=player_pickup override={} session={} server={:X} epoch={} actor={:X} obj={:X} temp={} item={:X} req={} before={} after={} delta={} partial={} ret={} hp={:.2f} ench={:X}:{:X} soul={} quest={}",
+            cOverridden, cSession, tracedServerId, tracedEpoch, apThis->formID, cObjFormId, cObjTemp,
+            cpBaseForm->formID, aCount, cBefore, cAfter, cAfter - cBefore, (cAfter - cBefore) != aCount,
+            static_cast<int>(cRet), tracedEntry.ExtraHealth,
+            tracedEntry.ExtraEnchantId.ModId, tracedEntry.ExtraEnchantId.BaseId,
+            tracedEntry.ExtraSoulLevel, tracedEntry.IsQuestItem);
+    }
+
+    return cRet;
 }
 
 void TP_MAKE_THISCALL(HookSetBeastForm, void, void* apUnk1, void* apUnk2, bool aEntering)

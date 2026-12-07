@@ -878,4 +878,47 @@ inline constexpr uint32_t kSaveLoadDeferInitFormsFlag = 1u << 4;
 {
     return aIsActor && aIsDroppingReason;
 }
+
+/**
+ * @brief INV-I3 native compensation guard: every inventory mutation hook (including
+ * PlayerCharacter::HookPickUpObject ID 40533) must suppress upstream event emission while
+ * ScopedInventoryOverride is active so compensation/snapshot rollbacks never publish a 3rd mutation.
+ */
+[[nodiscard]] inline constexpr bool ShouldEmitInventoryHookEvent(const bool aIsInventoryOverridden) noexcept
+{
+    return !aIsInventoryOverridden;
+}
+
+struct EffectiveInventoryDelta
+{
+    int64_t SourceDelta{0};
+    int64_t TargetDelta{0};
+    bool IsPartialSource{false};
+    bool IsPartialTarget{false};
+};
+
+/**
+ * @brief INV-I3 post-call balance proof: computes actual native count deltas across both endpoints
+ * after RealRemoveInventoryItem/RealAddInventoryItem/RealPickUpObject returns (Add returns void, so
+ * nested invocation alone does not prove the requested quantity was applied).
+ */
+[[nodiscard]] inline constexpr EffectiveInventoryDelta ComputeEffectiveTransferDeltas(
+    const int64_t aSourceBefore,
+    const int64_t aSourceAfter,
+    const int64_t aTargetBefore,
+    const int64_t aTargetAfter,
+    const int32_t aRequestedCount,
+    const bool aHasTarget) noexcept
+{
+    EffectiveInventoryDelta out{};
+    out.SourceDelta = aSourceAfter - aSourceBefore;
+    const int64_t cReq = aRequestedCount > 0 ? static_cast<int64_t>(aRequestedCount) : 0;
+    out.IsPartialSource = (cReq > 0) && ((-out.SourceDelta) != cReq);
+    if (aHasTarget)
+    {
+        out.TargetDelta = aTargetAfter - aTargetBefore;
+        out.IsPartialTarget = (cReq > 0) && (out.TargetDelta != cReq);
+    }
+    return out;
+}
 } // namespace ActorNativeGuard

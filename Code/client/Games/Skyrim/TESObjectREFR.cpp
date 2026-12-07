@@ -36,6 +36,31 @@
 #include <Structs/AnimationGraphDescriptorManager.h>
 #include <Structs/AnimationVariables.h>
 #include <ActorNativeGuard.h>
+#include <atomic>
+
+namespace
+{
+std::atomic<uint64_t> s_nextTransferCorrId{1};
+thread_local uint64_t t_activeTransferCorrId{0};
+
+struct ScopedTransferCorrId
+{
+    uint64_t Previous{0};
+    uint64_t Current{0};
+
+    ScopedTransferCorrId() noexcept
+        : Previous(t_activeTransferCorrId)
+        , Current(s_nextTransferCorrId.fetch_add(1, std::memory_order_relaxed))
+    {
+        t_activeTransferCorrId = Current;
+    }
+
+    ~ScopedTransferCorrId() noexcept
+    {
+        t_activeTransferCorrId = Previous;
+    }
+};
+} // namespace
 
 extern const AnimationGraphDescriptor* BehaviorVarPatch(BSAnimationGraphManager* pManager, Actor* pActor);
 
@@ -527,6 +552,30 @@ int64_t TESObjectREFR::GetItemCountInInventory(TESForm* apItem) const noexcept
         if (pChange && pChange->form)
         {
             if (pChange->form->formID == apItem->formID)
+            {
+                count += pChange->count;
+                break;
+            }
+        }
+    }
+
+    return count;
+}
+
+int64_t TESObjectREFR::SafeGetItemCountInInventory(TESForm* apItem) const noexcept
+{
+    if (!apItem)
+        return 0;
+
+    int64_t count = 0;
+    if (auto* pContainer = GetContainer())
+        count = pContainer->GetItemCount(apItem);
+
+    if (auto* pChanges = GetContainerChanges(); pChanges && pChanges->entries)
+    {
+        for (auto* pChange : *pChanges->entries)
+        {
+            if (pChange && pChange->form && pChange->form->formID == apItem->formID)
             {
                 count += pChange->count;
                 break;
@@ -1097,8 +1146,13 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
 
 void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner)
 {
+    const bool cTrace = spdlog::should_log(spdlog::level::debug) && apItem != nullptr;
+    const bool cOverridden = ScopedInventoryOverride::IsOverriden();
+    const int64_t cBefore = cTrace ? apThis->SafeGetItemCountInInventory(apItem) : 0;
+    Inventory::Entry tracedEntry{};
+
     InventoryMutation::Tracker::Capture capture;
-    if (!ScopedInventoryOverride::IsOverriden())
+    if (ActorNativeGuard::ShouldEmitInventoryHookEvent(cOverridden))
     {
         auto& modSystem = World::Get().GetModSystem();
 
@@ -1109,19 +1163,40 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
         if (apExtraData)
             apThis->GetItemFromExtraData(item, apExtraData);
 
+        if (cTrace)
+            tracedEntry = item;
+
         QueueReferenceInventoryChange(capture, apThis, InventoryChangeEvent(apThis->formID, std::move(item)), apOldOwner);
     }
 
     spdlog::debug("Adding inventory item {:X} to {:X}", apItem->formID, apThis->formID);
 
     TiltedPhoques::ThisCall(RealAddInventoryItem, apThis, apItem, apExtraData, aCount, apOldOwner);
+
+    if (cTrace)
+    {
+        const int64_t cAfter = apThis->SafeGetItemCountInInventory(apItem);
+        const uint64_t cSession = World::Get().GetRunner().CaptureSession();
+        spdlog::debug(
+            "inv_hook_trace hook=ref_add corr={} override={} session={} dst={:X} old_owner={:X} item={:X} req={} before={} after={} delta={} partial={} hp={:.2f} ench={:X}:{:X} charge={} soul={} quest={}",
+            t_activeTransferCorrId, cOverridden, cSession, apThis->formID, apOldOwner ? apOldOwner->formID : 0u,
+            apItem->formID, aCount, cBefore, cAfter, cAfter - cBefore, (cAfter - cBefore) != aCount,
+            tracedEntry.ExtraHealth, tracedEntry.ExtraEnchantId.ModId, tracedEntry.ExtraEnchantId.BaseId,
+            tracedEntry.ExtraEnchantCharge, tracedEntry.ExtraSoulLevel, tracedEntry.IsQuestItem);
+    }
 }
 
 BSPointerHandle<TESObjectREFR>*
 TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObjectREFR>* apResult, TESBoundObject* apItem, int32_t aCount, ITEM_REMOVE_REASON aReason, ExtraDataList* apExtraList, TESObjectREFR* apMoveToRef, const NiPoint3* apDropLoc, const NiPoint3* apRotate)
 {
+    const bool cTrace = spdlog::should_log(spdlog::level::debug) && apItem != nullptr;
+    const bool cOverridden = ScopedInventoryOverride::IsOverriden();
+    const int64_t cSrcBefore = cTrace ? apThis->SafeGetItemCountInInventory(apItem) : 0;
+    const int64_t cDstBefore = (cTrace && apMoveToRef) ? apMoveToRef->SafeGetItemCountInInventory(apItem) : 0;
+    Inventory::Entry tracedEntry{};
+
     InventoryMutation::Tracker::Capture capture;
-    if (!ScopedInventoryOverride::IsOverriden())
+    if (ActorNativeGuard::ShouldEmitInventoryHookEvent(cOverridden))
     {
         auto& modSystem = World::Get().GetModSystem();
 
@@ -1136,6 +1211,9 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
 
         item.Count = -aCount;
 
+        if (cTrace)
+            tracedEntry = item;
+
         const bool cIsDrop = ActorNativeGuard::ShouldMarkRemoveItemAsDrop(
             apThis->formType == Actor::Type, aReason == ITEM_REMOVE_REASON::kDropping);
         QueueReferenceInventoryChange(capture, apThis, InventoryChangeEvent(apThis->formID, std::move(item), cIsDrop), apMoveToRef);
@@ -1144,8 +1222,34 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
     spdlog::debug("Removing inventory item {:X} from {:X}", apItem->formID, apThis->formID);
 
     ScopedEquipOverride _;
+    ScopedTransferCorrId corrScope;
 
-    return TiltedPhoques::ThisCall(RealRemoveInventoryItem, apThis, apResult, apItem, aCount, aReason, apExtraList, apMoveToRef, apDropLoc, apRotate);
+    auto* pResult = TiltedPhoques::ThisCall(RealRemoveInventoryItem, apThis, apResult, apItem, aCount, aReason, apExtraList, apMoveToRef, apDropLoc, apRotate);
+
+    if (cTrace)
+    {
+        const int64_t cSrcAfter = apThis->SafeGetItemCountInInventory(apItem);
+        const int64_t cDstAfter = apMoveToRef ? apMoveToRef->SafeGetItemCountInInventory(apItem) : 0;
+        const auto cEff = ActorNativeGuard::ComputeEffectiveTransferDeltas(
+            cSrcBefore, cSrcAfter, cDstBefore, cDstAfter, aCount, apMoveToRef != nullptr);
+        uint32_t spawnedRefId = 0;
+        if (pResult && pResult->handle.iBits != 0)
+        {
+            if (auto* pSpawned = TESObjectREFR::GetByHandle(pResult->handle.iBits))
+                spawnedRefId = pSpawned->formID;
+        }
+        const uint64_t cSession = World::Get().GetRunner().CaptureSession();
+        spdlog::debug(
+            "inv_hook_trace hook=ref_remove corr={} override={} session={} src={:X} dst={:X} item={:X} reason={} req={} src_before={} src_after={} src_delta={} partial_src={} dst_before={} dst_after={} dst_delta={} partial_dst={} spawned={:X} hp={:.2f} ench={:X}:{:X} charge={} soul={} quest={}",
+            corrScope.Current, cOverridden, cSession, apThis->formID, apMoveToRef ? apMoveToRef->formID : 0u,
+            apItem->formID, static_cast<int>(aReason), aCount,
+            cSrcBefore, cSrcAfter, cEff.SourceDelta, cEff.IsPartialSource,
+            cDstBefore, cDstAfter, cEff.TargetDelta, cEff.IsPartialTarget,
+            spawnedRefId, tracedEntry.ExtraHealth, tracedEntry.ExtraEnchantId.ModId, tracedEntry.ExtraEnchantId.BaseId,
+            tracedEntry.ExtraEnchantCharge, tracedEntry.ExtraSoulLevel, tracedEntry.IsQuestItem);
+    }
+
+    return pResult;
 }
 
 void TP_MAKE_THISCALL(HookRotateX, TESObjectREFR, float aAngle)

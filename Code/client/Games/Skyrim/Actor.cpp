@@ -1385,8 +1385,13 @@ void* TP_MAKE_THISCALL(HookRegenAttributes, Actor, int aId, float aRegenValue)
 
 void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner)
 {
+    const bool cOverridden = ScopedInventoryOverride::IsOverriden();
+    const bool cTrace = spdlog::should_log(spdlog::level::debug) && apItem != nullptr;
+    const int64_t cBefore = cTrace ? apThis->SafeGetItemCountInInventory(apItem) : 0;
+    Inventory::Entry tracedEntry{};
+
     InventoryMutation::Tracker::Capture capture;
-    if (!ScopedInventoryOverride::IsOverriden())
+    if (ActorNativeGuard::ShouldEmitInventoryHookEvent(cOverridden))
     {
         auto& modSystem = World::Get().GetModSystem();
 
@@ -1397,21 +1402,43 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, Extra
         if (apExtraData)
             apThis->GetItemFromExtraData(item, apExtraData);
 
+        if (cTrace)
+            tracedEntry = item;
+
         QueueActorInventoryChange(capture, apThis, InventoryChangeEvent(apThis->formID, std::move(item)), apOldOwner);
     }
 
     TiltedPhoques::ThisCall(RealAddInventoryItem, apThis, apItem, apExtraData, aCount, apOldOwner);
+
+    if (cTrace)
+    {
+        const int64_t cAfter = apThis->SafeGetItemCountInInventory(apItem);
+        const uint64_t cSession = World::Get().GetRunner().CaptureSession();
+        spdlog::debug(
+            "inv_hook_trace hook=actor_add override={} session={} dst={:X} old_owner={:X} item={:X} req={} before={} after={} delta={} partial={} hp={:.2f} ench={:X}:{:X} soul={} quest={}",
+            cOverridden, cSession, apThis->formID, apOldOwner ? apOldOwner->formID : 0u,
+            apItem->formID, aCount, cBefore, cAfter, cAfter - cBefore, (cAfter - cBefore) != aCount,
+            tracedEntry.ExtraHealth, tracedEntry.ExtraEnchantId.ModId, tracedEntry.ExtraEnchantId.BaseId,
+            tracedEntry.ExtraSoulLevel, tracedEntry.IsQuestItem);
+    }
 }
 
 void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t aCount, bool aUnk1, float aUnk2)
 {
+    const bool cOverridden = ScopedInventoryOverride::IsOverriden();
+    TESForm* const cpBaseForm = apObject ? apObject->baseForm : nullptr;
+    const uint32_t cObjFormId = apObject ? apObject->formID : 0u;
+    const bool cObjTemp = apObject && apObject->IsTemporary();
+    const bool cTrace = spdlog::should_log(spdlog::level::debug) && cpBaseForm != nullptr;
+    const int64_t cBefore = cTrace ? apThis->SafeGetItemCountInInventory(cpBaseForm) : 0;
+
     InventoryMutation::Tracker::Capture capture;
-    if (!ScopedInventoryOverride::IsOverriden())
+    if (ActorNativeGuard::ShouldEmitInventoryHookEvent(cOverridden) && cpBaseForm)
     {
         auto& modSystem = World::Get().GetModSystem();
 
         Inventory::Entry item{};
-        modSystem.GetServerModId(apObject->baseForm->formID, item.BaseId);
+        modSystem.GetServerModId(cpBaseForm->formID, item.BaseId);
         item.Count = aCount;
 
         if (apObject->GetExtraDataList())
@@ -1419,12 +1446,25 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
 
         // This is here so that objects that are picked up on both clients, aka non temps, are synced through activation sync.
         // The inventory change event should always be sent to the server, otherwise the server inventory won't be updated.
-        bool shouldUpdateClients = apObject->IsTemporary() && !ScopedActivateOverride::IsOverriden();
+        bool shouldUpdateClients = cObjTemp && !ScopedActivateOverride::IsOverriden();
 
         QueueActorInventoryChange(capture, apThis, InventoryChangeEvent(apThis->formID, std::move(item), false, shouldUpdateClients));
     }
 
-    return TiltedPhoques::ThisCall(RealPickUpObject, apThis, apObject, aCount, aUnk1, aUnk2);
+    void* pRet = TiltedPhoques::ThisCall(RealPickUpObject, apThis, apObject, aCount, aUnk1, aUnk2);
+
+    // Do NOT dereference apObject after RealPickUpObject returns: temp refs may be destroyed/recycled inline.
+    if (cTrace)
+    {
+        const int64_t cAfter = apThis->SafeGetItemCountInInventory(cpBaseForm);
+        const uint64_t cSession = World::Get().GetRunner().CaptureSession();
+        spdlog::debug(
+            "inv_hook_trace hook=actor_pickup override={} session={} actor={:X} obj={:X} temp={} item={:X} req={} before={} after={} delta={} partial={}",
+            cOverridden, cSession, apThis->formID, cObjFormId, cObjTemp,
+            cpBaseForm->formID, aCount, cBefore, cAfter, cAfter - cBefore, (cAfter - cBefore) != aCount);
+    }
+
+    return pRet;
 }
 
 void Actor::PickUpObject(TESObjectREFR* apObject, int32_t aCount, bool aUnk1, float aUnk2) noexcept
@@ -1434,8 +1474,12 @@ void Actor::PickUpObject(TESObjectREFR* apObject, int32_t aCount, bool aUnk1, fl
 
 void* TP_MAKE_THISCALL(HookDropObject, Actor, void* apResult, TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation)
 {
+    const bool cOverridden = ScopedInventoryOverride::IsOverriden();
+    const bool cTrace = spdlog::should_log(spdlog::level::debug) && apObject != nullptr;
+    const int64_t cBefore = cTrace ? apThis->SafeGetItemCountInInventory(apObject) : 0;
+
     InventoryMutation::Tracker::Capture capture;
-    if (!ScopedInventoryOverride::IsOverriden())
+    if (ActorNativeGuard::ShouldEmitInventoryHookEvent(cOverridden))
     {
         auto& modSystem = World::Get().GetModSystem();
 
@@ -1451,7 +1495,18 @@ void* TP_MAKE_THISCALL(HookDropObject, Actor, void* apResult, TESBoundObject* ap
 
     ScopedInventoryOverride _;
 
-    return TiltedPhoques::ThisCall(RealDropObject, apThis, apResult, apObject, apExtraData, aCount, apLocation, apRotation);
+    void* pRet = TiltedPhoques::ThisCall(RealDropObject, apThis, apResult, apObject, apExtraData, aCount, apLocation, apRotation);
+
+    if (cTrace)
+    {
+        const int64_t cAfter = apThis->SafeGetItemCountInInventory(apObject);
+        const uint64_t cSession = World::Get().GetRunner().CaptureSession();
+        spdlog::debug(
+            "inv_hook_trace hook=actor_drop override={} session={} actor={:X} item={:X} req={} before={} after={} delta={} partial={}",
+            cOverridden, cSession, apThis->formID, apObject->formID, aCount, cBefore, cAfter, cAfter - cBefore, (cBefore - cAfter) != aCount);
+    }
+
+    return pRet;
 }
 
 void Actor::DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
