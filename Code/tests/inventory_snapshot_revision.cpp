@@ -7,6 +7,7 @@
 #define TP_INTERNAL_COMPONENTS_GUARD
 #include "../client/Components/LocalComponent.h"
 #include "../client/Components/ObjectComponent.h"
+#include "../server/Components/InventoryComponent.h"
 #undef TP_INTERNAL_COMPONENTS_GUARD
 
 TEST_CASE("Inventory snapshot revision survives population and repeated corrections on other bindings", "[inventory.revision]")
@@ -55,4 +56,84 @@ TEST_CASE("Inventory snapshot revision follows the owning component lifetime", "
     world.destroy(actor);
     auto& newActor = world.emplace<LocalComponent>(world.create(), 4u, 1u);
     CHECK(newActor.ConvergenceRevision.Accepts(1));
+}
+
+TEST_CASE("Contested inventory transfers debit and credit one canonical quantity", "[inventory.transfer]")
+{
+    InventoryComponent container;
+    InventoryComponent firstPlayer;
+    InventoryComponent secondPlayer;
+    Inventory::Entry ruby{};
+    ruby.BaseId = GameId{0, 0x63B44};
+    ruby.Count = 1;
+    REQUIRE(container.ApplyDelta(ruby) == 1);
+
+    REQUIRE(container.TransferTo(firstPlayer, ruby) == 1);
+    CHECK(container.TransferTo(secondPlayer, ruby) == 0);
+    CHECK(container.GetContent().Entries.empty());
+    REQUIRE(firstPlayer.GetContent().Entries.size() == 1);
+    CHECK(firstPlayer.GetContent().Entries.front() == ruby);
+    CHECK(secondPlayer.GetContent().Entries.empty());
+    CHECK(container.GetRevision() == 2);
+    CHECK(firstPlayer.GetRevision() == 1);
+    CHECK(secondPlayer.GetRevision() == 0);
+}
+
+TEST_CASE("Inventory transfer respects metadata, capacity, and unchanged revisions", "[inventory.transfer]")
+{
+    constexpr int32_t cMax = std::numeric_limits<int32_t>::max();
+    InventoryComponent source;
+    InventoryComponent destination;
+    Inventory::Entry charged{};
+    charged.BaseId = GameId{0, 0x1397E};
+    charged.ExtraCharge = 40.0f;
+    charged.Count = 2;
+
+    Inventory before;
+    before.Entries.push_back(charged);
+    before.Entries.push_back(charged);
+    Inventory::Entry different = charged;
+    different.ExtraCharge = 20.0f;
+    before.Entries.push_back(different);
+    source.Replace(before);
+
+    Inventory::Entry almostFull = charged;
+    almostFull.Count = cMax - 3;
+    REQUIRE(destination.ApplyDelta(almostFull) == cMax - 3);
+
+    Inventory::Entry requested = charged;
+    requested.Count = 5;
+    CHECK(source.TransferTo(destination, requested) == 3);
+    REQUIRE(source.GetContent().Entries.size() == 2);
+    CHECK(source.GetContent().Entries.front().Count == 1);
+    CHECK(source.GetContent().Entries.back() == different);
+    REQUIRE(destination.GetContent().Entries.size() == 1);
+    CHECK(destination.GetContent().Entries.front().Count == cMax);
+    CHECK(static_cast<int64_t>(destination.GetContent().Entries.front().Count) + source.GetContent().Entries.front().Count ==
+          static_cast<int64_t>(cMax) + 1);
+
+    CHECK(source.TransferTo(destination, charged) == 0);
+    CHECK(destination.TransferTo(destination, charged) == 0);
+    CHECK(source.GetRevision() == 2);
+    CHECK(destination.GetRevision() == 2);
+}
+
+TEST_CASE("Inventory transfer requires an ordinary matching canonical stack", "[inventory.transfer]")
+{
+    InventoryComponent source;
+    InventoryComponent destination;
+    Inventory::Entry protectedItem{};
+    protectedItem.BaseId = GameId{0, 0x63B44};
+    protectedItem.Count = 1;
+    protectedItem.IsQuestItem = true;
+    REQUIRE(source.ApplyDelta(protectedItem) == 1);
+
+    Inventory::Entry ordinary = protectedItem;
+    ordinary.IsQuestItem = false;
+    CHECK(source.TransferTo(destination, protectedItem) == 0);
+    CHECK(source.TransferTo(destination, ordinary) == 0);
+    REQUIRE(source.GetContent().Entries.size() == 1);
+    CHECK(source.GetContent().Entries.front() == protectedItem);
+    CHECK(source.GetRevision() == 1);
+    CHECK(destination.GetRevision() == 0);
 }
