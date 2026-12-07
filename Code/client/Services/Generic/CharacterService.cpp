@@ -3258,7 +3258,27 @@ void CharacterService::RunFactionsUpdates() const noexcept
 
     RequestFactionsChanges message;
     Vector<std::pair<entt::entity, Factions>> pendingFactionCaches;
+    const auto flush = [&]() noexcept
+    {
+        if (message.Changes.empty())
+            return;
 
+        if (m_transport.Send(message))
+        {
+            for (auto& [entity, factions] : pendingFactionCaches)
+            {
+                if (m_world.valid(entity))
+                {
+                    if (auto* pCache = m_world.try_get<CacheComponent>(entity))
+                        pCache->FactionsContent = std::move(factions);
+                }
+            }
+        }
+        message.Changes.clear();
+        pendingFactionCaches.clear();
+    };
+
+    size_t oversizedSnapshots = 0;
     auto factionedActors = m_world.view<LocalComponent, CacheComponent, FormIdComponent>();
     for (auto entity : factionedActors)
     {
@@ -3271,29 +3291,25 @@ void CharacterService::RunFactionsUpdates() const noexcept
         if (!pActor)
             continue;
 
-        // Check if cached factions and current factions are identical
         auto factions = pActor->GetFactions();
-
         if (cacheComponent.FactionsContent == factions)
             continue;
 
-        // QA-DEF-03 (EVR-01 sibling): defer advancing cacheComponent.FactionsContent until
-        // m_transport.Send(message) admits the packet.
+        if (!factions.FitsWire())
+        {
+            ++oversizedSnapshots;
+            continue;
+        }
+
         message.Changes[localComponent.Id] = factions;
         pendingFactionCaches.emplace_back(entity, std::move(factions));
+        if (message.Changes.size() == Factions::kSnapshotsPerPacket)
+            flush();
     }
 
-    if (!message.Changes.empty() && m_transport.Send(message))
-    {
-        for (auto& [entity, factions] : pendingFactionCaches)
-        {
-            if (m_world.valid(entity))
-            {
-                if (auto* pCache = m_world.try_get<CacheComponent>(entity))
-                    pCache->FactionsContent = std::move(factions);
-            }
-        }
-    }
+    flush();
+    if (oversizedSnapshots != 0)
+        spdlog::debug("Skipped {} faction snapshot(s) exceeding the wire count", oversizedSnapshots);
 }
 
 void CharacterService::RunPendingOwnershipDeclines() noexcept

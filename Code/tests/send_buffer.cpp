@@ -6,6 +6,8 @@
 #include <Messages/AuthenticationResponse.h>
 #include <Messages/ClientMessageFactory.h>
 #include <Messages/ServerMessageFactory.h>
+#include <Messages/NotifyFactionsChanges.h>
+#include <Messages/RequestFactionsChanges.h>
 #include <TiltedCore/ScratchAllocator.hpp>
 #include <TiltedCore/ViewBuffer.hpp>
 #include <catch2/catch.hpp>
@@ -413,4 +415,51 @@ TEST_CASE("ModPolicy and peer diff stay linear on 4096 distinct shared-prefix pl
     REQUIRE(cPeer.HasMismatch());
     REQUIRE(cPeer.MissingOnJoining.size() == 1);
     REQUIRE(cPeer.OnlyOnJoining.size() == 1);
+}
+
+TEST_CASE("Full faction snapshot batches fit reliable transport and round-trip", "[encoding.send][factions]")
+{
+    constexpr size_t cTransportCapacity = 512 * 1024;
+    Factions snapshot;
+    for (uint32_t index = 0; index < Factions::kMaxEntriesPerList; ++index)
+    {
+        Faction faction;
+        faction.Id = GameId{0xF1230000u + index, 0xF2340000u + index};
+        faction.Rank = static_cast<int8_t>(index % 128);
+        snapshot.NpcFactions.push_back(faction);
+        snapshot.ExtraFactions.push_back(faction);
+    }
+    REQUIRE(snapshot.FitsWire());
+
+    Factions overflow = snapshot;
+    overflow.ExtraFactions.push_back(snapshot.ExtraFactions.front());
+    CHECK_FALSE(overflow.FitsWire());
+
+    RequestFactionsChanges request;
+    NotifyFactionsChanges notification;
+    for (uint32_t index = 0; index < Factions::kSnapshotsPerPacket; ++index)
+    {
+        const uint32_t id = 0xF3450000u + index;
+        request.Changes.emplace(id, snapshot);
+        notification.Changes.emplace(id, snapshot);
+    }
+
+    auto& allocator = *TiltedPhoques::Allocator::GetDefault();
+    const SendBuffer::PacketBuffer clientPacket(request, allocator, cTransportCapacity);
+    REQUIRE(clientPacket.IsComplete());
+    TiltedPhoques::ViewBuffer clientData(clientPacket.GetData() + 1, clientPacket.Size() - 1);
+    TiltedPhoques::Buffer::Reader clientReader(&clientData);
+    const auto decodedRequest = ClientMessageFactory{}.Extract(clientReader);
+    REQUIRE(decodedRequest);
+    REQUIRE(decodedRequest->GetOpcode() == kRequestFactionsChanges);
+    CHECK(*static_cast<const RequestFactionsChanges*>(decodedRequest.get()) == request);
+
+    const SendBuffer::PacketBuffer serverPacket(notification, allocator, cTransportCapacity);
+    REQUIRE(serverPacket.IsComplete());
+    TiltedPhoques::ViewBuffer serverData(serverPacket.GetData() + 1, serverPacket.Size() - 1);
+    TiltedPhoques::Buffer::Reader serverReader(&serverData);
+    const auto decodedNotification = ServerMessageFactory{}.Extract(serverReader);
+    REQUIRE(decodedNotification);
+    REQUIRE(decodedNotification->GetOpcode() == kNotifyFactionsChanges);
+    CHECK(*static_cast<const NotifyFactionsChanges*>(decodedNotification.get()) == notification);
 }

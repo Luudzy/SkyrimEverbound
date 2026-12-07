@@ -18,14 +18,14 @@ bool Factions::operator!=(const Factions& acRhs) const noexcept
 void Factions::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
     // Limit the number of factions to send
-    Serialization::WriteVarInt(aWriter, NpcFactions.size() & 0x1FF);
+    Serialization::WriteVarInt(aWriter, NpcFactions.size() & kMaxEntriesPerList);
 
     for (auto& entry : NpcFactions)
     {
         entry.Serialize(aWriter);
     }
 
-    Serialization::WriteVarInt(aWriter, ExtraFactions.size() & 0x1FF);
+    Serialization::WriteVarInt(aWriter, ExtraFactions.size() & kMaxEntriesPerList);
 
     for (auto& entry : ExtraFactions)
     {
@@ -38,7 +38,7 @@ void Factions::Deserialize(TiltedPhoques::Buffer::Reader& aReader)
     auto npcCount = ReadBoundedCount(aReader);
     // These decoders run inside noexcept DeserializeRaw: a throw terminates the process, so a forged count from the
     // network must not throw. An out-of-range count drops the whole faction list instead (EVB-NET-01 N5).
-    if (npcCount > 0x1FF)
+    if (npcCount > kMaxEntriesPerList)
     {
         NoteReadViolation(); // impossible count: the whole message is rejected by the strict decoder
         NpcFactions.clear();
@@ -54,7 +54,7 @@ void Factions::Deserialize(TiltedPhoques::Buffer::Reader& aReader)
 
     // No mask here: masking made the range check below unreachable and let a forged count desynchronise the parser.
     const uint64_t extraCount = Serialization::ReadVarInt(aReader);
-    if (extraCount > 0x1FF)
+    if (extraCount > kMaxEntriesPerList)
     {
         NoteReadViolation(); // impossible count: the whole message is rejected by the strict decoder
         NpcFactions.clear();

@@ -1499,40 +1499,53 @@ void CharacterService::ProcessFactionsChanges() const noexcept
     lastSendTimePoint = now;
 
     const auto characterView = m_world.view<CellIdComponent, CharacterComponent, OwnerComponent>();
-
-    TiltedPhoques::Map<Player*, NotifyFactionsChanges> messages;
-
-    for (auto entity : characterView)
+    TiltedPhoques::Vector<entt::entity> dirtyActors;
+    for (const entt::entity entity : characterView)
     {
-        auto& characterComponent = characterView.get<CharacterComponent>(entity);
-        auto& cellIdComponent = characterView.get<CellIdComponent>(entity);
-        auto& ownerComponent = characterView.get<OwnerComponent>(entity);
+        if (characterView.get<CharacterComponent>(entity).IsDirtyFactions())
+            dirtyActors.push_back(entity);
+    }
 
-        // If we have nothing new to send skip this
-        if (!characterComponent.IsDirtyFactions())
-            continue;
+    if (dirtyActors.empty())
+        return;
 
-        for (auto pPlayer : m_world.GetPlayerManager())
+    TiltedPhoques::Set<uint32_t> refusedActors;
+    for (auto* pPlayer : m_world.GetPlayerManager())
+    {
+        NotifyFactionsChanges message;
+        const auto flush = [&]() noexcept
         {
-            if (pPlayer == ownerComponent.GetOwner())
-                continue;
+            if (message.Changes.empty())
+                return;
 
-            if (!cellIdComponent.IsInRange(pPlayer->GetCellComponent(), characterComponent.IsDragon()) ||
+            if (!pPlayer->Send(message))
+            {
+                for (const auto& [id, factions] : message.Changes)
+                    refusedActors.insert(id);
+            }
+            message.Changes.clear();
+        };
+
+        for (const entt::entity entity : dirtyActors)
+        {
+            const auto& [cell, character, owner] = characterView.get<CellIdComponent, CharacterComponent, OwnerComponent>(entity);
+            if (pPlayer == owner.GetOwner() || !cell.IsInRange(pPlayer->GetCellComponent(), character.IsDragon()) ||
                 !m_world.IsInActorNarrativeScope(entity, *pPlayer))
                 continue;
 
-            auto& message = messages[pPlayer];
-            auto& change = message.Changes[World::ToInteger(entity)];
-
-            change = characterComponent.FactionsContent;
+            message.Changes[World::ToInteger(entity)] = character.FactionsContent;
+            if (message.Changes.size() == Factions::kSnapshotsPerPacket)
+                flush();
         }
 
-        characterComponent.SetDirtyFactions(false);
+        flush();
     }
 
-    for (auto [pPlayer, message] : messages)
+    // Reliable admission is per observer. A refused batch leaves its latest absolute snapshots
+    // dirty so they can be retried on the next update. An observer can safely apply a snapshot twice.
+    for (const entt::entity entity : dirtyActors)
     {
-        if (!message.Changes.empty())
-            pPlayer->Send(message);
+        if (refusedActors.find(World::ToInteger(entity)) == refusedActors.end())
+            characterView.get<CharacterComponent>(entity).SetDirtyFactions(false);
     }
 }
