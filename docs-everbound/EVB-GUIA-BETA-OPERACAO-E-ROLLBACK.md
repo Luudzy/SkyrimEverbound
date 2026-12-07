@@ -71,14 +71,14 @@ Todo bug reproduzível de gravidade P0/P1 reportado em beta **reabre automaticam
 
 Use o ZIP jogável Windows x64 do SHA de referência indicado pela equipe. Compare o nome do artefato e o manifesto com o SHA registrado na matriz de finalização. O ZIP deve conter cliente, servidor, UI e os arquivos de dados do mod. Os símbolos ficam no artefato separado para diagnóstico. O pacote Windows #44 de a68c07f9 é a referência de distribuição. O ambiente-alvo usa Skyrim SE 1.7.104.0 em Windows x64. USSEP, SSE Engine Fixes e SkyUI são opcionais.
 
-1. Extraia o pacote em uma pasta exclusiva para esse SHA. Verifique os arquivos contra manifest.json e SHA256SUMS.txt. No checkout do projeto, use python testlab/scripts/package_manifest.py --dir <pasta-extraída> --verify <manifest.json> --strict.
+1. Extraia o pacote em uma pasta exclusiva para esse SHA. Verifique os arquivos contra manifest.json e SHA256SUMS.txt. No checkout do projeto, use `python testlab/scripts/package_manifest.py --dir <pasta-extraída> --include '*' --recursive --verify <manifest.json> --strict`.
 2. Instale os arquivos do mod no perfil isolado conforme o layout do pacote, com SkyrimTogether.exe e TPProcess.exe no mesmo diretório da UI e dos componentes CEF. Execute o launcher pelo perfil usado para os testes.
 3. Preserve uma cópia da configuração do servidor. Com o servidor parado, mantenha o pacote antigo arquivado e instale o novo cliente e servidor juntos. Use as mesmas versões para todos os jogadores, inclusive quem reconectar depois de um upgrade.
 4. Para voltar, encerre a sessão via /quit, confirme a saída do servidor e dos clientes e reative o pacote anterior completo, acompanhado de sua configuração. Mantenha saves e arquivos originais do Skyrim fora das trocas de pasta. Registre a volta no relatório de execução.
 
 ### Configuração do servidor
 
-Em uma cópia descartável, use SkyrimTogetherServer.exe --generate-config para gerar config/STServer.ini. O servidor Everbound 1.0 mantém bProtagonistMode=true. Configurações antigas com valor falso são normalizadas na inicialização e o console bloqueia alterações dessa opção. Ajuste senha, nome e porta na seção [GameServer], mantenha acesso anônimo segundo sua configuração e compartilhe a senha somente com os participantes. Na primeira sessão, confira o SHA, o Modo Protagonista e a conexão de cada jogador pelos logs. Para sessões de teste, use rede local ou loopback e perfis de personagem descartáveis.
+Use a configuração incluída em `config/STServer.ini`. Para consultar os valores padrão, execute `SkyrimTogetherServer.exe --generate-config config/STServer.example.ini` e compare esse arquivo com a configuração da sua instância. O servidor Everbound 1.0 mantém bProtagonistMode=true. Configurações antigas com valor falso são normalizadas na inicialização e o console bloqueia alterações dessa opção. Ajuste senha, nome e porta na seção [GameServer]. Para sessões privadas, mantenha bAnnounceServer=false na seção [LiveServices] e compartilhe a senha somente com os participantes. Na primeira sessão, confira o SHA, o Modo Protagonista e a conexão de cada jogador pelos logs. Para sessões de teste, use rede local ou loopback e perfis de personagem descartáveis.
 
 ### Falhas de instalação e diagnóstico
 

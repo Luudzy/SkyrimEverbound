@@ -1,9 +1,9 @@
 # Checklist de Release Offline — Skyrim Everbound 1.0 (Rascunho)
 
-> **STATUS GERAL: NAO PRONTO PARA RELEASE (PRE-CONDICOES IN-GAME, SOAK E CI NAO EXECUTADOS)**
+> **Status atual: release candidate pendente.** A matriz de finalização acompanha CI, testes e certificação por SHA.
 >
 > Referencia: [docs-everbound/PLANO-OFFLINE-ATE-1.0.md](PLANO-OFFLINE-ATE-1.0.md) (Item 7) e [docs/TESTING.md](../docs/TESTING.md).
-> Nenhuma compilacao, comando `xmake`, commit ou tag foi executado nesta etapa.
+> Os registros de empacotamento abaixo incluem a linha de base histórica pré-beta.
 
 ---
 
@@ -73,7 +73,7 @@ Comandos de uso:
 
 ## 3. Rascunho de Notas de Versao (1.0 — NAO PUBLICAR)
 
-- **Escopo alvo:** Skyrim Special Edition `1.7.104` (e compatibilidade condicional `1.6.1170` onde aplicavel).
+- **Escopo alvo:** Skyrim Special Edition `1.7.104.0` no Windows x64. A configuração de build `1.6.1170` continua disponível e carece de certificação da 1.0.
 - **Resumo de mudancas:** *[preencher apenas com itens verificados e mesclados no branch de release no momento do corte]*.
 - **Limitacoes conhecidas:** *[listar todos os itens `BLOCKED` / `NOT_RUN` ou restricoes de questlines/mods nao testados conforme `docs/TESTING.md`]*.
 - **Conformidade de fonte/licenca:** conferir `LICENSE` e licencas de submodulos/terceiros antes do empacotamento publico.
@@ -86,9 +86,19 @@ Comandos de uso:
 | Gate (`docs/TESTING.md` § Release gates) | Estado | Evidencia / Motivo |
 | --- | --- | --- |
 | Zero P0/P1 abertos reproduziveis no escopo suportado; sem corrupcao de save ou vulnerabilidade critica exploravel | **NOT_RUN** | Requer triagem final pos-implementacao e testes de regressao completos antes do corte 1.0. |
-| Build limpo cliente Windows e servidor Windows/Linux, instalacao de pacote testada e handshake de protocolo compativel | **NOT_RUN** | Nesta tarefa nao houve compilacao nem execucao de CI/Linux; build Windows local existente nao substitui build limpo de release Windows+Linux. |
+| Build limpo cliente Windows e servidor Windows/Linux, instalacao de pacote testada e handshake de protocolo compativel | **NOT_RUN** | Builds Windows e Linux passaram nos commits de integração. Instalação isolada e handshake do SHA congelado permanecem pendentes. |
 | Matriz core completa (`QA-001`..`QA-014`) e campanha principal com 2 jogadores, mais cenarios de 4 e 8 jogadores | **BLOCKED** | Exige jogo instalado em desktop interativo, 2 a 8 clientes reais e sessoes supervisionadas em runtime. |
 | Sessao ininterrupta de 12 h com 2 jogadores e soak de 24 h do servidor com churn representativo (`QA-013`) | **BLOCKED** | Sessao de 12 h exige runtime real; soak atual em `testlab` nao fecha `QA-013` completo nem foi executado por 24 h. |
 | Zero duplicacao/perda em transacoes de inventario confirmadas (`QA-004`/`QA-005`), sem corrupcao de save, drills de backup/restore | **NOT_RUN** | Verificacao completa em jogo pendente. |
 | Sem regressao material de desempenho vs baseline `v1.8.4` (`54b3a858`) | **BLOCKED** | Exige execucao pareada em jogo contra o baseline `v1.8.4`. |
 | Revisao independente para mudancas de alto risco, notas de versao, limitacoes conhecidas, rollback, licenca/fonte e hashes de artefato | **NOT_RUN** | Rascunho de checklist, rollback e script de manifesto criados offline (`package_manifest.py` + `test_package_manifest.py`: **PASS** 2/2); revisao final do corte 1.0 pendente. |
+
+## 5. Changelog de trabalho e corte do candidato
+
+- A replicação de HP, estado de arma, facções e declínio de posse preserva o estado local enquanto o transporte recusa a publicação. A validação de pacotes na pré-autenticação e os vetores fixos de protocolo fazem parte do lote integrado em a68c07f9.
+- O servidor mantém a recuperação de inventário elegível após recusas locais em 7c1fdf28. O protocolo v6 em 232bce57 confirma a mesma revisão que o servidor admitiu para a operação. Pares com o contrato v5 conservam o recibo anterior, e o servidor exige identidade de build pareada.
+- O cliente correlaciona recusas às tentativas da UI e cancela a resolução pendente no ciclo de conexão ajustado em a6e0e02f.
+- O ciclo de vida de atores temporários usa a identidade de alocação para distinguir FormIDs reciclados em bfdcc994. O cenário BUG-05 aguarda certificação no build pareado.
+- A configuração obrigatória de Modo Protagonista e o oráculo de conservação reaproveitado do Antigravity estão integrados em cfbcff4f. A certificação do comércio legítimo, diálogo e progressão do anfitrião requer rodadas em jogo.
+
+O corte final precisa fixar o SHA e repetir os gates G1–G10. A matriz identifica a recuperação da fila de inventário, a posição de saque/cadáver e a certificação nativa como pendências do programa. Os artefatos de desenvolvimento já verificados servem de referência para instalação isolada. Use o guia de operação para instalar, atualizar, voltar ao build anterior e enviar diagnósticos. [Matriz de finalização](EVERBOUND-V1-FINALIZATION-MATRIX.md) · [Guia de operação](EVB-GUIA-BETA-OPERACAO-E-ROLLBACK.md)
