@@ -1,4 +1,5 @@
 #include <Games/References.h>
+#include <NetImmerse/NiNode.h>
 #include <Games/Skyrim/EquipManager.h>
 #include <AI/AIProcess.h>
 #include <Misc/MiddleProcess.h>
@@ -205,6 +206,148 @@ void Actor::ForcePosition(const NiPoint3& acPosition) noexcept
     // With no usable step yet, update the reference/3D now; interpolation will
     // catch the controller up once physics timing becomes available
     SetPosition(acPosition, updateController);
+}
+
+namespace
+{
+struct alignas(16) HkVector4
+{
+    float x;
+    float y;
+    float z;
+    float w;
+};
+
+void CollectDynamicRagdollBodies(NiAVObject* apObject, TiltedPhoques::Vector<void*>& aBodies, uint32_t aDepth) noexcept
+{
+    if (!apObject || aDepth > 64 || aBodies.size() >= 128)
+        return;
+
+    // 1.7.104.0 verified helpers:
+    //   ID 12923 (0x1401900a0): NiAVObject::GetCollisionObject() -> bhkNiCollisionObject*
+    //   ID 20014 (0x1402fa190): bhkNiCollisionObject::GetRigidBody() -> bhkRigidBody*
+    //   ID 78109 (0x14105a590): IsDynamicMotionType(const uint32_t*) (motion types 1, 2, 3, 6)
+    TP_THIS_FUNCTION(TGetCollisionObject, void*, NiAVObject);
+    TP_THIS_FUNCTION(TGetRigidBody, void*, void);
+    using TIsDynamicMotionType = bool(const uint32_t*);
+
+    POINTER_SKYRIMSE(TGetCollisionObject, s_getCollisionObject, 12923);
+    POINTER_SKYRIMSE(TGetRigidBody, s_getRigidBody, 20014);
+    POINTER_SKYRIMSE(TIsDynamicMotionType, s_isDynamicMotionType, 78109);
+
+    if (void* pCollision = TiltedPhoques::ThisCall(s_getCollisionObject, apObject))
+    {
+        if (void* pRigidBody = TiltedPhoques::ThisCall(s_getRigidBody, pCollision))
+        {
+            // hkpRigidBody* at bhkRigidBody + 0x10; motion.type uint8_t at hkpRigidBody + 0x160
+            // (verified in 1.7.104.0 0x140404d65..0x140404d85 and 0x1410588c0)
+            const auto* pHkpBody = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<uintptr_t>(pRigidBody) + 0x10);
+            if (pHkpBody)
+            {
+                const uint32_t cMotionType = pHkpBody[0x160];
+                if (s_isDynamicMotionType(&cMotionType))
+                {
+                    if (std::find(aBodies.begin(), aBodies.end(), pRigidBody) == aBodies.end())
+                        aBodies.push_back(pRigidBody);
+                }
+            }
+        }
+    }
+
+    if (NiNode* pNode = apObject->AsNode())
+    {
+        // NiNode::children.data at +0x118, m_firstFree (iteration upper bound) at +0x122
+        // (verified in 1.7.104.0 0x14104d799..0x14104d7c0 and 0x14106b8de..0x14106b903)
+        auto* const* ppChildren = *reinterpret_cast<NiAVObject* const* const*>(reinterpret_cast<uintptr_t>(pNode) + 0x118);
+        const uint16_t cChildBound = *reinterpret_cast<const uint16_t*>(reinterpret_cast<uintptr_t>(pNode) + 0x122);
+        if (ppChildren)
+        {
+            for (uint16_t i = 0; i < cChildBound; ++i)
+            {
+                if (ppChildren[i])
+                    CollectDynamicRagdollBodies(ppChildren[i], aBodies, aDepth + 1);
+            }
+        }
+    }
+}
+} // namespace
+
+bool Actor::ConvergeDeadRagdollToPosition(const NiPoint3& acTargetPosition) noexcept
+{
+    if (!IsDead() || !parentCell || !parentCell->loadedCellData)
+        return false;
+
+    if (!std::isfinite(acTargetPosition.x) || !std::isfinite(acTargetPosition.y) || !std::isfinite(acTargetPosition.z))
+        return false;
+
+    NiAVObject* pRoot = GetNiNode();
+    if (!pRoot)
+        return false;
+
+    NiPoint3 cDelta{};
+    cDelta.x = acTargetPosition.x - position.x;
+    cDelta.y = acTargetPosition.y - position.y;
+    // Small upward clearance margin (~8.5 cm) prevents translated ragdoll limbs from embedding
+    // under sloped terrain meshes; zeroed velocity lets Havok settle gently onto the surface.
+    cDelta.z = (acTargetPosition.z + ActorNativeGuard::kCorpseTerrainClearanceZ) - position.z;
+
+    TiltedPhoques::Vector<void*> bodies;
+    bodies.reserve(24);
+    CollectDynamicRagdollBodies(pRoot, bodies, 0);
+
+    if (!bodies.empty())
+    {
+        // 1.7.104.0 verified bhkRigidBody Havok helpers (all acquire/release bhkWorld write lock internally):
+        //   ID 78078 (0x1410588c0): bhkRigidBody::GetPosition(hkVector4&)
+        //   ID 78080 (0x141058920): bhkRigidBody::SetPosition(const hkVector4&) (updates motion + broadphase AABB)
+        //   ID 78089 (0x141058d70): bhkRigidBody::SetLinearVelocity(const hkVector4&)
+        //   ID 78090 (0x141058e40): bhkRigidBody::SetAngularVelocity(const hkVector4&)
+        //   ID 188105 (0x1417fde5c): g_worldScale (0.0142875f, Skyrim -> Havok meters)
+        TP_THIS_FUNCTION(TGetBodyPos, HkVector4*, void, HkVector4*);
+        TP_THIS_FUNCTION(TSetBodyVec, void, void, const HkVector4*);
+
+        POINTER_SKYRIMSE(TGetBodyPos, s_getBodyPos, 78078);
+        POINTER_SKYRIMSE(TSetBodyVec, s_setBodyPos, 78080);
+        POINTER_SKYRIMSE(TSetBodyVec, s_setLinearVel, 78089);
+        POINTER_SKYRIMSE(TSetBodyVec, s_setAngularVel, 78090);
+        POINTER_SKYRIMSE(float, s_worldScale, 188105);
+
+        const float cWorldScale = (s_worldScale.Get() && *s_worldScale.Get() > 0.f) ? *s_worldScale.Get() : 0.0142875f;
+        const HkVector4 cHkDelta{cDelta.x * cWorldScale, cDelta.y * cWorldScale, cDelta.z * cWorldScale, 0.f};
+        const HkVector4 cHkZero{0.f, 0.f, 0.f, 0.f};
+
+        for (void* pBody : bodies)
+        {
+            HkVector4 bodyPos{};
+            TiltedPhoques::ThisCall(s_getBodyPos, pBody, &bodyPos);
+            bodyPos.x += cHkDelta.x;
+            bodyPos.y += cHkDelta.y;
+            bodyPos.z += cHkDelta.z;
+            TiltedPhoques::ThisCall(s_setBodyPos, pBody, &bodyPos);
+            TiltedPhoques::ThisCall(s_setLinearVel, pBody, &cHkZero);
+            TiltedPhoques::ThisCall(s_setAngularVel, pBody, &cHkZero);
+        }
+
+        ScopedReferencesOverride recursionGuard;
+        SetPosition(acTargetPosition, false);
+
+        spdlog::info(
+            "Converged dead ragdoll {:X}: translated {} Havok rigid bodies by ({:.1f}, {:.1f}, {:.1f}) to ({:.1f}, {:.1f}, {:.1f})",
+            formID, bodies.size(), cDelta.x, cDelta.y, cDelta.z,
+            acTargetPosition.x, acTargetPosition.y, acTargetPosition.z);
+        return true;
+    }
+
+    // Fallback for dead actors without dynamic Havok rigid bodies (e.g. non-ragdoll/keyframed corpses)
+    {
+        ScopedReferencesOverride recursionGuard;
+        SetPosition(acTargetPosition, false);
+        Update3DPosition(true);
+    }
+    spdlog::info(
+        "Converged non-ragdoll dead actor {:X} via SetPosition+Update3DPosition to ({:.1f}, {:.1f}, {:.1f})",
+        formID, acTargetPosition.x, acTargetPosition.y, acTargetPosition.z);
+    return true;
 }
 
 void Actor::QueueUpdate() noexcept
@@ -1042,15 +1185,17 @@ void Actor::FixVampireLordModel() noexcept
 
 char TP_MAKE_THISCALL(HookSetPosition, Actor, NiPoint3& aPosition)
 {
-    const auto pExtension = apThis ? apThis->GetExtension() : nullptr;
-    const auto bIsRemote = pExtension && pExtension->IsRemote();
-
-    if (bIsRemote && !ScopedReferencesOverride::IsOverriden())
-        return 1;
-
-    // Don't interfere with non actor references, or the player, or if we are calling our self
-    if (apThis->formType != Actor::Type || apThis == PlayerCharacter::Get() || ScopedReferencesOverride::IsOverriden())
+    // Don't interfere with null/non-actor references, the player, or our own overridden calls.
+    // Check formType BEFORE calling GetExtension() or IsDead() because ID 19790 is TESObjectREFR::SetPosition.
+    if (!apThis || apThis->formType != Actor::Type || apThis == PlayerCharacter::Get() || ScopedReferencesOverride::IsOverriden())
         return TiltedPhoques::ThisCall(RealSetPosition, apThis, aPosition);
+
+    const auto pExtension = apThis->GetExtension();
+    if (!pExtension || !pExtension->IsRemote())
+        return TiltedPhoques::ThisCall(RealSetPosition, apThis, aPosition);
+
+    if (ActorNativeGuard::ShouldBlockRemoteSetPosition(true, apThis->IsDead(), false))
+        return 1;
 
     ScopedReferencesOverride recursionGuard;
 

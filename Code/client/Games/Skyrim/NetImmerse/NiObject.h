@@ -3,6 +3,7 @@
 #include <Games/Primitives.h>
 
 struct NiRTTI;
+struct NiNode;
 struct NiTriBasedGeom;
 
 struct NiObject : NiRefObject
@@ -11,7 +12,8 @@ struct NiObject : NiRefObject
 
     virtual NiRTTI* GetRTTI();
 
-    virtual void sub_3();
+    // 1.7.104.0 vtable +0x18 (verified in 0x140404de5, 0x14104d78e, 0x14106b8ce)
+    virtual NiNode* AsNode();
     virtual void sub_4();
     virtual void sub_5();
     virtual void sub_6();

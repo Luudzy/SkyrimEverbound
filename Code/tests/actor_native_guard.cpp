@@ -584,3 +584,80 @@ TEST_CASE("Moving a GamePtr transfers its native reference once", "[actor.native
     }
     CHECK(actor.handleRefObject.Count == 0);
 }
+
+TEST_CASE("ActorNativeGuard allows dead remote SetPosition and converges settled corpses cleanly (STAB-026)", "[actor.native][stab026]")
+{
+    // Living non-overridden remote actors still block engine SetPosition; dead remote actors allow it
+    // so Havok ragdoll post-physics keeps TESObjectREFR::position coupled to the resting pelvis.
+    CHECK(ShouldBlockRemoteSetPosition(true, false, false));
+    CHECK_FALSE(ShouldBlockRemoteSetPosition(true, true, false));
+    CHECK_FALSE(ShouldBlockRemoteSetPosition(true, false, true));
+    CHECK_FALSE(ShouldBlockRemoteSetPosition(false, false, false));
+    CHECK_FALSE(ShouldBlockRemoteSetPosition(false, true, false));
+
+    double stableMs = 0.0;
+    double cooldownMs = 0.0;
+    uint8_t attempts = 0;
+
+    // First dead sample seeds previous target and does not fire immediately.
+    CHECK_FALSE(ShouldConvergeSettledCorpse(true, 60.f * 60.f, 0.f, false, 200.0, stableMs, cooldownMs, attempts));
+    CHECK(stableMs == Approx(0.0));
+    CHECK(attempts == 0);
+
+    // Owner ragdoll still moving (> 4u step) resets stability timer.
+    CHECK_FALSE(ShouldConvergeSettledCorpse(true, 60.f * 60.f, 10.f * 10.f, true, 200.0, stableMs, cooldownMs, attempts));
+    CHECK(stableMs == Approx(0.0));
+
+    // Owner settles (step <= 4u): frame hitch is clamped to 250 ms, so it takes 6 frames to reach 1500 ms.
+    CHECK_FALSE(ShouldConvergeSettledCorpse(true, 60.f * 60.f, 1.f, true, 1000.0, stableMs, cooldownMs, attempts));
+    CHECK(stableMs == Approx(250.0));
+    for (int i = 0; i < 4; ++i)
+        CHECK_FALSE(ShouldConvergeSettledCorpse(true, 60.f * 60.f, 1.f, true, 250.0, stableMs, cooldownMs, attempts));
+    CHECK(ShouldConvergeSettledCorpse(true, 60.f * 60.f, 1.f, true, 250.0, stableMs, cooldownMs, attempts));
+    CHECK(attempts == 1);
+    CHECK(cooldownMs == Approx(kCorpseConvergeCooldownMs));
+
+    // Cooldown prevents per-frame MoveTo spam (1 tick of 250 ms leaves 1750 ms remaining).
+    CHECK_FALSE(ShouldConvergeSettledCorpse(true, 60.f * 60.f, 0.f, true, 250.0, stableMs, cooldownMs, attempts));
+    CHECK(attempts == 1);
+
+    // After the remaining 1750 ms (6 * 250 ms = 1500 ms -> still cooling; 7th 250 ms -> fires retry 2).
+    for (int i = 0; i < 6; ++i)
+        CHECK_FALSE(ShouldConvergeSettledCorpse(true, 60.f * 60.f, 0.f, true, 250.0, stableMs, cooldownMs, attempts));
+    CHECK(ShouldConvergeSettledCorpse(true, 60.f * 60.f, 0.f, true, 250.0, stableMs, cooldownMs, attempts));
+    CHECK(attempts == 2);
+
+    // Retry 3 fires after full 2000 ms cooldown (7 * 250 ms cooling, 8th 250 ms fires).
+    for (int i = 0; i < 7; ++i)
+        CHECK_FALSE(ShouldConvergeSettledCorpse(true, 60.f * 60.f, 0.f, true, 250.0, stableMs, cooldownMs, attempts));
+    CHECK(ShouldConvergeSettledCorpse(true, 60.f * 60.f, 0.f, true, 250.0, stableMs, cooldownMs, attempts));
+    CHECK(attempts == 3);
+
+    // Attempt cap (3) stops further retries even after cooldown elapses.
+    for (int i = 0; i < 10; ++i)
+        CHECK_FALSE(ShouldConvergeSettledCorpse(true, 60.f * 60.f, 0.f, true, 250.0, stableMs, cooldownMs, attempts));
+    CHECK(attempts == kMaxCorpseConvergeAttempts);
+
+    // If the owner moves the corpse again (e.g., shout/drag > 4u), attempts reset so it can re-converge after settling.
+    CHECK_FALSE(ShouldConvergeSettledCorpse(true, 80.f * 80.f, 20.f * 20.f, true, 16.0, stableMs, cooldownMs, attempts));
+    CHECK(attempts == 0);
+    CHECK(stableMs == Approx(0.0));
+
+    // Within convergence tolerance (<= 24u), no MoveTo fires even when settled.
+    for (int i = 0; i < 5; ++i)
+        CHECK_FALSE(ShouldConvergeSettledCorpse(true, 12.f * 12.f, 0.f, true, 250.0, stableMs, cooldownMs, attempts));
+    CHECK(attempts == 0);
+
+    // Non-finite distances are rejected safely.
+    CHECK_FALSE(ShouldConvergeSettledCorpse(true, std::numeric_limits<float>::quiet_NaN(), 0.f, true, 250.0, stableMs, cooldownMs, attempts));
+    CHECK(stableMs == Approx(0.0));
+
+    // Resurrection (!aIsDead) resets all corpse convergence state.
+    stableMs = 500.0;
+    cooldownMs = 1000.0;
+    attempts = 2;
+    CHECK_FALSE(ShouldConvergeSettledCorpse(false, 100.f * 100.f, 0.f, true, 16.0, stableMs, cooldownMs, attempts));
+    CHECK(stableMs == Approx(0.0));
+    CHECK(cooldownMs == Approx(0.0));
+    CHECK(attempts == 0);
+}

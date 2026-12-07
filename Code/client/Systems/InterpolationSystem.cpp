@@ -33,8 +33,15 @@ void InterpolationSystem::Update(
 
     auto& movements = aInterpolationComponent.TimePoints;
 
-    if (movements.size() < 2)
+    if (movements.empty())
         return;
+
+    const bool cDeadWithSinglePoint = movements.size() < 2 && apActor && apActor->IsDead();
+    if (movements.size() < 2 && !cDeadWithSinglePoint)
+        return;
+
+    // Raw authoritative owner snapshot position (never extrapolated) used for dead corpse convergence.
+    const glm::vec3 cRawAuthoritativePosition = movements.back().Position;
 
     const double cRenderTick = clock.GetRenderTick();
 
@@ -48,7 +55,7 @@ void InterpolationSystem::Update(
     }
 
     const auto& first = *(movements.begin());
-    const auto& second = *(++movements.begin());
+    const auto& second = movements.size() >= 2 ? *(++movements.begin()) : first;
 
     const auto tickDelta = static_cast<double>(second.Tick - first.Tick);
     const float cActorTeleportDist = apActor
@@ -104,10 +111,16 @@ void InterpolationSystem::Update(
         return;
 
     const auto* pRemote = aWorld.try_get<RemoteComponent>(aEntity);
-    if (!pRemote || aWorld.all_of<LocalComponent>(aEntity) || !apActor->GetExtension()->IsRemote())
+    const auto* pForm = aWorld.try_get<FormIdComponent>(aEntity);
+    if (!pRemote || !pForm || aWorld.all_of<LocalComponent>(aEntity) || !apActor->GetExtension()->IsRemote())
         return;
 
     const uint32_t cFormId = apActor->formID;
+    const uint64_t cNativeInstanceId = pForm->NativeInstanceId;
+    if (pForm->Id != cFormId ||
+        (cNativeInstanceId != 0 && !ActorNativeGuard::IsSameNativeInstance(apActor->GetExtension()->GetInstanceId(), cNativeInstanceId)))
+        return;
+
     const uint32_t cServerId = pRemote->Id;
     const uint32_t cEpoch = pRemote->OwnershipEpoch;
     auto& bindings = aWorld.GetActorBindings();
@@ -124,12 +137,16 @@ void InterpolationSystem::Update(
 
         const auto* pCurrentForm = aWorld.try_get<FormIdComponent>(aEntity);
         const auto* pCurrentRemote = aWorld.try_get<RemoteComponent>(aEntity);
-        if (!pCurrentForm || pCurrentForm->Id != cFormId || !pCurrentRemote ||
-            pCurrentRemote->Id != cServerId || pCurrentRemote->OwnershipEpoch != cEpoch)
+        if (!pCurrentForm || pCurrentForm->Id != cFormId || pCurrentForm->NativeInstanceId != cNativeInstanceId ||
+            !pCurrentRemote || pCurrentRemote->Id != cServerId || pCurrentRemote->OwnershipEpoch != cEpoch)
             return nullptr;
 
         Actor* pCurrent = Cast<Actor>(TESForm::GetById(cFormId));
-        return pCurrent == *actorRef && pCurrent->GetExtension()->IsRemote() ? pCurrent : nullptr;
+        if (pCurrent != *actorRef || !pCurrent->GetExtension()->IsRemote())
+            return nullptr;
+        if (cNativeInstanceId != 0 && !ActorNativeGuard::IsSameNativeInstance(pCurrent->GetExtension()->GetInstanceId(), cNativeInstanceId))
+            return nullptr;
+        return pCurrent;
     };
 
     const glm::vec3 cTargetPosition = aInterpolationComponent.Position;
@@ -137,6 +154,54 @@ void InterpolationSystem::Update(
     const float cPosDistSq = cPosDelta.x * cPosDelta.x + cPosDelta.y * cPosDelta.y + cPosDelta.z * cPosDelta.z;
     const bool cIsDead = apActor->IsDead();
     const uint32_t cKnockState = apActor->actorState.GetKnockState();
+
+    // STAB-026: Dead remote actors never receive 60Hz ForcePosition / LoadAnimationVariables / SetRotation
+    // (which fights Havok ragdoll or splits TESObjectREFR::position from the skeleton). Instead, once the
+    // owner's raw authoritative corpse position has settled at rest and this replica's corpse is > 24u away,
+    // translate its dynamic Havok rigid bodies and reference together with zeroed velocities.
+    if (cIsDead)
+    {
+        const glm::vec3 cCorpseDelta = cRawAuthoritativePosition - apActor->position;
+        const float cCorpseDistSq =
+            cCorpseDelta.x * cCorpseDelta.x + cCorpseDelta.y * cCorpseDelta.y + cCorpseDelta.z * cCorpseDelta.z;
+        const bool cCanConverge =
+            apActor->GetNiNode() != nullptr &&
+            ActorNativeGuard::CanMoveActorToCell(
+                cFormId == 0x14, apActor->parentCell != nullptr,
+                apActor->parentCell && apActor->parentCell->loadedCellData != nullptr);
+        if (cCanConverge)
+        {
+            const bool cHadPrevTarget = aInterpolationComponent.HasCorpseTarget;
+            const glm::vec3 cTargetStep =
+                cHadPrevTarget ? (cRawAuthoritativePosition - aInterpolationComponent.LastCorpseTarget) : glm::vec3{};
+            const float cTargetStepDistSq =
+                cTargetStep.x * cTargetStep.x + cTargetStep.y * cTargetStep.y + cTargetStep.z * cTargetStep.z;
+            aInterpolationComponent.LastCorpseTarget = cRawAuthoritativePosition;
+            aInterpolationComponent.HasCorpseTarget = true;
+
+            if (ActorNativeGuard::ShouldConvergeSettledCorpse(
+                    true, cCorpseDistSq, cTargetStepDistSq, cHadPrevTarget, cDeltaTime,
+                    aInterpolationComponent.CorpseStableMs, aInterpolationComponent.CorpseConvergeCooldownMs,
+                    aInterpolationComponent.CorpseConvergeAttempts))
+            {
+                spdlog::info(
+                    "Converging settled remote corpse {:X} (server {:X}, session {}, epoch {}, gen {}, attempt {}, dist {:.1f}) "
+                    "from ({:.1f}, {:.1f}, {:.1f}) to raw owner ({:.1f}, {:.1f}, {:.1f})",
+                    cFormId, cServerId, cSession, cEpoch, cGeneration,
+                    static_cast<uint32_t>(aInterpolationComponent.CorpseConvergeAttempts),
+                    std::sqrt(cCorpseDistSq), apActor->position.x, apActor->position.y, apActor->position.z,
+                    cRawAuthoritativePosition.x, cRawAuthoritativePosition.y, cRawAuthoritativePosition.z);
+                apActor->ConvergeDeadRagdollToPosition(cRawAuthoritativePosition);
+                (void)cResolveReplica();
+            }
+        }
+        return;
+    }
+
+    aInterpolationComponent.HasCorpseTarget = false;
+    aInterpolationComponent.CorpseStableMs = 0.0;
+    aInterpolationComponent.CorpseConvergeCooldownMs = 0.0;
+    aInterpolationComponent.CorpseConvergeAttempts = 0;
 
     // If a LIVE remote actor (e.g. a player knocked down by a dungeon trap) remains stuck in Havok knockdown
     // after the owner has stood up and moved away, recover via MoveTo (ID 56626 -> ForceState ID 37313)

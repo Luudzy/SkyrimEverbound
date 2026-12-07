@@ -19,6 +19,12 @@ inline constexpr double kFurnitureExitCooldownMs = 2000.0;
 inline constexpr uint8_t kMaxFurnitureExitAttempts = 2;
 inline constexpr float kRedundantMoveToRadiusSq = 24.f * 24.f;
 inline constexpr float kCorpseRagdollDriftRadiusSq = 256.f * 256.f;
+inline constexpr float kCorpseConvergeRadiusSq = 24.f * 24.f;
+inline constexpr float kCorpseTargetStillRadiusSq = 4.f * 4.f;
+inline constexpr double kCorpseSettleWaitMs = 1500.0;
+inline constexpr double kCorpseConvergeCooldownMs = 2000.0;
+inline constexpr uint8_t kMaxCorpseConvergeAttempts = 3;
+inline constexpr float kCorpseTerrainClearanceZ = 6.0f;
 inline constexpr double kKnockdownStaleRecoveryMs = 1500.0;
 inline constexpr double kRagdollRecoveryCooldownMs = 2000.0;
 inline constexpr float kGroundTeleportDistance = 1024.f;
@@ -765,6 +771,74 @@ inline constexpr uint32_t kSaveLoadDeferInitFormsFlag = 1u << 4;
         return false;
     if (aIsLocalOwner && aCurrentEpoch == aDeclinedEpoch)
         return false;
+    return true;
+}
+
+/**
+ * @brief STAB-026 (verified 1.7.104.0 ID 19790 / 0x1402f0ef0, ENVL-AGY-20261206-STAB026-06):
+ * HookSetPosition blocks engine AI/controller position writes on LIVING remote actors so they follow
+ * network interpolation. On DEAD remote actors, blocking ID 19790 prevents Havok ragdoll post-physics
+ * from syncing TESObjectREFR::position and NPC Root to the resting pelvis, pinning the logical ref and
+ * Search hitbox at the pre-death point. Allow native SetPosition on dead remote actors.
+ */
+[[nodiscard]] inline constexpr bool ShouldBlockRemoteSetPosition(
+    const bool aIsRemote, const bool aIsDead, const bool aIsOverridden) noexcept
+{
+    return aIsRemote && !aIsDead && !aIsOverridden;
+}
+
+/**
+ * @brief STAB-026 authoritative settled-corpse convergence policy.
+ *
+ * Waits until the owner's raw corpse position remains still (step <= 4u) for kCorpseSettleWaitMs (1500 ms)
+ * so both owner and remote Havok ragdolls finish tumbling down slopes without 60Hz jitter, then triggers
+ * a bounded Havok rigid-body translation (cooldown 2000 ms, max 3 attempts) if the remote corpse settled
+ * more than 24u away from the owner. If the owner's corpse moves again (e.g. shout/drag), attempts reset
+ * so it can re-converge to the new rest spot.
+ */
+[[nodiscard]] inline bool ShouldConvergeSettledCorpse(
+    const bool aIsDead, const float aActorToTargetDistSq, const float aTargetStepDistSq,
+    const bool aHasPreviousTarget, const double aDeltaMs, double& aStableMs,
+    double& aCooldownMs, uint8_t& aAttempts) noexcept
+{
+    if (!aIsDead)
+    {
+        aStableMs = 0.0;
+        aCooldownMs = 0.0;
+        aAttempts = 0;
+        return false;
+    }
+
+    if (!std::isfinite(aActorToTargetDistSq) || !std::isfinite(aTargetStepDistSq))
+    {
+        aStableMs = 0.0;
+        return false;
+    }
+
+    const double cClampedDeltaMs =
+        (std::isfinite(aDeltaMs) && aDeltaMs > 0.0) ? std::min(aDeltaMs, kFurnitureStaleSeatMaxStepMs) : 0.0;
+    if (aCooldownMs > 0.0)
+    {
+        aCooldownMs = std::max(0.0, aCooldownMs - cClampedDeltaMs);
+    }
+
+    if (!aHasPreviousTarget || aTargetStepDistSq > kCorpseTargetStillRadiusSq)
+    {
+        aStableMs = 0.0;
+        aAttempts = 0;
+        return false;
+    }
+
+    aStableMs = std::min(kCorpseSettleWaitMs, aStableMs + cClampedDeltaMs);
+
+    if (aActorToTargetDistSq <= kCorpseConvergeRadiusSq)
+        return false;
+
+    if (aStableMs < kCorpseSettleWaitMs || aCooldownMs > 0.0 || aAttempts >= kMaxCorpseConvergeAttempts)
+        return false;
+
+    aCooldownMs = kCorpseConvergeCooldownMs;
+    ++aAttempts;
     return true;
 }
 } // namespace ActorNativeGuard

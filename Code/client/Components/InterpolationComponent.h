@@ -29,11 +29,16 @@ struct InterpolationComponent
 
     // Left over from correcting an extrapolation, decays over a few frames instead of popping the actor into place
     glm::vec3 PositionError{};
+    glm::vec3 LastCorpseTarget{};
     double FurnitureDriftMs{0.0};
     double FurnitureExitCooldownMs{0.0};
     double RagdollDriftMs{0.0};
     double RagdollRecoveryCooldownMs{0.0};
+    double CorpseStableMs{0.0};
+    double CorpseConvergeCooldownMs{0.0};
     uint8_t FurnitureExitAttempts{0};
+    uint8_t CorpseConvergeAttempts{0};
+    bool HasCorpseTarget{false};
     bool IsExtrapolating{false};
     bool HasNewTimePoint{false};
 };
