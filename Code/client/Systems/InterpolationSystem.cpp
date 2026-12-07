@@ -176,8 +176,14 @@ void InterpolationSystem::Update(
                 cHadPrevTarget ? (cRawAuthoritativePosition - aInterpolationComponent.LastCorpseTarget) : glm::vec3{};
             const float cTargetStepDistSq =
                 cTargetStep.x * cTargetStep.x + cTargetStep.y * cTargetStep.y + cTargetStep.z * cTargetStep.z;
-            aInterpolationComponent.LastCorpseTarget = cRawAuthoritativePosition;
-            aInterpolationComponent.HasCorpseTarget = true;
+            // EVB-REV-V1-STAB026-01 F3: hold LastCorpseTarget as a settle anchor and only advance it
+            // when first seeded or when cumulative drift exceeds kCorpseTargetStillRadiusSq (4u), so a
+            // slow slope slide across multiple frames resets settling instead of firing prematurely.
+            if (!cHadPrevTarget || cTargetStepDistSq > ActorNativeGuard::kCorpseTargetStillRadiusSq)
+            {
+                aInterpolationComponent.LastCorpseTarget = cRawAuthoritativePosition;
+                aInterpolationComponent.HasCorpseTarget = true;
+            }
 
             if (ActorNativeGuard::ShouldConvergeSettledCorpse(
                     true, cCorpseDistSq, cTargetStepDistSq, cHadPrevTarget, cDeltaTime,
@@ -192,8 +198,16 @@ void InterpolationSystem::Update(
                     std::sqrt(cCorpseDistSq), apActor->position.x, apActor->position.y, apActor->position.z,
                     cRawAuthoritativePosition.x, cRawAuthoritativePosition.y, cRawAuthoritativePosition.z);
                 apActor->ConvergeDeadRagdollToPosition(cRawAuthoritativePosition);
-                (void)cResolveReplica();
             }
+        }
+        else
+        {
+            // EVB-REV-V1-STAB026-01 F3: clear settle/attempt state whenever 3D or cell unloads within
+            // relevance so reloading 3D starts fresh instead of firing immediately or staying locked out.
+            aInterpolationComponent.HasCorpseTarget = false;
+            aInterpolationComponent.CorpseStableMs = 0.0;
+            aInterpolationComponent.CorpseConvergeCooldownMs = 0.0;
+            aInterpolationComponent.CorpseConvergeAttempts = 0;
         }
         return;
     }

@@ -648,9 +648,30 @@ TEST_CASE("ActorNativeGuard allows dead remote SetPosition and converges settled
         CHECK_FALSE(ShouldConvergeSettledCorpse(true, 12.f * 12.f, 0.f, true, 250.0, stableMs, cooldownMs, attempts));
     CHECK(attempts == 0);
 
-    // Non-finite distances are rejected safely.
+    // Non-finite, negative, and oversized cross-cell (> 4096u) distances are rejected safely (EVB-REV-V1-STAB026-01 F2).
+    stableMs = 1500.0;
     CHECK_FALSE(ShouldConvergeSettledCorpse(true, std::numeric_limits<float>::quiet_NaN(), 0.f, true, 250.0, stableMs, cooldownMs, attempts));
     CHECK(stableMs == Approx(0.0));
+    stableMs = 1500.0;
+    CHECK_FALSE(ShouldConvergeSettledCorpse(true, -1.f, 0.f, true, 250.0, stableMs, cooldownMs, attempts));
+    CHECK(stableMs == Approx(0.0));
+    stableMs = 1500.0;
+    CHECK_FALSE(ShouldConvergeSettledCorpse(true, 5000.f * 5000.f, 0.f, true, 250.0, stableMs, cooldownMs, attempts));
+    CHECK(stableMs == Approx(0.0));
+    CHECK(attempts == 0);
+
+    // Slow cumulative slope slide (> 4u total against settle anchor) resets settling rather than firing prematurely (F3).
+    float anchorX = 0.f;
+    float currentX = 0.f;
+    for (int i = 0; i < 10; ++i)
+    {
+        currentX += 2.f; // 2u per step: exceeds 4u anchor after 3 steps (6u)
+        const float cFromAnchorSq = (currentX - anchorX) * (currentX - anchorX);
+        if (cFromAnchorSq > kCorpseTargetStillRadiusSq)
+            anchorX = currentX;
+        CHECK_FALSE(ShouldConvergeSettledCorpse(true, 100.f * 100.f, cFromAnchorSq, true, 250.0, stableMs, cooldownMs, attempts));
+    }
+    CHECK(attempts == 0);
 
     // Resurrection (!aIsDead) resets all corpse convergence state.
     stableMs = 500.0;

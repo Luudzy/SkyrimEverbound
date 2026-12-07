@@ -20,6 +20,7 @@ inline constexpr uint8_t kMaxFurnitureExitAttempts = 2;
 inline constexpr float kRedundantMoveToRadiusSq = 24.f * 24.f;
 inline constexpr float kCorpseRagdollDriftRadiusSq = 256.f * 256.f;
 inline constexpr float kCorpseConvergeRadiusSq = 24.f * 24.f;
+inline constexpr float kMaxCorpseConvergeRadiusSq = 4096.f * 4096.f;
 inline constexpr float kCorpseTargetStillRadiusSq = 4.f * 4.f;
 inline constexpr double kCorpseSettleWaitMs = 1500.0;
 inline constexpr double kCorpseConvergeCooldownMs = 2000.0;
@@ -809,7 +810,9 @@ inline constexpr uint32_t kSaveLoadDeferInitFormsFlag = 1u << 4;
         return false;
     }
 
-    if (!std::isfinite(aActorToTargetDistSq) || !std::isfinite(aTargetStepDistSq))
+    if (!std::isfinite(aActorToTargetDistSq) || !std::isfinite(aTargetStepDistSq) ||
+        aActorToTargetDistSq < 0.f || aTargetStepDistSq < 0.f ||
+        aActorToTargetDistSq > kMaxCorpseConvergeRadiusSq)
     {
         aStableMs = 0.0;
         return false;
