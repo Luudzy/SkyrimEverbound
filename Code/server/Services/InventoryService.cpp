@@ -52,7 +52,7 @@ void LogCorrectionDrop(const Player& acPlayer, const InventoryCausalOrder::Pendi
                        InventoryCausalOrder::PendingCorrections::DropReason aReason) noexcept
 {
     const char* pReason = aReason == InventoryCausalOrder::PendingCorrections::DropReason::Expired ? "expired" : "reclaimed";
-    spdlog::warn("Inventory correction {} for player {} target {} epoch {} operation {} after {} attempts",
+    spdlog::warn("Inventory correction {} for player {} target {} epoch {} operation {} after {} admitted sends",
                  pReason, acPlayer.GetId(), acEntry.Binding.ServerId, acEntry.Binding.Epoch, acEntry.OperationId,
                  acEntry.Attempts);
 }

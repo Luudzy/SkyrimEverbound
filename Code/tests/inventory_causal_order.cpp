@@ -120,7 +120,7 @@ TEST_CASE("Pending inventory corrections respect epoch, receipts, capacity and r
         update();
         REQUIRE(sent.size() == 2 + i);
         REQUIRE(sent.back().OperationId == 4);
-        REQUIRE(sent.back().Attempts == i);
+        REQUIRE(sent.back().Attempts == i - 1);
         REQUIRE(queue.Track(cFirst, 4, true, now, drop)); // repeating the same op cannot replenish attempts
     }
     now += std::chrono::seconds(1);
@@ -177,7 +177,7 @@ TEST_CASE("Full correction queue fits every retry into the retention window", "[
             queue.Update(now, resolve, send, drop);
             REQUIRE(sent.size() == before + 1);
             REQUIRE(sent.back().Binding.ServerId == id);
-            REQUIRE(sent.back().Attempts == attempt);
+            REQUIRE(sent.back().Attempts == attempt - 1);
             queue.Update(now, resolve, send, drop);
             REQUIRE(sent.size() == before + 1);
             now += Queue::kSendInterval;
@@ -226,7 +226,7 @@ TEST_CASE("Correction expiry is observed and a failed legacy submission is retri
     queue.Update(now, resolve, [&](const Queue::Entry& acEntry, int)
     {
         REQUIRE(acEntry.Binding.ServerId == 42);
-        REQUIRE(acEntry.Attempts == 2);
+        REQUIRE(acEntry.Attempts == 0);
         return true;
     }, drop);
 
@@ -236,6 +236,36 @@ TEST_CASE("Correction expiry is observed and a failed legacy submission is retri
     REQUIRE(expired.size() == 1);
     REQUIRE(expired.front().Binding.ServerId == 44);
     REQUIRE(expired.front().Attempts == 0);
+}
+
+TEST_CASE("Refused corrections remain eligible and cannot be acknowledged before admission", "[encoding.inventory]")
+{
+    using namespace InventoryCausalOrder;
+    using Queue = PendingCorrections;
+    Queue queue;
+    auto now = Queue::Clock::time_point{};
+    constexpr Target cBinding{42, 1};
+    constexpr uint64_t cOperation = 9;
+    const int inventory = 42;
+    const auto resolve = [&](Target) { return Queue::Resolution<int>::Ready(inventory); };
+    const auto drop = [](const Queue::Entry&, Queue::DropReason) { FAIL("confirmed correction should not expire"); };
+    unsigned int calls = 0;
+    const auto send = [&](const Queue::Entry&, int) { return ++calls > Queue::kMaxAttempts; };
+    REQUIRE(queue.Track(cBinding, cOperation, true, now, drop));
+
+    for (unsigned int i = 0; i < Queue::kMaxAttempts; ++i)
+    {
+        queue.Update(now, resolve, send, drop);
+        REQUIRE(calls == i + 1);
+        queue.Confirm(cBinding, cOperation);
+        now += Queue::kRetryInterval;
+    }
+
+    queue.Update(now, resolve, send, drop);
+    REQUIRE(calls == Queue::kMaxAttempts + 1);
+    queue.Confirm(cBinding, cOperation);
+    queue.Update(now + Queue::kRetention, resolve, send, drop);
+    REQUIRE(calls == Queue::kMaxAttempts + 1);
 }
 
 TEST_CASE("A temporarily unready client retains a correction retry", "[encoding.inventory]")

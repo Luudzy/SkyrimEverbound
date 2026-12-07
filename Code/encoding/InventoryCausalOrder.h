@@ -211,9 +211,11 @@ public:
 
             auto entry = *it;
             m_entries.erase(it);
-            ++entry.Attempts;
             entry.NextAttempt = aNow + kRetryInterval;
             const bool cSubmitted = aSend(entry, *resolution.Inventory);
+            // Keep refused submissions eligible until expiry. Only an admitted message can await a receipt.
+            if (cSubmitted)
+                ++entry.Attempts;
             if (entry.OperationId != 0 || !cSubmitted)
                 m_entries.push_back(entry);
             m_nextSend = aNow + kSendInterval;
