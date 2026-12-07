@@ -155,7 +155,6 @@ ServerSettings GetSettings()
 GameServer::GameServer(Console::ConsoleRegistry& aConsole) noexcept
     : m_lastFrameTime(std::chrono::high_resolution_clock::now())
     , m_startTime(std::chrono::high_resolution_clock::now())
-    , m_lastProtagonistMode(QuestService::IsProtagonistModeEnabled())
     , m_commands(aConsole)
     , m_requestStop(false)
 {
@@ -556,12 +555,7 @@ void GameServer::OnUpdate()
 
     // During the shutdown grace only the network is drained; gameplay systems no longer run or send.
     if (!m_requestStop)
-    {
-        // The generic /set command updates the console setting between server ticks.
-        if (QuestService::IsProtagonistModeEnabled() != m_lastProtagonistMode)
-            UpdateSettings();
         dispatcher.trigger(UpdateEvent{cDeltaSeconds});
-    }
 
     if (m_requestStop)
         UpdateShutdown(std::chrono::steady_clock::now());
@@ -1194,7 +1188,6 @@ void GameServer::UpdateSettings()
 {
     NotifySettingsChange notify{};
     notify.Settings = GetSettings();
-    m_lastProtagonistMode = notify.Settings.ProtagonistMode;
 
     SendToPlayers(notify);
 }

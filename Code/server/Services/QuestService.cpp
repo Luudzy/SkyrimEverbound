@@ -12,7 +12,9 @@
 namespace
 {
 Console::Setting bEnableMiscQuestSync{"Gameplay:bEnableMiscQuestSync", "(Experimental) Syncs miscellaneous quests when possible", false};
-Console::Setting bProtagonistMode{"Gameplay:bProtagonistMode", "(Experimental) Only the party leader (the protagonist) can progress quests. Quest updates from guest party members are ignored.", false};
+Console::Setting bProtagonistMode{
+    "Gameplay:bProtagonistMode", "Required in Everbound. Only the party leader can progress shared quests.",
+    true, Console::SettingsFlags::kLocked};
 
 }
 
@@ -24,6 +26,12 @@ bool QuestService::IsProtagonistModeEnabled() noexcept
 QuestService::QuestService(World& aWorld, entt::dispatcher& aDispatcher)
     : m_world(aWorld)
 {
+    if (!bProtagonistMode)
+    {
+        // INI and command-line settings are loaded before the service exists.
+        bProtagonistMode.StoreValue(bProtagonistMode, true);
+        spdlog::warn("Protagonist mode is required; ignoring the disabled startup setting.");
+    }
     m_questUpdateConnection = aDispatcher.sink<PacketEvent<RequestQuestUpdate>>().connect<&QuestService::OnQuestChanges>(this);
 }
 
@@ -46,9 +54,8 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     auto* pPlayer = acMessage.pPlayer;
 
     // Protagonist mode: a guest in a party cannot advance the story on their own. The update is dropped before it
-    // touches the quest log or reaches the party; the leader's updates flow as usual. A player outside any party
-    // is unaffected, and the default (off) leaves behaviour unchanged.
-    if (bProtagonistMode && m_world.GetPartyService().IsPlayerInParty(pPlayer) && !m_world.GetPartyService().IsPlayerLeader(pPlayer))
+    // touches the quest log or reaches the party. Leaders and players outside a party can progress normally.
+    if (m_world.GetPartyService().IsPlayerInParty(pPlayer) && !m_world.GetPartyService().IsPlayerLeader(pPlayer))
     {
         spdlog::info("Protagonist mode: ignored quest update from guest player {}, quest: {:X} status: {} stage: {}", pPlayer->GetId(), message.Id.LogFormat(), message.Status, message.Stage);
         return;

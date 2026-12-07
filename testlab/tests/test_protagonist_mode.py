@@ -16,9 +16,11 @@ CLIENT = Path(__file__).resolve().parents[1] / "headless/build/windows/x64/relea
 LEADER_STAGE, GUEST_STAGE = 10, 20
 
 
-def _run(run_dir, protagonist: bool):
-    gameplay = {"bAutoPartyJoin": "true", "bProtagonistMode": str(protagonist).lower()}
-    srv = DedicatedServer(run_dir / ("server-prot-on" if protagonist else "server-prot-off"),
+def _run(run_dir, protagonist: bool | None):
+    gameplay = {"bAutoPartyJoin": "true"}
+    if protagonist is not None:
+        gameplay["bProtagonistMode"] = str(protagonist).lower()
+    srv = DedicatedServer(run_dir / "server-protagonist",
                           extra={"General": {"sLogLevel": "info"}, "Gameplay": gameplay})
     try:
         srv.start()
@@ -41,27 +43,22 @@ def _run(run_dir, protagonist: bool):
 
 
 @pytest.mark.server
-def test_default_mode_syncs_quest_updates_both_ways(run_dir):
+@pytest.mark.parametrize("startup_setting", [None, True, False], ids=["default", "enabled", "legacy-disabled"])
+def test_protagonist_mode_ignores_guest_but_keeps_leader(run_dir, startup_setting):
     if not CLIENT.exists():
         pytest.skip("BLOCKED: headless client not built")
-    leader_out, guest_out, log = _run(run_dir, protagonist=False)
-    assert f"QuestUpdateReceived stage={GUEST_STAGE}" in leader_out, leader_out[-500:]
-    assert f"QuestUpdateReceived stage={LEADER_STAGE}" in guest_out, guest_out[-500:]
-    assert "Protagonist mode: ignored" not in log
-
-
-@pytest.mark.server
-def test_protagonist_mode_ignores_guest_but_keeps_leader(run_dir):
-    if not CLIENT.exists():
-        pytest.skip("BLOCKED: headless client not built")
-    leader_out, guest_out, log = _run(run_dir, protagonist=True)
+    leader_out, guest_out, log = _run(run_dir, protagonist=startup_setting)
+    assert "ProtagonistMode=1" in leader_out
+    assert "ProtagonistMode=1" in guest_out
     assert f"QuestUpdateReceived stage={GUEST_STAGE}" not in leader_out, "guest progressed the quest for the leader"
     assert f"QuestUpdateReceived stage={LEADER_STAGE}" in guest_out, "the leader's update must still reach the guest"
     assert "Protagonist mode: ignored quest update from guest" in log
+    if startup_setting is False:
+        assert "Protagonist mode is required; ignoring the disabled startup setting." in log
 
 
 @pytest.mark.server
-def test_connected_client_receives_mode_toggles(run_dir):
+def test_connected_client_cannot_disable_protagonist_mode(run_dir):
     client = CLIENT
     if not client.exists():
         pytest.skip("Build with xmake build -P testlab/headless -y everbound_headless from the repo root")
@@ -82,11 +79,11 @@ def test_connected_client_receives_mode_toggles(run_dir):
                     time.sleep(0.05)
                 pytest.fail(f"Missing {marker!r} in {output}")
 
-            wait_for("ProtagonistMode=0")
-            for setting, expected in (("true", 1), ("false", 0)):
-                subprocess.run([sys.executable, str(helper), str(server.proc.pid),
-                                f"/set Gameplay:bProtagonistMode {setting}"], check=True, timeout=5)
-                wait_for(f"SettingsChanged ProtagonistMode={expected}")
+            wait_for("ProtagonistMode=1")
+            for command in ("/set Gameplay:bProtagonistMode false", "/SetDifficulty 3"):
+                subprocess.run([sys.executable, str(helper), str(server.proc.pid), command], check=True, timeout=5)
+            wait_for("SettingsChanged ProtagonistMode=1")
+            assert "SettingsChanged ProtagonistMode=0" not in output.read_text(errors="replace")
         finally:
             if proc.poll() is None:
                 proc.terminate()

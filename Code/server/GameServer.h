@@ -112,7 +112,6 @@ private:
     std::function<void(UniquePtr<ClientMessage>&, ConnectionId_t)> m_messageHandlers[kClientOpcodeMax];
 
     bool m_isPasswordProtected{};
-    bool m_lastProtagonistMode{};
 
     Info m_info{};
     UniquePtr<Resources::ResourceCollection> m_pResources;
