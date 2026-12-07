@@ -125,6 +125,9 @@ CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher,
 void CharacterService::DeleteRemoteEntityComponents(entt::entity aEntity) const noexcept
 {
     m_world.remove<FaceGenComponent, InterpolationComponent, RemoteAnimationComponent, RemoteComponent, CacheComponent, WaitingFor3D, PlayerComponent>(aEntity);
+#if (!IS_MASTER)
+    m_world.remove<ReplayedActionsDebugComponent>(aEntity);
+#endif
 }
 
 void CharacterService::DeclineOwnership(const uint32_t aServerId, const uint32_t aOwnershipEpoch) const noexcept
@@ -169,7 +172,7 @@ constexpr uint32_t kLifecycleUnknown = 0xFFFFFFFFu;
 // environment sets TP_FAULT_LOSE_REMOTE_SPAWN=<n>: the next n temporary remote spawn attempts (immediate, deferred
 // creation and the deferred cached MoveTo) abandon their actor, as the 2026-12-05 session did. It drives the client
 // recovery paths only; it does not reproduce the unknown native cause. Update thread only.
-bool ConsumeLostSpawnFault() noexcept
+bool ConsumeLostSpawnFault([[maybe_unused]] const uint32_t aServerId, [[maybe_unused]] const uint32_t aFormId) noexcept
 {
 #if (!IS_MASTER)
     static int s_remaining = []() noexcept {
@@ -183,7 +186,7 @@ bool ConsumeLostSpawnFault() noexcept
     if (s_remaining <= 0)
         return false;
     --s_remaining;
-    spdlog::warn("[fault] TP_FAULT_LOSE_REMOTE_SPAWN: abandoning a remote spawn attempt ({} left)", s_remaining);
+    spdlog::warn("[fault] TP_FAULT_LOSE_REMOTE_SPAWN: abandoning remote server={:X} form={:X} ({} left)", aServerId, aFormId, s_remaining);
     return true;
 #else
     return false;
@@ -201,20 +204,6 @@ uint32_t CountOtherCachedClaims(World& aWorld, const entt::entity aSelf, const u
     }));
 }
 
-bool IsFormBoundByOtherEntity(World& aWorld, entt::entity aSelf, uint32_t aFormId) noexcept;
-
-// EVB-REV-BUG05-01 F1 / F1-R2-1: whether a pending entity may keep using its cached actor (see IsCachedSpawnActorUsable).
-bool IsCachedSpawnActorUsableFor(World& aWorld, const entt::entity aSelf, const uint32_t aFormId, Actor* apActor) noexcept
-{
-    if (aFormId == 0u || !apActor)
-        return false;
-    const auto* pExtension = apActor->GetExtension();
-    return ActorNativeGuard::IsCachedSpawnActorUsable(
-        true, IsFormBoundByOtherEntity(aWorld, aSelf, aFormId), CountOtherCachedClaims(aWorld, aSelf, aFormId) != 0u,
-        ActorNativeGuard::IsTemporaryReferenceId(aFormId), pExtension && pExtension->IsRemote());
-}
-
-// EVB-REV-BUG05-01 F1: true when an entity other than aSelf binds aFormId through FormIdComponent.
 bool IsFormBoundByOtherEntity(World& aWorld, const entt::entity aSelf, const uint32_t aFormId) noexcept
 {
     if (aFormId == 0u)
@@ -223,6 +212,198 @@ bool IsFormBoundByOtherEntity(World& aWorld, const entt::entity aSelf, const uin
     return std::any_of(std::begin(view), std::end(view), [&](const entt::entity aOther) {
         return aOther != aSelf && view.get<FormIdComponent>(aOther).Id == aFormId;
     });
+}
+
+uint64_t GetActorInstanceId(Actor* apActor) noexcept
+{
+    const auto* pExtension = apActor ? apActor->GetExtension() : nullptr;
+    return pExtension ? pExtension->GetInstanceId() : 0;
+}
+
+GamePtr<Actor> ResolveBoundActor(World& aWorld, const entt::entity aEntity, const uint32_t aFormId) noexcept
+{
+    const auto* pForm = aWorld.try_get<FormIdComponent>(aEntity);
+    if (!pForm || pForm->Id != aFormId)
+        return {};
+    const uint64_t cInstanceId = pForm->NativeInstanceId;
+    GamePtr<Actor> actor(Cast<Actor>(TESForm::GetById(aFormId)));
+    const auto* pCurrent = aWorld.try_get<FormIdComponent>(aEntity);
+    if (!*actor || !pCurrent || pCurrent->Id != aFormId || pCurrent->NativeInstanceId != cInstanceId)
+        return {};
+    if (ActorNativeGuard::IsTemporaryReferenceId(aFormId) &&
+        !ActorNativeGuard::IsSameNativeInstance(cInstanceId, GetActorInstanceId(*actor)))
+        return {};
+    return actor;
+}
+
+void RememberTemporarySpawn(
+    World& aWorld, const entt::entity aEntity, const uint32_t aFormId, const uint64_t aInstanceId) noexcept
+{
+    auto& remote = aWorld.get<RemoteComponent>(aEntity);
+    remote.CachedReference = {aInstanceId, remote.Id, aWorld.GetActorBindings().GetSession()};
+    remote.CachedRefId = aFormId;
+}
+
+// Ownership changes may replace the remote role without replacing the native actor. Keep its original instance identity
+// from the remote role or from initial discovery. It must still resolve to the live reference before any reuse.
+void ReplaceBoundRemoteComponent(
+    World& aWorld, const entt::entity aEntity, const uint32_t aServerId, const uint32_t aFormId, const uint32_t aEpoch) noexcept
+{
+    const auto* pPrior = aWorld.try_get<RemoteComponent>(aEntity);
+    const auto cPrior = pPrior && pPrior->CachedRefId == aFormId
+        ? pPrior->CachedReference : ActorNativeGuard::CachedSpawnReference{};
+    const auto* pForm = aWorld.try_get<FormIdComponent>(aEntity);
+    const uint64_t cDiscoveredInstanceId = pForm && pForm->Id == aFormId ? pForm->NativeInstanceId : 0u;
+    const auto cReference = ActorNativeGuard::PreserveTemporarySpawnReference(
+        aFormId, aServerId, aWorld.GetActorBindings().GetSession(), cDiscoveredInstanceId, cPrior);
+    aWorld.emplace_or_replace<RemoteComponent>(aEntity, aServerId, aFormId, aEpoch, cReference);
+}
+
+void ReleasePendingSpawnClaim(World& aWorld, const entt::entity aEntity, const uint32_t aFormId, const bool aRearm = false) noexcept
+{
+    if (!aWorld.valid(aEntity) || aWorld.all_of<FormIdComponent>(aEntity))
+        return;
+    auto* pRemote = aWorld.try_get<RemoteComponent>(aEntity);
+    if (!pRemote || !ActorNativeGuard::ShouldReleaseLostSpawnCache(pRemote->CachedRefId, aFormId))
+        return;
+    pRemote->CachedRefId = 0;
+    pRemote->CachedReference = {};
+    if (auto* pWaiting = aWorld.try_get<WaitingFor3D>(aEntity); pWaiting && aRearm)
+        pWaiting->FailedCreateAttempts = 0;
+}
+
+// The identity was captured from the original actor, before a later FormID could resolve to a different actor.
+bool HasCachedTemporarySpawn(
+    World& aWorld, const entt::entity aEntity, const uint32_t aFormId, Actor* apActor) noexcept
+{
+    if (!apActor || !aWorld.valid(aEntity))
+        return false;
+    const auto* pRemote = aWorld.try_get<RemoteComponent>(aEntity);
+    if (!pRemote)
+        return false;
+
+    const auto cReference = pRemote->CachedReference;
+    const uint32_t cEpoch = pRemote->OwnershipEpoch;
+    const auto& bindings = aWorld.GetActorBindings();
+    const uint32_t cGeneration = bindings.GetGeneration(pRemote->Id);
+    const auto cClaimCurrent = [&]() noexcept {
+        if (!aWorld.valid(aEntity) || aWorld.all_of<FormIdComponent>(aEntity))
+            return false;
+        const auto* pCurrent = aWorld.try_get<RemoteComponent>(aEntity);
+        return pCurrent && pCurrent->CachedRefId == aFormId && pCurrent->CachedReference == cReference &&
+               pCurrent->OwnershipEpoch == cEpoch && bindings.GetGeneration(pCurrent->Id) == cGeneration &&
+               cReference.IsCurrent(pCurrent->Id, bindings.GetSession());
+    };
+
+    if (!cClaimCurrent() || !ActorNativeGuard::IsSameNativeInstance(cReference.InstanceId, GetActorInstanceId(apActor)) ||
+        Cast<Actor>(TESForm::GetById(aFormId)) != apActor || !cClaimCurrent())
+        return false;
+    const auto* pExtension = apActor->GetExtension();
+    return pExtension && pExtension->IsRemote();
+}
+
+struct TemporarySpawnClaims
+{
+    entt::entity Owner{entt::null};
+    bool HadClaims{};
+    bool Materialized{};
+};
+
+TemporarySpawnClaims ResolveTemporarySpawnClaims(World& aWorld, const uint32_t aFormId, Actor* apActor) noexcept
+{
+    const auto pending = aWorld.view<RemoteComponent>(entt::exclude<FormIdComponent>);
+    Vector<entt::entity> claims;
+    for (const auto entity : pending)
+    {
+        if (pending.get<RemoteComponent>(entity).CachedRefId == aFormId)
+            claims.push_back(entity);
+    }
+    const auto cHasMaterializedOwner = [&]() noexcept { return IsFormBoundByOtherEntity(aWorld, entt::null, aFormId); };
+    if (claims.empty())
+        return {entt::null, false, cHasMaterializedOwner()};
+
+    const entt::entity cNoEntity = entt::null;
+    auto owner = ActorNativeGuard::FindPendingSpawnOwner(cNoEntity, claims,
+        [&](const entt::entity aClaim) noexcept { return HasCachedTemporarySpawn(aWorld, aClaim, aFormId, apActor); },
+        cHasMaterializedOwner);
+
+    // A native lookup may reenter the engine. Check the proposed owner again and release current claims
+    // from a fresh view, with no native calls between that check and the release.
+    if (owner != entt::null && !HasCachedTemporarySpawn(aWorld, owner, aFormId, apActor))
+        owner = entt::null;
+
+    const bool cMaterialized = cHasMaterializedOwner();
+    if (cMaterialized)
+        owner = entt::null;
+    const auto current = aWorld.view<RemoteComponent>(entt::exclude<FormIdComponent>);
+    if (owner != entt::null && std::any_of(current.begin(), current.end(), [&](const entt::entity aClaim) {
+            return current.get<RemoteComponent>(aClaim).CachedRefId == aFormId &&
+                   std::find(claims.begin(), claims.end(), aClaim) == claims.end();
+        }))
+        owner = entt::null;
+    for (const auto entity : current)
+    {
+        if (entity != owner)
+            ReleasePendingSpawnClaim(aWorld, entity, aFormId, true);
+    }
+
+    return {owner, true, cMaterialized};
+}
+
+bool IsCachedSpawnActorUsableFor(World& aWorld, const entt::entity aSelf, const uint32_t aFormId, Actor* apActor) noexcept
+{
+    if (aFormId == 0u || !apActor)
+        return false;
+    GamePtr<Actor> actor(apActor);
+    if (ActorNativeGuard::IsTemporaryReferenceId(aFormId))
+        return HasCachedTemporarySpawn(aWorld, aSelf, aFormId, *actor) && !IsFormBoundByOtherEntity(aWorld, aSelf, aFormId);
+    return !IsFormBoundByOtherEntity(aWorld, aSelf, aFormId) && CountOtherCachedClaims(aWorld, aSelf, aFormId) == 0u;
+}
+
+// Only a creator still holding its actual native reference may delete a spawn that never materialized.
+void DeleteUnboundCreatedSpawn(
+    World& aWorld, const uint32_t aFormId, Actor* apCreated) noexcept
+{
+    const auto* pExtension = apCreated ? apCreated->GetExtension() : nullptr;
+    if (!pExtension || !pExtension->WasCreatedAsReplica() || !ActorNativeGuard::IsTemporaryReferenceId(aFormId))
+        return;
+
+    const uint64_t cInstanceId = pExtension->GetInstanceId();
+    const uint32_t cSession = aWorld.GetActorBindings().GetSession();
+    const auto cStillUnbound = [&]() noexcept {
+        if (Cast<Actor>(TESForm::GetById(aFormId)) != apCreated ||
+            aWorld.GetActorBindings().GetSession() != cSession)
+            return false;
+        const auto forms = aWorld.view<FormIdComponent>();
+        return std::none_of(forms.begin(), forms.end(), [&](const auto aEntity) {
+            const auto& form = forms.get<FormIdComponent>(aEntity);
+            return form.Id == aFormId && ActorNativeGuard::IsSameNativeInstance(form.NativeInstanceId, cInstanceId);
+        });
+    };
+    if (!cStillUnbound())
+        return;
+
+    if (CountOtherCachedClaims(aWorld, entt::null, aFormId) != 0u)
+    {
+        // The caller pins the original creation. A matching creation identity protects a pending owner; a
+        // competing numeric claim from a different native reference does not make this creation an owner.
+
+        const auto pending = aWorld.view<RemoteComponent>(entt::exclude<FormIdComponent>);
+        for (const auto entity : pending)
+        {
+            const auto& remote = pending.get<RemoteComponent>(entity);
+            if (remote.CachedRefId == aFormId && remote.CachedReference.InstanceId == cInstanceId &&
+                remote.CachedReference.IsCurrent(remote.Id, cSession))
+                return;
+        }
+        for (const auto entity : pending)
+            ReleasePendingSpawnClaim(aWorld, entity, aFormId, true);
+    }
+
+    if (!cStillUnbound())
+        return;
+    apCreated->Delete();
+    spdlog::info("\tDeleted actor {:X}", aFormId);
 }
 
 // STAB-019: one parseable line per actor lifecycle transition ("actor_lifecycle event=... form=... server=...
@@ -277,7 +458,7 @@ struct ReconciliationBinding
         if (cEpoch == 0 || cEpoch != aEpoch || cGeneration == 0)
             return std::nullopt;
 
-        return ReconciliationBinding{aEntity, pForm->Id, cServerId, cEpoch, cGeneration, bindings.GetSession(), pLocal != nullptr};
+        return ReconciliationBinding{aEntity, pForm->Id, pForm->NativeInstanceId, cServerId, cEpoch, cGeneration, bindings.GetSession(), pLocal != nullptr};
     }
 
     Actor* Resolve(World& aWorld) const noexcept
@@ -289,16 +470,21 @@ struct ReconciliationBinding
         const auto* pForm = aWorld.try_get<FormIdComponent>(Entity);
         const auto* pLocal = aWorld.try_get<LocalComponent>(Entity);
         const auto* pRemote = aWorld.try_get<RemoteComponent>(Entity);
-        if (!pForm || pForm->Id != FormId)
+        if (!pForm || pForm->Id != FormId || pForm->NativeInstanceId != NativeInstanceId)
             return nullptr;
         if (Local ? (!pLocal || pRemote || pLocal->Id != ServerId || pLocal->OwnershipEpoch != Epoch)
                   : (!pRemote || pLocal || pRemote->Id != ServerId || pRemote->OwnershipEpoch != Epoch))
             return nullptr;
-        return Cast<Actor>(TESForm::GetById(FormId));
+        auto* pActor = Cast<Actor>(TESForm::GetById(FormId));
+        if (ActorNativeGuard::IsTemporaryReferenceId(FormId) &&
+            !ActorNativeGuard::IsSameNativeInstance(NativeInstanceId, GetActorInstanceId(pActor)))
+            return nullptr;
+        return pActor;
     }
 
     entt::entity Entity;
     uint32_t FormId;
+    uint64_t NativeInstanceId;
     uint32_t ServerId;
     uint32_t Epoch;
     uint32_t Generation;
@@ -511,14 +697,82 @@ const QuestEntityRegistry::PilotAlias* FindLocalPilotAlias(const Actor* apActor)
 }
 }
 
-void CharacterService::DeleteTempActor(const uint32_t aFormId) noexcept
+bool CharacterService::RetireRemoteActor(const entt::entity aEntity, const bool aDisconnecting) const noexcept
 {
-    Actor* pActor = Cast<Actor>(TESForm::GetById(aFormId));
-    if (pActor && ((pActor->formID & 0xFF000000) == 0xFF000000))
+    const auto* pRemote = m_world.try_get<RemoteComponent>(aEntity);
+    if (!pRemote)
+        return false;
+    const uint32_t cServerId = pRemote->Id;
+    const uint32_t cEpoch = pRemote->OwnershipEpoch;
+    const uint64_t cBirth = pRemote->InventoryBinding.CreatedAt;
+    const auto& bindings = m_world.GetActorBindings();
+    const uint32_t cSession = bindings.GetSession();
+    const uint32_t cGeneration = bindings.GetGeneration(cServerId);
+    const auto cStillCurrent = [&]() noexcept {
+        const auto* pCurrent = m_world.try_get<RemoteComponent>(aEntity);
+        return pCurrent && pCurrent->Id == cServerId && pCurrent->OwnershipEpoch == cEpoch &&
+               pCurrent->InventoryBinding.CreatedAt == cBirth && bindings.GetSession() == cSession &&
+               bindings.GetGeneration(cServerId) == cGeneration;
+    };
+
+    if (const auto* pForm = m_world.try_get<FormIdComponent>(aEntity))
     {
-        pActor->Delete();
-        spdlog::info("\tDeleted actor {:X}", aFormId);
+        const uint32_t cFormId = pForm->Id;
+        auto actor = ResolveBoundActor(m_world, aEntity, cFormId);
+        if (!cStillCurrent())
+            return false;
+        auto* pActor = *actor;
+        auto* pExtension = pActor ? pActor->GetExtension() : nullptr;
+        if (pExtension)
+        {
+            const bool cTemporary = ActorNativeGuard::IsTemporaryReferenceId(cFormId);
+            const bool cDelete = cTemporary && pExtension->WasCreatedAsReplica() &&
+                (aDisconnecting ? pExtension->IsRemotePlayer() : !FindLocalPilotAlias(pActor));
+            if (!cStillCurrent() || Cast<Actor>(TESForm::GetById(cFormId)) != pActor || !cStillCurrent())
+                return false;
+            if (!cTemporary || !IsFormBoundByOtherEntity(m_world, aEntity, cFormId))
+            {
+                if (cDelete)
+                    pActor->Delete();
+                else
+                    pExtension->SetRemote(false);
+            }
+        }
+        const bool cFormLost = ActorNativeGuard::IsTemporaryReferenceId(cFormId) &&
+            (!pActor || pActor->IsDeleted() || Cast<Actor>(TESForm::GetById(cFormId)) != pActor);
+        if (!cStillCurrent())
+            return false;
+        if (cFormLost)
+        {
+            if (!IsFormBoundByOtherEntity(m_world, aEntity, cFormId))
+            {
+                m_pendingLeveledConforms.erase(cFormId);
+                ActorLatestAction::Erase(cFormId);
+            }
+            m_world.remove<FormIdComponent, EarlyAnimationBufferComponent>(aEntity);
+        }
+        return true;
     }
+
+    const uint32_t cCachedId = pRemote->CachedRefId;
+    const auto cProof = pRemote->CachedReference;
+    // Disconnect can run after the registry advances its session. The live native identity still
+    // has to match the claim from the role being removed.
+    if (ActorNativeGuard::IsTemporaryReferenceId(cCachedId) && cProof.InstanceId != 0 &&
+        cProof.ServerId == cServerId && (aDisconnecting || cProof.Session == cSession))
+    {
+        GamePtr<Actor> actor(Cast<Actor>(TESForm::GetById(cCachedId)));
+        if (!cStillCurrent())
+            return false;
+        const auto& current = m_world.get<RemoteComponent>(aEntity);
+        if (current.CachedRefId == cCachedId && current.CachedReference == cProof &&
+            ActorNativeGuard::IsSameNativeInstance(cProof.InstanceId, GetActorInstanceId(*actor)) && actor->GetExtension()->WasCreatedAsReplica())
+        {
+            ReleasePendingSpawnClaim(m_world, aEntity, cCachedId);
+            DeleteUnboundCreatedSpawn(m_world, cCachedId, *actor);
+        }
+    }
+    return cStillCurrent();
 }
 
 void CharacterService::OnActorAdded(const ActorAddedEvent& acEvent) noexcept
@@ -530,56 +784,59 @@ void CharacterService::OnActorAdded(const ActorAddedEvent& acEvent) noexcept
         return;
     }
 
+    if (ActorNativeGuard::IsTemporaryReferenceId(acEvent.FormId) &&
+        !ActorNativeGuard::IsSameNativeInstance(acEvent.NativeInstanceId, GetActorInstanceId(pActor)))
+        return;
+
     if (acEvent.FormId == 0x14)
     {
         if (auto* pExtension = pActor->GetExtension())
             pExtension->SetPlayer(true);
     }
 
-    entt::entity entity;
-
-    const auto view = m_world.view<RemoteComponent>();
-    auto it = std::find_if(
-        std::begin(view), std::end(view),
-        [&acEvent, view](entt::entity entity)
-        {
-            auto& remoteComponent = view.get<RemoteComponent>(entity);
-            return remoteComponent.CachedRefId == acEvent.FormId;
-        });
-
-    if (it != std::end(view) && !m_world.all_of<FormIdComponent>(*it))
+    GamePtr<Actor> actor(pActor);
+    entt::entity entity = entt::null;
+    uint64_t nativeInstanceId = 0;
+    if (ActorNativeGuard::IsTemporaryReferenceId(acEvent.FormId))
     {
-        // EVB-REV-BUG05-01 F1-R2-1 / F1-R3-1: a temporary id is only trusted when one pending entity claims our own
-        // remote actor; otherwise every pending claim is released at once.
-        const auto* pClaimedExtension = pActor->GetExtension();
-        const bool cIsRemote = pClaimedExtension && pClaimedExtension->IsRemote();
-        auto pendingView = m_world.view<RemoteComponent>(entt::exclude<FormIdComponent>);
-        const auto cDecision = ActorNativeGuard::ResolveCachedClaims(
-            pendingView, [&pendingView](const entt::entity aClaim) -> uint32_t& { return pendingView.get<RemoteComponent>(aClaim).CachedRefId; },
-            acEvent.FormId, ActorNativeGuard::IsTemporaryReferenceId(acEvent.FormId), cIsRemote);
-        if (cDecision != ActorNativeGuard::CachedActorBinding::Bind)
+        const uint32_t cSession = m_world.GetActorBindings().GetSession();
+        const auto cClaims = ResolveTemporarySpawnClaims(m_world, acEvent.FormId, *actor);
+        if (cClaims.Materialized)
+            return;
+        entity = cClaims.Owner;
+        if (entity != entt::null)
+            nativeInstanceId = m_world.get<RemoteComponent>(entity).CachedReference.InstanceId;
+        else
         {
-            spdlog::warn("Released the pending claims on actor {:X} (remote: {}); it is not provably theirs", acEvent.FormId, cIsRemote);
-            if (cDecision == ActorNativeGuard::CachedActorBinding::ReleaseAndDelete)
-            {
-                CharacterService::DeleteTempActor(acEvent.FormId);
+            const auto* pExtension = pActor->GetExtension();
+            if (cClaims.HadClaims && pExtension && pExtension->IsRemote())
                 return;
-            }
-            it = std::end(view);
+            nativeInstanceId = GetActorInstanceId(pActor);
         }
+        if (m_world.GetActorBindings().GetSession() != cSession ||
+            IsFormBoundByOtherEntity(m_world, entt::null, acEvent.FormId) ||
+            Cast<Actor>(TESForm::GetById(acEvent.FormId)) != pActor)
+            return;
+    }
+    else
+    {
+        const auto view = m_world.view<RemoteComponent>();
+        const auto it = std::find_if(std::begin(view), std::end(view), [&](const entt::entity aCandidate) {
+            return view.get<RemoteComponent>(aCandidate).CachedRefId == acEvent.FormId;
+        });
+        if (it != std::end(view))
+            entity = *it;
     }
 
-    if (it != std::end(view))
+    if (entity != entt::null)
     {
         if (auto* pExtension = pActor->GetExtension())
             pExtension->SetRemote(true);
-
-        entity = *it;
     }
     else
         entity = m_world.create();
 
-    m_world.emplace_or_replace<FormIdComponent>(entity, acEvent.FormId);
+    m_world.emplace_or_replace<FormIdComponent>(entity, acEvent.FormId, nativeInstanceId);
     m_world.emplace_or_replace<EarlyAnimationBufferComponent>(entity);
 
     ProcessNewEntity(entity);
@@ -587,14 +844,11 @@ void CharacterService::OnActorAdded(const ActorAddedEvent& acEvent) noexcept
 
 void CharacterService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
 {
-    if (auto* pActor = Cast<Actor>(TESForm::GetById(acEvent.FormId)))
-        pActor->GetExtension()->Reconciliation = ActorExtension::ReconciliationStage::None;
-
-    m_pendingLeveledConforms.erase(acEvent.FormId);
-    ActorLatestAction::Erase(acEvent.FormId);
-
-    auto view = m_world.view<FormIdComponent>();
-    const auto entityIt = std::find_if(view.begin(), view.end(), [view, formId = acEvent.FormId](auto aEntity) { return view.get<FormIdComponent>(aEntity).Id == formId; });
+    auto view = m_world.view<FormIdComponent>(entt::exclude<ObjectComponent>);
+    const auto entityIt = std::find_if(view.begin(), view.end(), [&](auto aEntity) {
+        const auto& form = view.get<FormIdComponent>(aEntity);
+        return form.Id == acEvent.FormId && form.NativeInstanceId == acEvent.NativeInstanceId;
+    });
 
     if (entityIt == view.end())
     {
@@ -604,7 +858,13 @@ void CharacterService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
 
     const auto cId = *entityIt;
     const uint32_t cFormId = view.get<FormIdComponent>(cId).Id;
-    CancelServerAssignment(cId, cFormId);
+    auto actor = ResolveBoundActor(m_world, cId, cFormId);
+    if (auto* pExtension = *actor ? actor->GetExtension() : nullptr)
+        pExtension->Reconciliation = ActorExtension::ReconciliationStage::None;
+    m_pendingLeveledConforms.erase(cFormId);
+    ActorLatestAction::Erase(cFormId);
+    if (!CancelServerAssignment(cId, cFormId))
+        return;
 
     if (m_world.valid(cId))
     {
@@ -641,22 +901,27 @@ void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const
 
     for (auto entity : entities)
     {
-        auto& formIdComponent = m_world.get<FormIdComponent>(entity);
-        // Delete all temporary actors on connect
-        if (formIdComponent.Id > 0xFF000000)
+        const auto* pForm = m_world.try_get<FormIdComponent>(entity);
+        if (!pForm)
+            continue;
+        const uint32_t cFormId = pForm->Id;
+        if (ActorNativeGuard::IsTemporaryReferenceId(cFormId))
         {
-            Actor* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-            if (!pActor)
+            auto actor = ResolveBoundActor(m_world, entity, cFormId);
+            if (!*actor)
                 continue;
 
-            if (!FindLocalPilotAlias(pActor))
+            if (actor->GetExtension()->WasCreatedAsReplica() && !FindLocalPilotAlias(*actor))
             {
-                pActor->Delete();
+                if (Cast<Actor>(TESForm::GetById(cFormId)) == *actor &&
+                    !IsFormBoundByOtherEntity(m_world, entity, cFormId))
+                    actor->Delete();
                 continue;
             }
         }
 
-        ProcessNewEntity(entity);
+        if (m_world.valid(entity))
+            ProcessNewEntity(entity);
     }
 }
 
@@ -668,23 +933,8 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     const Vector<entt::entity> remoteEntities(remoteView.begin(), remoteView.end());
     for (const auto entity : remoteEntities)
     {
-        if (!m_world.valid(entity))
+        if (!RetireRemoteActor(entity, true))
             continue;
-
-        if (const auto* pFormId = m_world.try_get<FormIdComponent>(entity))
-        {
-            if (auto* pActor = Cast<Actor>(TESForm::GetById(pFormId->Id)))
-            {
-                if (pActor->GetExtension()->IsRemotePlayer())
-                    pActor->Delete();
-                else
-                    pActor->GetExtension()->SetRemote(false);
-            }
-        }
-
-        if (!m_world.valid(entity))
-            continue;
-
         DeleteRemoteEntityComponents(entity);
         if (m_world.orphan(entity))
             m_world.destroy(entity);
@@ -761,13 +1011,15 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         return;
     }
 
-    Actor* pActor = Cast<Actor>(TESForm::GetById(formIdComponent->Id));
+    const uint32_t cBoundFormId = formIdComponent->Id;
+    auto actor = ResolveBoundActor(m_world, cEntity, cBoundFormId);
+    Actor* pActor = *actor;
     if (!pActor)
     {
         if (acMessage.Owner)
             DeclineOwnership(acMessage.ServerId, acMessage.OwnershipEpoch);
 
-        spdlog::warn("Discarded assignment for actor {:X} because form {:X} is unavailable", acMessage.ServerId, formIdComponent->Id);
+        spdlog::warn("Discarded assignment for actor {:X} because form {:X} is unavailable", acMessage.ServerId, cBoundFormId);
         m_world.destroy(cEntity);
         return;
     }
@@ -822,7 +1074,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
 
         // Enforce strict LocalComponent vs RemoteComponent mutual exclusion (#214).
         m_world.remove<LocalAnimationComponent, LocalComponent>(cEntity);
-        m_world.emplace_or_replace<RemoteComponent>(cEntity, acMessage.ServerId, formIdComponent->Id, acMessage.OwnershipEpoch);
+        ReplaceBoundRemoteComponent(m_world, cEntity, acMessage.ServerId, cBoundFormId, acMessage.OwnershipEpoch);
 
         pActor->GetExtension()->SetRemote(true);
 
@@ -897,17 +1149,26 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         const entt::entity cExisting = *remoteItor;
         const uint32_t cCachedRefId = remoteView.get<RemoteComponent>(cExisting).CachedRefId;
         const auto* pPending = m_world.try_get<WaitingFor3D>(cExisting);
-        const bool cHasFormId = m_world.all_of<FormIdComponent>(cExisting);
-        const bool cCachedUsable = pPending && !cHasFormId &&
+        const uint64_t cSpawnGeneration = pPending ? pPending->SpawnGeneration : 0u;
+        const bool cCachedUsable = !m_world.all_of<FormIdComponent>(cExisting) &&
             IsCachedSpawnActorUsableFor(m_world, cExisting, cCachedRefId, Cast<Actor>(TESForm::GetById(cCachedRefId)));
-        const bool cPendingNewer =
-            pPending && OwnershipEpoch::IsNewer(pPending->SpawnRequest.OwnershipEpoch, acMessage.OwnershipEpoch);
-        if (ActorNativeGuard::ShouldRefreshPendingRemoteSpawn(pPending != nullptr, cHasFormId, cCachedUsable, cPendingNewer))
+        if (!m_world.valid(cExisting))
+            return;
+        pPending = m_world.try_get<WaitingFor3D>(cExisting);
+        if ((pPending ? pPending->SpawnGeneration : 0u) != cSpawnGeneration)
+            return;
+        const auto* pCurrentRemote = m_world.try_get<RemoteComponent>(cExisting);
+        if (!pCurrentRemote || pCurrentRemote->Id != acMessage.ServerId)
+            return;
+        const bool cHasFormId = m_world.all_of<FormIdComponent>(cExisting);
+        const bool cPendingNewer = OwnershipEpoch::IsNewer(pCurrentRemote->OwnershipEpoch, acMessage.OwnershipEpoch);
+        const bool cCanRefresh = pPending || acMessage.FormId == GameId{};
+        if (ActorNativeGuard::ShouldRefreshPendingRemoteSpawn(cCanRefresh, cHasFormId, cCachedUsable, cPendingNewer))
         {
             // EVB-REV-BUG05-01 F2: a pending remote actor that never got a native reference takes the newer spawn.
             spdlog::info(
                 "Refreshing pending spawn of server id {:X} after {} failed creation attempts (cached form {:X})",
-                acMessage.ServerId, pPending->FailedCreateAttempts, cCachedRefId);
+                acMessage.ServerId, pPending ? pPending->FailedCreateAttempts : 0u, cCachedRefId);
             InitializeRemoteSpawn(cExisting, acMessage, 0);
             return;
         }
@@ -916,6 +1177,22 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         return;
     }
 
+    const auto& bindings = m_world.GetActorBindings();
+    const uint32_t cSpawnSession = bindings.GetSession();
+    const uint32_t cSpawnBindingGeneration = bindings.GetGeneration(acMessage.ServerId);
+    const auto cSpawnAlreadyClaimed = [&]() noexcept {
+        const auto remotes = m_world.view<RemoteComponent>();
+        return std::any_of(remotes.begin(), remotes.end(), [&](const entt::entity aOther) {
+            return remotes.get<RemoteComponent>(aOther).Id == acMessage.ServerId;
+        });
+    };
+    const auto cSpawnContextCurrent = [&]() noexcept {
+        return bindings.GetSession() == cSpawnSession &&
+               bindings.GetGeneration(acMessage.ServerId) == cSpawnBindingGeneration &&
+               !cSpawnAlreadyClaimed();
+    };
+
+    GamePtr<Actor> actorRef;
     Actor* pActor = nullptr;
 
     std::optional<entt::entity> entity;
@@ -948,7 +1225,8 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         if (!pPlayer || !pPlayer->parentCell || !pPlayer->parentCell->loadedCellData)
         {
             // Keep the reliable spawn and subsequent updates while the native destination is unavailable.
-            InitializeRemoteSpawn(m_world.create(), acMessage, 0);
+            if (cSpawnContextCurrent())
+                InitializeRemoteSpawn(m_world.create(), acMessage, 0);
             return;
         }
 
@@ -957,16 +1235,21 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         else
             pNpc = TESNPC::Create(acMessage.AppearanceBuffer, acMessage.ChangeFlags);
 
-        if (pNpc)
-            pActor = Actor::Create(pNpc);
+        if (pNpc && cSpawnContextCurrent())
+            actorRef = Actor::Create(pNpc);
+        pActor = *actorRef;
 
         if (pActor)
         {
+            if (!cSpawnContextCurrent())
+            {
+                if (bindings.GetSession() == cSpawnSession)
+                    DeleteUnboundCreatedSpawn(m_world, pActor->formID, pActor);
+                return;
+            }
             createdTempActor = true;
             entity = m_world.create();
             createdEntity = true;
-            if (acMessage.BaseId == GameId{})
-                FaceGenSystem::Setup(m_world, *entity, acMessage.FaceTints);
         }
     }
     else
@@ -983,7 +1266,8 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         }
 
         auto* const pForm = TESForm::GetById(cActorId);
-        pActor = Cast<Actor>(pForm);
+        actorRef = Cast<Actor>(pForm);
+        pActor = *actorRef;
 
         if (!pActor)
         {
@@ -1021,26 +1305,23 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         return;
     }
 
-    GamePtr<Actor> actorRef(pActor);
     const uint32_t cSpawnedFormId = pActor->formID;
-    const uint32_t cSpawnSession = m_world.GetActorBindings().GetSession();
     const auto cCleanupAbortedSpawn = [&]() noexcept {
         // Delete the temporary actor only while its form id still resolves to it: a reused id belongs to another actor.
         const Actor* pStillSpawned = cSpawnedFormId != 0u ? Cast<Actor>(TESForm::GetById(cSpawnedFormId)) : nullptr;
         const bool cNativeAlive = pStillSpawned && pStillSpawned == *actorRef;
-        if (createdTempActor && cNativeAlive)
-            CharacterService::DeleteTempActor(cSpawnedFormId);
-        if (createdEntity && entity && m_world.valid(*entity))
+        if (createdTempActor && cNativeAlive && bindings.GetSession() == cSpawnSession)
+            DeleteUnboundCreatedSpawn(m_world, cSpawnedFormId, *actorRef);
+        if (createdEntity && entity && m_world.valid(*entity) &&
+            !m_world.any_of<FormIdComponent, RemoteComponent>(*entity))
             m_world.destroy(*entity);
 
         // BUG-05: the server sends this reliable spawn once per relevance change. Dropping it left a remote player
         // invisible until it changed cells again, so a temporary actor lost here is created later by RunSpawnUpdates.
-        auto boundView = m_world.view<RemoteComponent>();
-        const bool cServerIdBound = std::any_of(std::begin(boundView), std::end(boundView), [&](const entt::entity aBound) {
-            return boundView.get<RemoteComponent>(aBound).Id == acMessage.ServerId;
-        });
         const bool cDefer = ActorNativeGuard::ShouldDeferLostRemoteSpawn(
-            createdTempActor, m_world.GetActorBindings().GetSession() == cSpawnSession, cServerIdBound);
+            createdTempActor,
+            bindings.GetSession() == cSpawnSession && bindings.GetGeneration(acMessage.ServerId) == cSpawnBindingGeneration,
+            cSpawnAlreadyClaimed());
         const PlayerCharacter* pLocalPlayer = PlayerCharacter::Get();
         spdlog::warn(
             "Remote spawn of server id {:X} (player: {}) lost its native actor {:X} ({}); {}. Target ({:.0f}, {:.0f}, {:.0f}) cell "
@@ -1054,11 +1335,28 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             InitializeRemoteSpawn(m_world.create(), acMessage, 0);
     };
     const auto cResolveSpawnedActor = [&]() noexcept -> Actor* {
-        if (!m_world.valid(*entity))
+        if (!m_world.valid(*entity) ||
+            (createdTempActor && (!cSpawnContextCurrent() || IsFormBoundByOtherEntity(m_world, *entity, cSpawnedFormId))))
             return nullptr;
         Actor* pCurrent = Cast<Actor>(TESForm::GetById(cSpawnedFormId));
         return pCurrent == *actorRef ? pCurrent : nullptr;
     };
+
+    if (createdTempActor && !cResolveSpawnedActor())
+    {
+        cCleanupAbortedSpawn();
+        return;
+    }
+    if (createdTempActor && acMessage.BaseId == GameId{})
+    {
+        FaceGenSystem::Setup(m_world, *entity, acMessage.FaceTints);
+        pActor = cResolveSpawnedActor();
+        if (!pActor)
+        {
+            cCleanupAbortedSpawn();
+            return;
+        }
+    }
 
     LogActorLifecycle("spawn_request", cSpawnedFormId, acMessage.ServerId, acMessage.OwnershipEpoch, acMessage.PlayerId);
     spdlog::info("CharacterSpawnRequest, server id: {:X}, form id: {:X}, dead: {}", acMessage.ServerId, pActor->formID, acMessage.IsDead);
@@ -1100,7 +1398,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             }
         }
     }
-    if (createdTempActor && ConsumeLostSpawnFault())
+    if (createdTempActor && ConsumeLostSpawnFault(acMessage.ServerId, cSpawnedFormId))
     {
         cCleanupAbortedSpawn();
         return;
@@ -1153,14 +1451,16 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             ApplyLeveledNpcPick(pCurrent, acMessage.LeveledNpcPickId);
     }
 
-    if (cResolveSpawnedActor())
-        InitializeRemoteSpawn(*entity, acMessage, cSpawnedFormId);
+    const uint64_t cCreatedInstanceId = createdTempActor && cResolveSpawnedActor()
+        ? GetActorInstanceId(*actorRef) : 0u;
+    if ((!createdTempActor || cCreatedInstanceId != 0u) && cResolveSpawnedActor())
+        InitializeRemoteSpawn(*entity, acMessage, cSpawnedFormId, cCreatedInstanceId);
     else
         cCleanupAbortedSpawn();
 }
 
 void CharacterService::InitializeRemoteSpawn(
-    const entt::entity aEntity, const CharacterSpawnRequest& acMessage, const uint32_t aCachedFormId) const noexcept
+    const entt::entity aEntity, const CharacterSpawnRequest& acMessage, const uint32_t aCachedFormId, const uint64_t aCreatedInstanceId) const noexcept
 {
     // A reused entity must leave the local simulation before joining the remote one.
     m_world.remove<LocalAnimationComponent, LocalComponent, WaitingForAssignmentComponent>(aEntity);
@@ -1171,6 +1471,8 @@ void CharacterService::InitializeRemoteSpawn(
 
     AnimationSystem::Setup(m_world, aEntity);
     m_world.emplace_or_replace<WaitingFor3D>(aEntity, acMessage);
+    if (aCreatedInstanceId != 0u)
+        RememberTemporarySpawn(m_world, aEntity, aCachedFormId, aCreatedInstanceId);
 
     auto& remoteAnimationComponent = m_world.get<RemoteAnimationComponent>(aEntity);
 
@@ -1342,7 +1644,17 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
     const entt::entity cEntity = *entity;
     const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(cEntity);
-    Actor* pActor = pFormIdComponent ? Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)) : nullptr;
+    auto actor = pFormIdComponent ? ResolveBoundActor(m_world, cEntity, pFormIdComponent->Id) : GamePtr<Actor>{};
+    if (!m_world.valid(cEntity))
+        return;
+    pFormIdComponent = m_world.try_get<FormIdComponent>(cEntity);
+    Actor* pActor = *actor;
+    if (pFormIdComponent && ActorNativeGuard::IsTemporaryReferenceId(pFormIdComponent->Id) && !pActor)
+    {
+        if (isLocalOwner)
+            DeclineOwnership(acMessage.ServerId, acMessage.OwnershipEpoch);
+        return;
+    }
 
     // Preserve the accepted epoch's pick for actors that still need to be created.
     if (auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(cEntity))
@@ -1385,7 +1697,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
                 }
             }
             else if (cachedRefId != 0)
-                m_world.emplace<RemoteComponent>(cEntity, acMessage.ServerId, cachedRefId, acMessage.OwnershipEpoch);
+                ReplaceBoundRemoteComponent(m_world, cEntity, acMessage.ServerId, cachedRefId, acMessage.OwnershipEpoch);
 
             ReconcileActorData(cEntity, nullptr, acMessage.OwnershipEpoch, acMessage.CurrentActorData, false, false);
             spdlog::warn("Declined ownership of actor {:X} at epoch {} because the actor is not ready", acMessage.ServerId, acMessage.OwnershipEpoch);
@@ -1397,7 +1709,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         // Reconcile while hooks still treat the actor as remote/non-authoritative.
         pActor->GetExtension()->SetRemote(true);
         m_world.remove<LocalAnimationComponent, LocalComponent>(cEntity);
-        m_world.emplace_or_replace<RemoteComponent>(cEntity, acMessage.ServerId, pFormIdComponent->Id, acMessage.OwnershipEpoch);
+        ReplaceBoundRemoteComponent(m_world, cEntity, acMessage.ServerId, pFormIdComponent->Id, acMessage.OwnershipEpoch);
 
         const auto cBinding = ReconciliationBinding::Capture(m_world, cEntity, acMessage.OwnershipEpoch);
         if (!cBinding || cBinding->Resolve(m_world) != pActor)
@@ -1434,7 +1746,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
     if (pFormIdComponent)
     {
-        m_world.emplace_or_replace<RemoteComponent>(cEntity, acMessage.ServerId, pFormIdComponent->Id, acMessage.OwnershipEpoch);
+        ReplaceBoundRemoteComponent(m_world, cEntity, acMessage.ServerId, pFormIdComponent->Id, acMessage.OwnershipEpoch);
 
         // The new owner carries on from its own, older view of the actor and stamps snapshots with its own clock, so the
         // previous owner's snapshots and timing estimates would only drag the actor back. Start over from where it is now.
@@ -1494,16 +1806,7 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
     if (itor != std::end(view))
     {
         const auto cEntity = *itor;
-        if (auto* pFormIdComponent = m_world.try_get<FormIdComponent>(cEntity))
-        {
-            Actor* pActor = Cast<Actor>(TESForm::GetById(pFormIdComponent->Id));
-            if (pActor && pActor->IsTemporary() && !FindLocalPilotAlias(pActor))
-                CharacterService::DeleteTempActor(pFormIdComponent->Id);
-            else if (pActor)
-                pActor->GetExtension()->SetRemote(false);
-        }
-
-        if (!m_world.valid(cEntity))
+        if (!RetireRemoteActor(cEntity, false))
             return;
 
         DeleteRemoteEntityComponents(cEntity);
@@ -1525,7 +1828,8 @@ void CharacterService::OnNotifyRespawn(const NotifyRespawn& acMessage) const noe
 
     const auto cId = *entityIt;
     const uint32_t cFormId = view.get<FormIdComponent>(cId).Id;
-    CancelServerAssignment(cId, cFormId);
+    if (!CancelServerAssignment(cId, cFormId))
+        return;
 
     if (m_world.valid(cId))
     {
@@ -2207,28 +2511,14 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     }
 }
 
-void CharacterService::CancelServerAssignment(const entt::entity aEntity, const uint32_t aFormId) const noexcept
+bool CharacterService::CancelServerAssignment(const entt::entity aEntity, const uint32_t aFormId) const noexcept
 {
     if (m_world.all_of<RemoteComponent>(aEntity))
     {
-        Actor* pActor = Cast<Actor>(TESForm::GetById(aFormId));
-
-        if (pActor)
-        {
-            if (pActor->IsTemporary() && !FindLocalPilotAlias(pActor))
-            {
-                spdlog::info("Temporary Remote Deleted {:X}", aFormId);
-                pActor->Delete();
-            }
-            else
-            {
-                pActor->GetExtension()->SetRemote(false);
-            }
-        }
-
+        if (!RetireRemoteActor(aEntity, false))
+            return false;
         DeleteRemoteEntityComponents(aEntity);
-
-        return;
+        return true;
     }
 
     // Keep the cookie until the server response arrives so awarded ownership can be relinquished.
@@ -2236,7 +2526,7 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
     {
         auto& waitingComponent = m_world.get<WaitingForAssignmentComponent>(aEntity);
         waitingComponent.Cancelled = true;
-        return;
+        return true;
     }
 
     if (m_world.all_of<LocalComponent>(aEntity))
@@ -2280,6 +2570,7 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
 
         m_world.remove<LocalAnimationComponent, LocalComponent>(aEntity);
     }
+    return true;
 }
 
 Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const noexcept
@@ -2304,13 +2595,17 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
     const uint32_t cEpoch = pRemote->OwnershipEpoch;
     auto& bindings = m_world.GetActorBindings();
     const uint32_t cSession = bindings.GetSession();
+    const uint32_t cBindingGeneration = bindings.GetGeneration(cRemoteServerId);
+    const uint64_t cSpawnGeneration = pWaitingFor3D->SpawnGeneration;
     const uint64_t cSnapshotVersion = pWaitingFor3D->SnapshotVersion;
     const auto cIsBindingCurrent = [&]() noexcept {
-        if (!m_world.valid(aEntity) || bindings.GetSession() != cSession)
+        if (!m_world.valid(aEntity) || bindings.GetSession() != cSession ||
+            bindings.GetGeneration(cRemoteServerId) != cBindingGeneration)
             return false;
         const auto* pCurrentRemote = m_world.try_get<RemoteComponent>(aEntity);
+        const auto* pCurrentWaiting = m_world.try_get<WaitingFor3D>(aEntity);
         return pCurrentRemote && pCurrentRemote->Id == cRemoteServerId && pCurrentRemote->OwnershipEpoch == cEpoch &&
-               m_world.all_of<WaitingFor3D>(aEntity);
+               pCurrentWaiting && pCurrentWaiting->SpawnGeneration == cSpawnGeneration;
     };
     const auto cIsSnapshotCurrent = [&]() noexcept {
         if (!cIsBindingCurrent())
@@ -2319,6 +2614,7 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
         return pCurrentWaiting && pCurrentWaiting->SnapshotVersion == cSnapshotVersion;
     };
 
+    GamePtr<Actor> actorRef;
     Actor* pActor = nullptr;
 
     // Custom forms
@@ -2352,7 +2648,8 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
         }
 
         if (pNpc && cIsBindingCurrent())
-            pActor = Actor::Create(pNpc);
+            actorRef = Actor::Create(pNpc);
+        pActor = *actorRef;
     }
 
     if (!pActor)
@@ -2362,30 +2659,31 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
     }
 
     const uint32_t cSpawnedFormId = pActor->formID;
-    GamePtr<Actor> actorRef(pActor);
+    ActorNativeGuard::CachedSpawnReference createdReference{};
     const auto cResolveCurrentActor = [&]() noexcept -> Actor* {
+        if (!cIsBindingCurrent() || IsFormBoundByOtherEntity(m_world, aEntity, cSpawnedFormId))
+            return nullptr;
         Actor* pCurrent = Cast<Actor>(TESForm::GetById(cSpawnedFormId));
         return pCurrent == *actorRef ? pCurrent : nullptr;
     };
     // EVB-REV-BUG05-01 F1: give up this attempt without touching another actor. Delete the temporary actor only while
     // its form id still resolves to it, and release the cached id so a reused id is never moved or bound here.
     const auto cAbandonSpawn = [&]() noexcept -> Actor* {
-        if (cResolveCurrentActor())
-            CharacterService::DeleteTempActor(cSpawnedFormId);
-        if (m_world.valid(aEntity))
-        {
-            if (auto* pRemote = m_world.try_get<RemoteComponent>(aEntity);
-                pRemote && ActorNativeGuard::ShouldReleaseLostSpawnCache(pRemote->CachedRefId, cSpawnedFormId))
-                pRemote->CachedRefId = 0;
-        }
+        if (createdReference.InstanceId != 0u && cIsBindingCurrent() &&
+            m_world.get<RemoteComponent>(aEntity).CachedReference == createdReference)
+            ReleasePendingSpawnClaim(m_world, aEntity, cSpawnedFormId);
+        if (bindings.GetSession() == cSession)
+            DeleteUnboundCreatedSpawn(m_world, cSpawnedFormId, *actorRef);
         return nullptr;
     };
 
-    // Immediately bind CachedRefId if the entity/binding is still current, or delete the newly created
-    // temporary actor right away so reentrancy can never leak an orphan or spawn duplicates (EVB-NAT-07).
-    if (!cIsBindingCurrent())
+    if (!cResolveCurrentActor())
         return cAbandonSpawn();
-    m_world.get<RemoteComponent>(aEntity).CachedRefId = cSpawnedFormId;
+    const uint64_t cInstanceId = GetActorInstanceId(*actorRef);
+    if (cInstanceId == 0u || !cResolveCurrentActor())
+        return cAbandonSpawn();
+    RememberTemporarySpawn(m_world, aEntity, cSpawnedFormId, cInstanceId);
+    createdReference = m_world.get<RemoteComponent>(aEntity).CachedReference;
 
     // If a benign same-epoch update bumped SnapshotVersion during Actor::Create, stop applying the stale
     // copy here but keep CachedRefId bound so RunRemoteUpdates applies the fresh WaitingFor3D snapshot.
@@ -2420,7 +2718,7 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
                 return pActor;
         }
     }
-    if (acMessage.FormId == GameId{} && ConsumeLostSpawnFault())
+    if (acMessage.FormId == GameId{} && ConsumeLostSpawnFault(cRemoteServerId, cSpawnedFormId))
         return cAbandonSpawn();
     // Clamp lethal health until WaitingFor3D observes loaded 3D, protect remote essential/player actors (#645), and never
     // apply the server's lethal mirror to a living remote copy (AUD-CMB-01, EVB-REV-CMB-01 F2).
@@ -3092,6 +3390,28 @@ void CharacterService::RunSpawnUpdates() const noexcept
 
         const glm::vec3 cTargetPos = pInterpComp->Position;
         const uint32_t cCachedRefId = pRemoteComp->CachedRefId;
+        const uint32_t cServerId = pRemoteComp->Id;
+        const uint32_t cEpoch = pRemoteComp->OwnershipEpoch;
+        const uint64_t cSpawnGeneration = pWaiting->SpawnGeneration;
+        const auto cCachedReference = pRemoteComp->CachedReference;
+        const auto& bindings = m_world.GetActorBindings();
+        const uint32_t cSession = bindings.GetSession();
+        const uint32_t cBindingGeneration = bindings.GetGeneration(cServerId);
+
+        const auto cPendingCurrent = [&]() noexcept {
+            if (!m_world.valid(entity) || m_world.all_of<FormIdComponent>(entity) ||
+                bindings.GetSession() != cSession || bindings.GetGeneration(cServerId) != cBindingGeneration)
+                return false;
+            const auto* pCurrentRemote = m_world.try_get<RemoteComponent>(entity);
+            const auto* pCurrentWaiting = m_world.try_get<WaitingFor3D>(entity);
+            return pCurrentRemote && pCurrentRemote->Id == cServerId && pCurrentRemote->OwnershipEpoch == cEpoch &&
+                   pCurrentWaiting && pCurrentWaiting->SpawnGeneration == cSpawnGeneration;
+        };
+        const auto cClaimCurrent = [&]() noexcept {
+            return cPendingCurrent() && m_world.get<RemoteComponent>(entity).CachedRefId == cCachedRefId &&
+                   m_world.get<RemoteComponent>(entity).CachedReference == cCachedReference;
+        };
+
         const GameId cEffectiveCellId = pWaiting->LastKnownCellId != GameId{} ? pWaiting->LastKnownCellId : pWaiting->SpawnRequest.CellId;
         const uint32_t cSpawnCellId = m_world.GetModSystem().GetGameId(cEffectiveCellId);
         const uint32_t cKnownWorldSpaceId = pWaiting->LastKnownWorldSpaceId != GameId{}
@@ -3099,35 +3419,23 @@ void CharacterService::RunSpawnUpdates() const noexcept
             : 0u;
         const auto* pSpawnCell = cSpawnCellId != 0u ? Cast<TESObjectCELL>(TESForm::GetById(cSpawnCellId)) : nullptr;
         const uint32_t cResolvedSpawnCellWsId = (pSpawnCell && pSpawnCell->worldspace) ? pSpawnCell->worldspace->formID : 0u;
-
         const auto characterCoords = GridCellCoords::CalculateGridCellCoords(cTargetPos.x, cTargetPos.y);
 
-        auto* pCachedActor = Cast<Actor>(TESForm::GetById(cCachedRefId));
-        if (pCachedActor && ActorNativeGuard::IsTemporaryReferenceId(cCachedRefId))
+        GamePtr<Actor> cachedActor(cCachedRefId ? Cast<Actor>(TESForm::GetById(cCachedRefId)) : nullptr);
+        Actor* pCachedActor = *cachedActor;
+        const bool cTemporary = ActorNativeGuard::IsTemporaryReferenceId(cCachedRefId);
+        if (cTemporary)
         {
-            // EVB-REV-BUG05-01 F1-R3-1: decide a shared temporary id for all pending claimants at once, independent of
-            // iteration order; nobody keeps an actor that several pending entities claim.
-            const auto* pCachedExtension = pCachedActor->GetExtension();
-            auto pendingView = m_world.view<RemoteComponent>(entt::exclude<FormIdComponent>);
-            const auto cDecision = ActorNativeGuard::ResolveCachedClaims(
-                pendingView, [&pendingView](const entt::entity aClaim) -> uint32_t& { return pendingView.get<RemoteComponent>(aClaim).CachedRefId; },
-                cCachedRefId, true, pCachedExtension && pCachedExtension->IsRemote());
-            if (cDecision != ActorNativeGuard::CachedActorBinding::Bind)
-            {
-                spdlog::warn("Released the pending claims on cached form {:X} (server id {:X}); they will be recreated", cCachedRefId,
-                             pRemoteComp->Id);
-                if (cDecision == ActorNativeGuard::CachedActorBinding::ReleaseAndDelete)
-                    CharacterService::DeleteTempActor(cCachedRefId);
+            if (ResolveTemporarySpawnClaims(m_world, cCachedRefId, pCachedActor).Owner != entity)
                 continue;
-            }
         }
-        if (cCachedRefId != 0u && !IsCachedSpawnActorUsableFor(m_world, entity, cCachedRefId, pCachedActor))
+        else if (cCachedRefId != 0u && !IsCachedSpawnActorUsableFor(m_world, entity, cCachedRefId, pCachedActor))
         {
-            // EVB-REV-BUG05-01 F1: the cached actor is gone, no longer ours, or its id is claimed by another entity.
-            spdlog::warn("Released stale cached form {:X} of pending remote server id {:X}", cCachedRefId, pRemoteComp->Id);
-            m_world.get<RemoteComponent>(entity).CachedRefId = 0;
+            if (cClaimCurrent())
+                ReleasePendingSpawnClaim(m_world, entity, cCachedRefId, true);
             continue;
         }
+
         const bool cUseDragonGrid = pCachedActor &&
             ActorNativeGuard::UseExtendedDragonGrid(pCachedActor->IsDragon(), pCachedActor->actorState.GetFlyState());
         const bool cInExteriorGrid = cExterior && GridCellCoords::IsCellInGridCell(characterCoords, playerCoords, cUseDragonGrid);
@@ -3137,86 +3445,65 @@ void CharacterService::RunSpawnUpdates() const noexcept
                   cExterior, pWorldSpace ? pWorldSpace->formID : 0u, cPlayerCellId,
                   cKnownWorldSpaceId, pSpawnCell != nullptr, cResolvedSpawnCellWsId,
                   cSpawnCellId, cInExteriorGrid);
-        if (cInLoadedArea)
+        if (!cInLoadedArea || !cClaimCurrent())
+            continue;
+
+        if (!pCachedActor)
         {
-            uint32_t actorFormId = pCachedActor ? pCachedActor->formID : 0;
-            if (!pCachedActor)
+            constexpr uint8_t kMaxDeferredCreateAttempts = 5;
+            if (m_world.get<WaitingFor3D>(entity).FailedCreateAttempts >= kMaxDeferredCreateAttempts)
+                continue;
+
+            const bool cCreated = CreateCharacterForEntity(entity) != nullptr;
+            if (cPendingCurrent())
             {
-                constexpr uint8_t kMaxDeferredCreateAttempts = 5;
-                if (pWaiting->FailedCreateAttempts >= kMaxDeferredCreateAttempts)
-                    continue;
-
-                const uint32_t cDeferredServerId = pRemoteComp->Id;
-                Actor* pCreated = CreateCharacterForEntity(entity);
-                if (!pCreated)
-                {
-                    if (auto* pPostWaiting = m_world.try_get<WaitingFor3D>(entity))
-                    {
-                        if (++pPostWaiting->FailedCreateAttempts == kMaxDeferredCreateAttempts)
-                            spdlog::warn(
-                                "Deferred creation of remote actor with server id {:X} failed {} times; it stays hidden until the "
-                                "server sends a new spawn for it",
-                                cDeferredServerId, kMaxDeferredCreateAttempts);
-                    }
-                    continue;
-                }
-
-                if (auto* pPostWaiting = m_world.try_get<WaitingFor3D>(entity))
-                    pPostWaiting->FailedCreateAttempts = 0;
-
-                actorFormId = pCreated->formID;
-                if (!m_world.valid(entity))
-                    continue;
-                if (auto* pPostRemote = m_world.try_get<RemoteComponent>(entity))
-                    pPostRemote->CachedRefId = actorFormId;
-
-                // Creation already positioned the new reference.
-                continue;
+                auto& waiting = m_world.get<WaitingFor3D>(entity);
+                if (cCreated)
+                    waiting.FailedCreateAttempts = 0;
+                else if (++waiting.FailedCreateAttempts == kMaxDeferredCreateAttempts)
+                    spdlog::warn(
+                        "Deferred creation of remote actor with server id {:X} failed {} times; it stays hidden until the "
+                        "server sends a new spawn for it",
+                        cServerId, kMaxDeferredCreateAttempts);
             }
+            continue;
+        }
 
-            Actor* pActor = Cast<Actor>(TESForm::GetById(actorFormId));
-            PlayerCharacter* pCurPlayer = PlayerCharacter::Get();
-            TESObjectCELL* pTargetCell = pCurPlayer ? pCurPlayer->parentCell : nullptr;
-            if (!pActor || !pTargetCell || !pTargetCell->loadedCellData)
-                continue;
-            GamePtr<Actor> cachedRef(pActor);
-            const uint32_t cPendingServerId = pRemoteComp->Id;
-            // EVB-REV-BUG05-01 F1-R2-1: a cached temporary actor lost by MoveTo must not stay cached under a reused id.
-            const auto cReleaseIfLost = [&]() noexcept -> bool {
-                if (Cast<Actor>(TESForm::GetById(actorFormId)) == *cachedRef)
-                    return false;
-                if (m_world.valid(entity))
-                {
-                    if (auto* pRemote = m_world.try_get<RemoteComponent>(entity);
-                        pRemote && ActorNativeGuard::ShouldReleaseLostSpawnCache(pRemote->CachedRefId, actorFormId))
-                        pRemote->CachedRefId = 0;
-                }
+        PlayerCharacter* pCurPlayer = PlayerCharacter::Get();
+        TESObjectCELL* pTargetCell = pCurPlayer ? pCurPlayer->parentCell : nullptr;
+        if (!pTargetCell || !pTargetCell->loadedCellData || !cClaimCurrent())
+            continue;
+
+        const uint64_t cPositionSnapshot = m_world.get<WaitingFor3D>(entity).SnapshotVersion;
+        const auto* pPostInterp = m_world.try_get<InterpolationComponent>(entity);
+        const glm::vec3 cFinalPos = pPostInterp ? pPostInterp->Position : cTargetPos;
+        const glm::vec3 cDelta = cFinalPos - pCachedActor->position;
+        const float cDistSq = cDelta.x * cDelta.x + cDelta.y * cDelta.y + cDelta.z * cDelta.z;
+        const bool cSkipMove = ActorNativeGuard::ShouldSkipRedundantSameCellMoveTo(
+            pCachedActor->parentCell == pTargetCell, pCachedActor->GetNiNode() != nullptr,
+            pCachedActor->actorState.GetSitSleepState(), cDistSq);
+
+        // Match the creation proof again after the native queries and before touching the reference.
+        if ((cTemporary && !HasCachedTemporarySpawn(m_world, entity, cCachedRefId, pCachedActor)) ||
+            !cClaimCurrent() || IsFormBoundByOtherEntity(m_world, entt::null, cCachedRefId) ||
+            Cast<Actor>(TESForm::GetById(cCachedRefId)) != pCachedActor ||
+            m_world.get<WaitingFor3D>(entity).SnapshotVersion != cPositionSnapshot ||
+            pCurPlayer->parentCell != pTargetCell || !pTargetCell->loadedCellData)
+            continue;
+
+        if (cTemporary && ConsumeLostSpawnFault(cServerId, cCachedRefId))
+        {
+            ReleasePendingSpawnClaim(m_world, entity, cCachedRefId);
+            DeleteUnboundCreatedSpawn(m_world, cCachedRefId, pCachedActor);
+        }
+        else if (!cSkipMove)
+        {
+            pCachedActor->MoveTo(pTargetCell, cFinalPos);
+            if (Cast<Actor>(TESForm::GetById(cCachedRefId)) != pCachedActor && cClaimCurrent())
+            {
+                ReleasePendingSpawnClaim(m_world, entity, cCachedRefId, true);
                 spdlog::warn("Pending remote server id {:X} lost its cached actor {:X} during MoveTo; it will be recreated",
-                             cPendingServerId, actorFormId);
-                return true;
-            };
-            if (ActorNativeGuard::IsTemporaryReferenceId(actorFormId) && ConsumeLostSpawnFault())
-            {
-                CharacterService::DeleteTempActor(actorFormId);
-                if (m_world.valid(entity))
-                {
-                    if (auto* pRemote = m_world.try_get<RemoteComponent>(entity);
-                        pRemote && ActorNativeGuard::ShouldReleaseLostSpawnCache(pRemote->CachedRefId, actorFormId))
-                        pRemote->CachedRefId = 0;
-                }
-                continue;
-            }
-
-            const auto* pPostInterp = m_world.try_get<InterpolationComponent>(entity);
-            const glm::vec3 cFinalPos = pPostInterp ? pPostInterp->Position : cTargetPos;
-            const glm::vec3 cDelta = cFinalPos - pActor->position;
-            const float cDistSq = cDelta.x * cDelta.x + cDelta.y * cDelta.y + cDelta.z * cDelta.z;
-            if (!ActorNativeGuard::ShouldSkipRedundantSameCellMoveTo(
-                    pActor->parentCell == pTargetCell, pActor->GetNiNode() != nullptr,
-                    pActor->actorState.GetSitSleepState(), cDistSq))
-            {
-                pActor->MoveTo(pTargetCell, cFinalPos);
-                cReleaseIfLost();
+                             cServerId, cCachedRefId);
             }
         }
     }

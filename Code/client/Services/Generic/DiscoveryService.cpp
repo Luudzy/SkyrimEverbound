@@ -4,6 +4,8 @@
 #include <Games/TES.h>
 
 #include <Games/References.h>
+#include <Games/ActorExtension.h>
+#include <ActorNativeGuard.h>
 
 #include <Forms/TESObjectCELL.h>
 #include <Forms/TESWorldSpace.h>
@@ -208,21 +210,45 @@ void DiscoveryService::DetectGridCellChange(TESWorldSpace* aWorldSpace, bool aNe
 
 void DiscoveryService::VisitForms() noexcept
 {
-    static Set<uint32_t> s_previousForms;
-    s_previousForms = m_forms;
+    m_previousForms.clear();
+    m_previousForms.insert(m_forms.begin(), m_forms.end());
+    Vector<ActorRemovedEvent> replacedForms;
 
-    const auto visitor = [this](TESObjectREFR* apReference)
+    const auto visitor = [&](TESObjectREFR* apReference)
     {
-        const auto formId = apReference->formID;
-
-        if (!m_forms.count(formId))
+        const uint32_t cFormId = apReference->formID;
+        uint64_t instanceId = 0;
+        if (ActorNativeGuard::IsTemporaryReferenceId(cFormId))
         {
-            m_forms.insert(formId);
+            auto* pActor = Cast<Actor>(apReference);
+            const auto* pExtension = pActor ? pActor->GetExtension() : nullptr;
+            if (!pExtension)
+                return;
+            instanceId = pExtension->GetInstanceId();
 
-            m_dispatcher.enqueue(ActorAddedEvent(formId));
+            const auto tracked = m_forms.find(cFormId);
+            if (tracked == m_forms.end() || tracked->second != instanceId)
+            {
+                // An old high-process handle can still resolve after the form table changes owner.
+                auto* pCurrentActor = Cast<Actor>(TESForm::GetById(cFormId));
+                const auto* pCurrentExtension = pCurrentActor ? pCurrentActor->GetExtension() : nullptr;
+                if (!pCurrentExtension ||
+                    !ActorNativeGuard::IsSameNativeInstance(instanceId, pCurrentExtension->GetInstanceId()))
+                    return;
+            }
         }
-        else
-            s_previousForms.erase(formId);
+
+        auto [it, inserted] = m_forms.try_emplace(cFormId, instanceId);
+        if (inserted || it->second != instanceId)
+        {
+            if (!inserted)
+            {
+                replacedForms.emplace_back(cFormId, it->second);
+                it.value() = instanceId;
+            }
+            m_dispatcher.enqueue(ActorAddedEvent(cFormId, instanceId));
+        }
+        m_previousForms.erase(cFormId);
     };
 
     ProcessLists* const pProcessLists = ProcessLists::Get();
@@ -242,10 +268,14 @@ void DiscoveryService::VisitForms() noexcept
     }
 
     // Not in actor holder
-    visitor(PlayerCharacter::Get());
+    if (auto* pPlayer = PlayerCharacter::Get())
+        visitor(pPlayer);
+
+    for (const auto& replaced : replacedForms)
+        m_dispatcher.trigger(ActorRemovedEvent(replaced));
 
     // We dispatch removal events first to prevent needless reallocations
-    for (uint32_t formId : s_previousForms)
+    for (const auto& [formId, instanceId] : m_previousForms)
     {
         // A conform can remove both the 3D and the high-process handle. Keep the
         // existing discovery entry so rebuilding it does not cancel its assignment.
@@ -253,7 +283,9 @@ void DiscoveryService::VisitForms() noexcept
         if (auto* pActor = Cast<Actor>(TESForm::GetById(formId)); pActor && !pActor->IsDeleted())
         {
             using ReconciliationStage = ActorExtension::ReconciliationStage;
-            const auto cStage = pActor->GetExtension()->Reconciliation;
+            const auto* pExtension = pActor->GetExtension();
+            const auto cStage = pExtension && (instanceId == 0 || pExtension->GetInstanceId() == instanceId)
+                ? pExtension->Reconciliation : ReconciliationStage::None;
             const auto* pCell = pActor->GetParentCellEx();
             // Finish the disable/enable pair even if the cell starts unloading.
             // Once enabled, an unloaded cell is a real removal.
@@ -263,7 +295,7 @@ void DiscoveryService::VisitForms() noexcept
             }
         }
 
-        m_dispatcher.trigger(ActorRemovedEvent(formId));
+        m_dispatcher.trigger(ActorRemovedEvent(formId, instanceId));
         m_forms.erase(formId);
     }
 

@@ -2,6 +2,8 @@
 #include <catch2/catch.hpp>
 
 #include <ActorNativeGuard.h>
+#include <ActorBindings.h>
+#include "../client/Games/GamePtr.h"
 
 #include <array>
 #include <limits>
@@ -269,30 +271,37 @@ TEST_CASE("ActorNativeGuard never keeps or reuses a lost temporary spawn's form 
     // The entity already moved on to another actor: leave its binding alone.
     CHECK_FALSE(ShouldReleaseLostSpawnCache(0xFF000D00u, 0xFF000CF5u));
     CHECK_FALSE(ShouldReleaseLostSpawnCache(0u, 0u));
-    // A cached id is usable only while it resolves, no other entity binds or caches it, and a temporary id is still ours.
-    CHECK(IsCachedSpawnActorUsable(true, false, false, true, true));
-    CHECK(IsCachedSpawnActorUsable(true, false, false, false, false)); // static reference: remote flag not required
-    CHECK_FALSE(IsCachedSpawnActorUsable(true, true, false, true, true));
-    CHECK_FALSE(IsCachedSpawnActorUsable(false, false, false, true, true));
-    // F1-R2-1: an undiscovered engine actor reused the temporary id (resolves, unbound, but not created as remote).
-    CHECK_FALSE(IsCachedSpawnActorUsable(true, false, false, true, false));
-    // F1-R2-1: another pending remote spawn caches the same id.
-    CHECK_FALSE(IsCachedSpawnActorUsable(true, false, true, true, true));
     CHECK(IsTemporaryReferenceId(0xFF000CF5u));
     CHECK_FALSE(IsTemporaryReferenceId(0x0009B0DDu));
 }
 
-TEST_CASE("ActorNativeGuard binds a discovered temporary actor only to its single remote claimant (EVB-REV-BUG05-01 F1-R2-1)", "[actor.native]")
+TEST_CASE("Native spawn provenance survives rediscovery without reviving old operation tickets", "[actor.native][spawn.claim]")
 {
-    using namespace ActorNativeGuard;
-    CHECK(DecideCachedActorBinding(1, true, true) == CachedActorBinding::Bind);
-    // An engine NPC that reused a lost temporary id must be discovered as itself, never hijacked as the remote player.
-    CHECK(DecideCachedActorBinding(1, true, false) == CachedActorBinding::ReleaseAndDiscover);
-    CHECK(DecideCachedActorBinding(2, true, false) == CachedActorBinding::ReleaseAndDiscover);
-    // Two pending entities claim one of our actors: nobody can prove ownership, so each recreates its own.
-    CHECK(DecideCachedActorBinding(2, true, true) == CachedActorBinding::ReleaseAndDelete);
-    // Static references keep the pre-existing behaviour.
-    CHECK(DecideCachedActorBinding(1, false, false) == CachedActorBinding::Bind);
+    ActorBindings::Registry bindings;
+    constexpr uint32_t kServerId = 8;
+    constexpr uint32_t kFormId = 0xFF000CF5;
+    constexpr uint32_t kEpoch = 4;
+    const CachedSpawnReference cCreated{21, kServerId, bindings.Session()};
+    CHECK(cCreated.IsCurrent(kServerId, bindings.Session()));
+    CHECK_FALSE(cCreated.IsCurrent(kServerId + 1, bindings.Session()));
+    CHECK_FALSE((CachedSpawnReference{0, kServerId, bindings.Session()}.IsCurrent(kServerId, bindings.Session())));
+
+    bindings.Bind(kServerId, kFormId, kEpoch);
+    const auto cMaterialized = bindings.Capture(kServerId);
+    REQUIRE(cMaterialized);
+    REQUIRE(bindings.ChangeEpoch(kServerId, kEpoch + 1));
+    CHECK(bindings.Validate(*cMaterialized, ActorBindings::Operation::MoveTo) == ActorBindings::Verdict::StaleEpoch);
+
+    bindings.Invalidate(kServerId);
+    CHECK(bindings.GenerationFor(kServerId) == 0);
+    constexpr std::array<uint32_t, 1> cPending{1};
+    const auto cMatches = [&](const uint32_t) { return cCreated.InstanceId == 21 && cCreated.IsCurrent(kServerId, bindings.Session()); };
+    CHECK(FindPendingSpawnOwner(0u, cPending, cMatches, [] { return false; }) == 1u);
+    bindings.Bind(kServerId, kFormId, kEpoch + 1);
+    CHECK(bindings.Validate(*cMaterialized, ActorBindings::Operation::MoveTo) == ActorBindings::Verdict::StaleBinding);
+
+    bindings.Reconnect();
+    CHECK(FindPendingSpawnOwner(0u, cPending, cMatches, [] { return false; }) == 0u);
 }
 
 TEST_CASE("ActorNativeGuard lets a new spawn refresh a stuck pending remote actor (EVB-REV-BUG05-01 F2)", "[actor.native]")
@@ -309,43 +318,77 @@ TEST_CASE("ActorNativeGuard lets a new spawn refresh a stuck pending remote acto
     CHECK_FALSE(ShouldRefreshPendingRemoteSpawn(true, false, false, true));
 }
 
-TEST_CASE("ActorNativeGuard resolves a temporary id shared by pending claims independently of order (EVB-REV-BUG05-01 F1-R3-1)", "[actor.native]")
+TEST_CASE("A materialized actor takes precedence over every pending spawn claim", "[actor.native][spawn.claim]")
 {
-    using namespace ActorNativeGuard;
-    struct Claim
-    {
-        uint32_t CachedRefId;
+    constexpr uint32_t kNoOwner = 0;
+    constexpr std::array<uint32_t, 2> cOrder{1, 2};
+    constexpr std::array<uint32_t, 2> cReversed{2, 1};
+    uint32_t resolutions = 0;
+    const auto cResolve = [&](const uint32_t) {
+        ++resolutions;
+        return true;
     };
-    const auto cCachedOf = [](Claim& aClaim) -> uint32_t& { return aClaim.CachedRefId; };
-    constexpr uint32_t kShared = 0xFF000CF5u;
 
-    // Both processing orders of RunSpawnUpdates: P1 lost X, our own Actor::Create reused X for P2, both cache it.
-    for (const bool cReversed : {false, true})
-    {
-        std::array<Claim, 3> claims{Claim{kShared}, Claim{kShared}, Claim{0xFF000D00u}};
-        const std::array<size_t, 2> cOrder = cReversed ? std::array<size_t, 2>{1, 0} : std::array<size_t, 2>{0, 1};
-        uint32_t deletions = 0;
-        for (const size_t cSelf : cOrder)
-        {
-            if (claims[cSelf].CachedRefId != kShared)
-                continue;
-            const auto cDecision = ResolveCachedClaims(claims, cCachedOf, kShared, true, true);
-            deletions += cDecision == CachedActorBinding::ReleaseAndDelete ? 1u : 0u;
-        }
-        // Nobody keeps the shared actor, it is deleted exactly once, and the unrelated claim is untouched.
-        CHECK(claims[0].CachedRefId == 0u);
-        CHECK(claims[1].CachedRefId == 0u);
-        CHECK(claims[2].CachedRefId == 0xFF000D00u);
-        CHECK(deletions == 1u);
-    }
+    CHECK(FindPendingSpawnOwner(kNoOwner, std::array<uint32_t, 0>{}, cResolve, [] { return true; }) == kNoOwner);
+    CHECK(FindPendingSpawnOwner(kNoOwner, std::array<uint32_t, 1>{1}, cResolve, [] { return true; }) == kNoOwner);
+    CHECK(FindPendingSpawnOwner(kNoOwner, cOrder, cResolve, [] { return true; }) == kNoOwner);
+    CHECK(FindPendingSpawnOwner(kNoOwner, cReversed, cResolve, [] { return true; }) == kNoOwner);
+    CHECK(resolutions == 0);
 
-    // A single remote claimant keeps its actor; an engine reuse of the id is released for every claimant.
-    std::array<Claim, 2> single{Claim{kShared}, Claim{0u}};
-    CHECK(ResolveCachedClaims(single, cCachedOf, kShared, true, true) == CachedActorBinding::Bind);
-    CHECK(single[0].CachedRefId == kShared);
-    CHECK(ResolveCachedClaims(single, cCachedOf, kShared, true, false) == CachedActorBinding::ReleaseAndDiscover);
-    CHECK(single[0].CachedRefId == 0u);
-    CHECK(ReleaseCachedClaims(single, cCachedOf, 0u) == 0u);
+    bool materialized = false;
+    const auto cMaterializeDuringResolve = [&](const uint32_t aEntity) {
+        if (aEntity != 1)
+            return false;
+        materialized = true;
+        return true;
+    };
+    CHECK(FindPendingSpawnOwner(kNoOwner, cOrder, cMaterializeDuringResolve, [&] { return materialized; }) == kNoOwner);
+}
+
+TEST_CASE("A discovered temporary keeps provenance across adoption and replacement of the remote role", "[actor.native][spawn.claim]")
+{
+    constexpr uint32_t kTemp = 0xFF000CF5;
+    constexpr uint32_t kServerId = 8;
+    constexpr uint32_t kSession = 2;
+    const auto cAdopted = PreserveTemporarySpawnReference(kTemp, kServerId, kSession, 21, {});
+    REQUIRE(cAdopted.IsCurrent(kServerId, kSession));
+    CHECK(cAdopted.InstanceId == 21);
+
+    const auto cNewRemoteOwner = PreserveTemporarySpawnReference(kTemp, kServerId, kSession, 21, cAdopted);
+    CHECK(cNewRemoteOwner == cAdopted);
+    const auto cReturnedFromLocalOwnership = PreserveTemporarySpawnReference(kTemp, kServerId, kSession, 21, {});
+    CHECK(cReturnedFromLocalOwnership == cAdopted);
+    CHECK_FALSE(PreserveTemporarySpawnReference(kTemp, kServerId, kSession + 1, 0, cAdopted).IsCurrent(kServerId, kSession + 1));
+    CHECK_FALSE(PreserveTemporarySpawnReference(0x0009B0DD, kServerId, kSession, 21, cAdopted).IsCurrent(kServerId, kSession));
+}
+
+TEST_CASE("Only the original live creation can keep a recycled temporary FormID", "[actor.native][spawn.claim]")
+{
+    constexpr uint32_t kNoOwner = 0;
+    constexpr uint32_t kRecycledForm = 0xFF000CF5;
+    constexpr std::array<uint32_t, 2> cOrder{1, 2};
+    constexpr std::array<uint32_t, 2> cReversed{2, 1};
+    constexpr std::array<CachedSpawnReference, 3> cProofs{{{}, {17, 8, 2}, {21, 9, 2}}};
+    const auto cHasOwner = [] { return false; };
+    // The original actor disappeared before either pending claimant looked up the FormID.
+    uint64_t liveInstanceId = 23;
+    bool liveRemote = true;
+    const auto cProvesCreation = [&](const uint32_t aEntity) {
+        const auto& proof = cProofs[aEntity];
+        return IsTemporaryReferenceId(kRecycledForm) && liveRemote && proof.InstanceId == liveInstanceId &&
+               proof.IsCurrent(7 + aEntity, 2);
+    };
+
+    CHECK(FindPendingSpawnOwner(kNoOwner, std::array<uint32_t, 0>{}, cProvesCreation, cHasOwner) == kNoOwner);
+    CHECK(FindPendingSpawnOwner(kNoOwner, cOrder, cProvesCreation, cHasOwner) == kNoOwner);
+    CHECK(FindPendingSpawnOwner(kNoOwner, cReversed, cProvesCreation, cHasOwner) == kNoOwner);
+    liveInstanceId = 21;
+    CHECK(FindPendingSpawnOwner(kNoOwner, std::array<uint32_t, 1>{2}, cProvesCreation, cHasOwner) == 2);
+    CHECK(FindPendingSpawnOwner(kNoOwner, cOrder, cProvesCreation, cHasOwner) == 2);
+    CHECK(FindPendingSpawnOwner(kNoOwner, cReversed, cProvesCreation, cHasOwner) == 2);
+    CHECK(FindPendingSpawnOwner(kNoOwner, cOrder, [](const uint32_t) { return true; }, cHasOwner) == kNoOwner);
+    liveRemote = false;
+    CHECK(FindPendingSpawnOwner(kNoOwner, cOrder, cProvesCreation, cHasOwner) == kNoOwner);
 }
 
 TEST_CASE("ActorNativeGuard restores weapon drawn state on refused forced action and gates remote corpse kill readiness", "[actor.native]")
@@ -490,4 +533,54 @@ TEST_CASE("ActorNativeGuard gates LoadCell deferred form init and foreign worlds
     CHECK_FALSE(ShouldRetryPendingOwnershipDecline(true, true, 3u, 3u));
     CHECK_FALSE(ShouldRetryPendingOwnershipDecline(true, false, 4u, 3u));
     CHECK_FALSE(ShouldRetryPendingOwnershipDecline(true, true, 4u, 3u));
+}
+
+TEST_CASE("Temporary references require the exact actor instance even after numeric identity reuse", "[actor.native][spawn.claim]")
+{
+    constexpr uint64_t cFirst = 21;
+    constexpr uint64_t cAfterHandleWrap = (uint64_t{1} << 32) + cFirst;
+    CHECK(IsSameNativeInstance(cFirst, cFirst));
+    CHECK_FALSE(IsSameNativeInstance(cFirst, cAfterHandleWrap));
+    CHECK_FALSE(IsSameNativeInstance(0, 0));
+    CHECK_FALSE(IsSameNativeInstance(cFirst, 0));
+
+    const auto countChanges = [](uint64_t aTracked, const std::array<uint64_t, 2>& acVisitors, uint64_t aCanonical) {
+        unsigned int changes = 0;
+        for (const uint64_t observed : acVisitors)
+        {
+            if (aTracked != observed && IsSameNativeInstance(observed, aCanonical))
+            {
+                aTracked = observed;
+                ++changes;
+            }
+        }
+        CHECK(aTracked == aCanonical);
+        return changes;
+    };
+    CHECK(countChanges(cFirst, {cFirst, cAfterHandleWrap}, cAfterHandleWrap) == 1);
+    CHECK(countChanges(cFirst, {cAfterHandleWrap, cFirst}, cAfterHandleWrap) == 1);
+    CHECK(countChanges(cAfterHandleWrap, {cFirst, cAfterHandleWrap}, cAfterHandleWrap) == 0);
+}
+
+TEST_CASE("Moving a GamePtr transfers its native reference once", "[actor.native][spawn.claim]")
+{
+    struct TestActor
+    {
+        struct RefCount
+        {
+            int Count{};
+            void IncRef() noexcept { ++Count; }
+            void DecRefHandle() noexcept { --Count; }
+        } handleRefObject;
+    } actor;
+
+    {
+        GamePtr<TestActor> from(&actor);
+        REQUIRE(actor.handleRefObject.Count == 1);
+        GamePtr<TestActor> to(std::move(from));
+        CHECK(*from == nullptr);
+        CHECK(*to == &actor);
+        CHECK(actor.handleRefObject.Count == 1);
+    }
+    CHECK(actor.handleRefObject.Count == 0);
 }

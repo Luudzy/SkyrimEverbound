@@ -7,4 +7,5 @@
 struct FormIdComponent
 {
     uint32_t Id;
+    uint64_t NativeInstanceId{};
 };

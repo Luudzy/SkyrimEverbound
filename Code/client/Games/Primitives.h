@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Games/Memory.h>
+#include <Games/GamePtr.h>
 
 template <class T> struct GameArray
 {
@@ -286,80 +287,6 @@ struct NiPoint2 : glm::vec2
 static_assert(sizeof(NiPoint2) == 8);
 static_assert(offsetof(NiPoint2, x) == 0);
 static_assert(offsetof(NiPoint2, y) == 4);
-
-template <class T> struct GamePtr
-{
-    GamePtr()
-        : m_pPointer(nullptr)
-    {
-    }
-
-    GamePtr(T* apPointer)
-        : m_pPointer(apPointer)
-    {
-        if (m_pPointer)
-            m_pPointer->handleRefObject.IncRef();
-    }
-
-    GamePtr(const GamePtr<T>& acRhs)
-        : m_pPointer(acRhs.m_pPointer)
-    {
-        if (m_pPointer)
-            m_pPointer->handleRefObject.IncRef();
-    }
-
-    GamePtr(GamePtr<T>&& aRhs) { std::swap(m_pPointer, aRhs.m_pPointer); }
-
-    GamePtr& operator=(const GamePtr<T>& acRhs)
-    {
-        Release();
-
-        m_pPointer = acRhs.m_pPointer;
-
-        if (m_pPointer)
-            m_pPointer->handleRefObject.IncRef();
-
-        return *this;
-    }
-
-    GamePtr& operator=(T* apPointer)
-    {
-        Release();
-
-        m_pPointer = apPointer;
-
-        if (m_pPointer)
-            m_pPointer->handleRefObject.IncRef();
-
-        return *this;
-    }
-
-    GamePtr& operator=(GamePtr<T>&& aRhs)
-    {
-        std::swap(m_pPointer, aRhs.m_pPointer);
-
-        return *this;
-    }
-
-    T* operator->() { return m_pPointer; }
-
-    T* operator*() { return m_pPointer; }
-
-    operator T*() { return m_pPointer; }
-
-    ~GamePtr() { Release(); }
-
-    void Release()
-    {
-        if (m_pPointer)
-            m_pPointer->handleRefObject.DecRefHandle();
-
-        m_pPointer = nullptr;
-    }
-
-private:
-    T* m_pPointer;
-};
 
 enum ETiltedFlags : uint8_t
 {

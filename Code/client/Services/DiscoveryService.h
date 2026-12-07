@@ -86,7 +86,8 @@ private:
     entt::dispatcher& m_dispatcher;
 
     //! @brief Cached actor forms detected in the previous frame.
-    Set<uint32_t> m_forms;
+    Map<uint32_t, uint64_t> m_forms;
+    Map<uint32_t, uint64_t> m_previousForms;
     /**
      * The center grid coordinates are the coordinates of the cell in the cell grid
      * where the cells around it in a 5 by 5 grid (by default) are loaded.

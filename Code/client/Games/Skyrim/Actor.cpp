@@ -233,6 +233,7 @@ GamePtr<Actor> Actor::Create(TESNPC* apBaseForm) noexcept
     auto pActor = New();
     // Prevent saving
     pActor->SetSkipSaveFlag(true);
+    pActor->GetExtension()->MarkCreatedReplica();
     pActor->GetExtension()->SetRemote(true);
 
     auto pCell = pPlayer->parentCell;

@@ -3,10 +3,18 @@
 #include <Games/ActorExtension.h>
 #include <LatestActionCache.h>
 
+#include <atomic>
+
 namespace
 {
 ActorRuntime::LatestActionCache s_latestActions;
+constinit std::atomic<uint64_t> s_nextInstanceId{1};
 } // namespace
+
+ActorExtension::ActorExtension() noexcept
+    : m_instanceId(s_nextInstanceId.fetch_add(1, std::memory_order_relaxed))
+{
+}
 
 bool ActorExtension::IsRemote() const noexcept
 {

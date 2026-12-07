@@ -55,8 +55,6 @@ struct CharacterService
 
     TP_NOCOPYMOVE(CharacterService);
 
-    static void DeleteTempActor(const uint32_t aFormId) noexcept;
-
     bool RequestOwnership(uint32_t aFormId, uint32_t aServerId, entt::entity aEntity) const noexcept;
 
     void OnActorAdded(const ActorAddedEvent& acEvent) noexcept;
@@ -93,12 +91,13 @@ private:
     [[nodiscard]] bool MoveActor(const Actor* apActor, const GameId& acWorldSpaceId, const GameId& acCellId, const Vector3_NetQuantize& acPosition) const noexcept;
 
     void RequestServerAssignment(entt::entity aEntity) const noexcept;
-    void CancelServerAssignment(entt::entity aEntity, uint32_t aFormId) const noexcept;
+    [[nodiscard]] bool CancelServerAssignment(entt::entity aEntity, uint32_t aFormId) const noexcept;
     void DeleteRemoteEntityComponents(entt::entity aEntity) const noexcept;
+    [[nodiscard]] bool RetireRemoteActor(entt::entity aEntity, bool aDisconnecting) const noexcept;
     void DeclineOwnership(uint32_t aServerId, uint32_t aOwnershipEpoch) const noexcept;
     void ReconcileActorData(entt::entity aEntity, Actor* apActor, uint32_t aOwnershipEpoch, const ActorData& acActorData, bool aApplyInventory, bool aIsLocalOwner) noexcept;
 
-    void InitializeRemoteSpawn(entt::entity aEntity, const CharacterSpawnRequest& acMessage, uint32_t aCachedFormId) const noexcept;
+    void InitializeRemoteSpawn(entt::entity aEntity, const CharacterSpawnRequest& acMessage, uint32_t aCachedFormId, uint64_t aCreatedInstanceId = 0) const noexcept;
     Actor* CreateCharacterForEntity(entt::entity aEntity) const noexcept;
     ActorData BuildActorData(Actor* apActor) const noexcept;
     void ApplyLeveledNpcPick(Actor* apActor, const GameId& acPickId) const noexcept;

@@ -470,81 +470,60 @@ inline constexpr int64_t kLethalHitCreditMs = 5000;
     return (aFormId & 0xFF000000u) == 0xFF000000u;
 }
 
-/**
- * @brief EVB-REV-BUG05-01 F1 / F1-R2-1: a pending entity may reuse its cached actor only while the form id resolves, no
- * other entity binds or caches it, and, for a temporary id, the actor is still one we created as remote (Actor::Create
- * marks it remote; an engine actor that reused the id starts with a cleared extension). Otherwise the id belongs to
- * someone else and must not be moved or bound.
- */
-[[nodiscard]] inline constexpr bool IsCachedSpawnActorUsable(
-    const bool aResolves, const bool aBoundByOtherEntity, const bool aCachedByOtherEntity, const bool aIsTemporaryId,
-    const bool aIsRemote) noexcept
+[[nodiscard]] constexpr bool IsSameNativeInstance(const uint64_t aExpected, const uint64_t aObserved) noexcept
 {
-    return aResolves && !aBoundByOtherEntity && !aCachedByOtherEntity && (!aIsTemporaryId || aIsRemote);
+    return aExpected != 0 && aExpected == aObserved;
 }
 
-enum class CachedActorBinding : uint8_t
+struct CachedSpawnReference
 {
-    Bind,               // exactly one pending entity claims the actor and it is ours
-    ReleaseAndDiscover, // a temporary id reused by an actor we did not create: drop the claims, treat it as new
-    ReleaseAndDelete,   // several pending entities claim one of our temporary actors: none can prove ownership
+    uint64_t InstanceId{};
+    uint32_t ServerId{};
+    uint32_t Session{};
+
+    // Native reference provenance survives an ordinary detach or ownership transfer of the same entity.
+    [[nodiscard]] constexpr bool IsCurrent(const uint32_t aServerId, const uint32_t aSession) const noexcept
+    {
+        return InstanceId != 0 && ServerId == aServerId && Session == aSession;
+    }
+
+    bool operator==(const CachedSpawnReference&) const = default;
 };
 
-/**
- * @brief EVB-REV-BUG05-01 F1-R2-1: OnActorAdded binds a discovered actor to the pending entity whose CachedRefId matches.
- * For a temporary id that match is only trusted when a single entity claims it and the actor is remote. Ambiguous claims
- * on our own actor delete it so every claimant recreates its own; a non-remote actor is a foreign reuse. Non-temporary
- * (static) references keep the pre-existing behaviour.
- */
-[[nodiscard]] inline constexpr CachedActorBinding DecideCachedActorBinding(
-    const uint32_t aClaimants, const bool aIsTemporaryId, const bool aIsRemote) noexcept
+[[nodiscard]] inline constexpr CachedSpawnReference PreserveTemporarySpawnReference(
+    const uint32_t aFormId, const uint32_t aServerId, const uint32_t aSession,
+    const uint64_t aDiscoveredInstanceId, const CachedSpawnReference& acPrior) noexcept
 {
-    if (!aIsTemporaryId)
-        return CachedActorBinding::Bind;
-    if (!aIsRemote)
-        return CachedActorBinding::ReleaseAndDiscover;
-    return aClaimants <= 1u ? CachedActorBinding::Bind : CachedActorBinding::ReleaseAndDelete;
+    if (!IsTemporaryReferenceId(aFormId))
+        return {};
+    if (acPrior.IsCurrent(aServerId, aSession))
+        return acPrior;
+    return aDiscoveredInstanceId != 0u ? CachedSpawnReference{aDiscoveredInstanceId, aServerId, aSession} : CachedSpawnReference{};
 }
 
 /**
- * @brief EVB-REV-BUG05-01 F1-R3-1: clears aFormId from every claim in aClaims. aCachedRefOf(claim) returns a reference to
- * that claim's cached form id. Returns the number of claims released.
+ * Find the unique pending claim that can prove it created the live temporary actor. A materialized binding
+ * always takes precedence, including one observed after checking instance identity. Callers release conflicting claims
+ * and leave an ambiguous actor alone.
  */
-template <class Range, class Projection>
-uint32_t ReleaseCachedClaims(Range&& aClaims, Projection&& aCachedRefOf, const uint32_t aFormId) noexcept
+template <class Entity, class Range, class HasIdentity, class HasMaterializedOwner>
+[[nodiscard]] Entity FindPendingSpawnOwner(
+    const Entity aNoEntity, const Range& acClaims, HasIdentity&& aHasIdentity, HasMaterializedOwner&& aHasMaterializedOwner) noexcept
 {
-    uint32_t released = 0;
-    if (aFormId == 0u)
-        return released;
-    for (auto&& claim : aClaims)
+    if (aHasMaterializedOwner())
+        return aNoEntity;
+
+    Entity owner = aNoEntity;
+    for (const auto entity : acClaims)
     {
-        uint32_t& cachedRefId = aCachedRefOf(claim);
-        if (cachedRefId == aFormId)
-        {
-            cachedRefId = 0u;
-            ++released;
-        }
+        if (!aHasIdentity(entity))
+            continue;
+        if (owner != aNoEntity)
+            return aNoEntity;
+        owner = entity;
     }
-    return released;
-}
 
-/**
- * @brief EVB-REV-BUG05-01 F1-R3-1: one order-independent decision for a cached actor id shared by pending claims. Counts
- * every claim on aFormId, applies DecideCachedActorBinding and, unless it binds, releases the id from all claimants at
- * once, so the outcome never depends on which claimant is processed first. The caller deletes the actor on
- * ReleaseAndDelete.
- */
-template <class Range, class Projection>
-CachedActorBinding ResolveCachedClaims(
-    Range&& aClaims, Projection&& aCachedRefOf, const uint32_t aFormId, const bool aIsTemporaryId, const bool aIsRemote) noexcept
-{
-    uint32_t claimants = 0;
-    for (auto&& claim : aClaims)
-        claimants += aCachedRefOf(claim) == aFormId ? 1u : 0u;
-    const auto cDecision = DecideCachedActorBinding(claimants, aIsTemporaryId, aIsRemote);
-    if (cDecision != CachedActorBinding::Bind)
-        ReleaseCachedClaims(aClaims, aCachedRefOf, aFormId);
-    return cDecision;
+    return owner != aNoEntity && aHasMaterializedOwner() ? aNoEntity : owner;
 }
 
 /**

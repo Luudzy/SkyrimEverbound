@@ -12,6 +12,7 @@ struct ActorExtension
     {
         kRemote = 1 << 0,
         kPlayer = 1 << 1,
+        kCreatedReplica = 1 << 2,
     };
 
     enum class ReconciliationStage
@@ -20,6 +21,12 @@ struct ActorExtension
         WaitingForDisable,
         WaitingFor3D
     };
+
+    ActorExtension() noexcept;
+    [[nodiscard]] uint64_t GetInstanceId() const noexcept { return m_instanceId; }
+
+    [[nodiscard]] bool WasCreatedAsReplica() const noexcept { return (onlineFlags & kCreatedReplica) != 0; }
+    void MarkCreatedReplica() noexcept { onlineFlags |= kCreatedReplica; }
 
     bool IsRemote() const noexcept;
     bool IsLocal() const noexcept;
@@ -37,6 +44,7 @@ struct ActorExtension
     ReconciliationStage Reconciliation{ReconciliationStage::None};
 
 private:
+    const uint64_t m_instanceId;
     uint32_t onlineFlags{0};
 };
 

@@ -4,6 +4,7 @@
 #error Include Components.h instead
 #endif
 
+#include <ActorNativeGuard.h>
 #include <Structs/Inventory.h>
 #include <chrono>
 
@@ -11,9 +12,11 @@
 
 struct RemoteComponent
 {
-    RemoteComponent(uint32_t aId, uint32_t aRefId, uint32_t aOwnershipEpoch) noexcept
+    RemoteComponent(uint32_t aId, uint32_t aRefId, uint32_t aOwnershipEpoch,
+        ActorNativeGuard::CachedSpawnReference aCachedReference = {}) noexcept
         : Id(aId)
         , CachedRefId(aRefId)
+        , CachedReference(aCachedReference)
         , OwnershipEpoch(aOwnershipEpoch)
     {
     }
@@ -21,6 +24,7 @@ struct RemoteComponent
     uint32_t Id;
     InventoryBindingState InventoryBinding;
     uint32_t CachedRefId;
+    ActorNativeGuard::CachedSpawnReference CachedReference{};
     uint32_t OwnershipEpoch;
 
     // Zero means no equipment recovery is pending. A new ownership epoch supersedes this marker.

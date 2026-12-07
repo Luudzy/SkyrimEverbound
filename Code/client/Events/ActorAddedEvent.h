@@ -5,10 +5,12 @@
  */
 struct ActorAddedEvent
 {
-    explicit ActorAddedEvent(const uint32_t aFormId)
+    explicit ActorAddedEvent(const uint32_t aFormId, const uint64_t aNativeInstanceId = 0)
         : FormId(aFormId)
+        , NativeInstanceId(aNativeInstanceId)
     {
     }
 
     uint32_t FormId;
+    uint64_t NativeInstanceId;
 };

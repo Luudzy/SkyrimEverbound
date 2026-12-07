@@ -29,7 +29,8 @@ struct WaitingFor3D
     bool HasFactions;
     uint8_t FailedCreateAttempts{0};
     double CorpseReadyWaitMs{0.0};
-    uint64_t SnapshotVersion{++s_nextSnapshotVersion};
+    uint64_t SpawnGeneration{++s_nextSnapshotVersion};
+    uint64_t SnapshotVersion{SpawnGeneration};
 
     // Equipment changes of the current ownership epoch that arrived before the 3D was ready. SpawnRequest.InventoryContent
     // is applied wholesale (RemoveAllItems + re-add) when the 3D appears, so anything applied earlier would be wiped.
