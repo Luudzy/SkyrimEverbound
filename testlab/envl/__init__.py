@@ -1,1 +1,1 @@
-"""Everbound Native Validation Lab (ENVL) — diagnostic correlation, DevBench inspection, and scenario registry."""
+"""Offline utilities for Everbound native validation evidence."""
