@@ -81,6 +81,18 @@ bool TransportService::ConnectToServer(const std::string& acEndpoint, const std:
 
 bool TransportService::Send(const ClientMessage& acMessage, const TiltedPhoques::EPacketFlags aPacketFlags) const noexcept
 {
+    const SendOutcome result = SendWithOutcome(acMessage, aPacketFlags);
+    if (result == SendOutcome::ExceedsMessageCapacity || result == SendOutcome::AllocationFailed)
+    {
+        spdlog::error("Message with opcode {} could not be serialized within the {} byte send limit",
+                      static_cast<uint32_t>(acMessage.GetOpcode()), k_cbMaxSteamNetworkingSocketsMessageSizeSend);
+    }
+    return result == SendOutcome::Admitted;
+}
+
+TransportService::SendOutcome TransportService::SendWithOutcome(
+    const ClientMessage& acMessage, const TiltedPhoques::EPacketFlags aPacketFlags) const noexcept
+{
     static thread_local ScratchAllocator s_allocator(1 << 18);
 
     struct ScopedReset
@@ -89,27 +101,25 @@ bool TransportService::Send(const ClientMessage& acMessage, const TiltedPhoques:
     } allocatorGuard;
 
     if (!IsConnected())
-        return false;
+        return SendOutcome::Disconnected;
+
+    const auto send = [&](const auto& acBuffer) noexcept
+    {
+        TiltedPhoques::PacketView packet(reinterpret_cast<char*>(acBuffer.GetData()), static_cast<uint32_t>(acBuffer.Size()));
+        return Client::Send(&packet, aPacketFlags) ? SendOutcome::Admitted : SendOutcome::TransportRefused;
+    };
 
     {
         SendBuffer::PacketBuffer buffer(acMessage, s_allocator, 1 << 16);
         if (buffer.IsComplete())
-        {
-            TiltedPhoques::PacketView packet(reinterpret_cast<char*>(buffer.GetData()), static_cast<uint32_t>(buffer.Size()));
-            return Client::Send(&packet, aPacketFlags);
-        }
+            return send(buffer);
     }
 
     SendBuffer::PacketBuffer buffer(acMessage, *Allocator::GetDefault(), k_cbMaxSteamNetworkingSocketsMessageSizeSend);
     if (!buffer.IsComplete())
-    {
-        spdlog::error("Message with opcode {} could not be serialized within the {} byte send limit",
-                      static_cast<uint32_t>(acMessage.GetOpcode()), k_cbMaxSteamNetworkingSocketsMessageSizeSend);
-        return false;
-    }
+        return buffer.ExceededCapacity() ? SendOutcome::ExceedsMessageCapacity : SendOutcome::AllocationFailed;
 
-    TiltedPhoques::PacketView packet(reinterpret_cast<char*>(buffer.GetData()), static_cast<uint32_t>(buffer.Size()));
-    return Client::Send(&packet, aPacketFlags);
+    return send(buffer);
 }
 
 void TransportService::OnConsume(const void* apData, uint32_t aSize)

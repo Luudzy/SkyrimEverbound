@@ -8,6 +8,7 @@
 #include <Messages/ServerMessageFactory.h>
 #include <Messages/NotifyFactionsChanges.h>
 #include <Messages/RequestFactionsChanges.h>
+#include <Messages/RequestInventoryChanges.h>
 #include <TiltedCore/ScratchAllocator.hpp>
 #include <TiltedCore/ViewBuffer.hpp>
 #include <catch2/catch.hpp>
@@ -462,4 +463,48 @@ TEST_CASE("Full faction snapshot batches fit reliable transport and round-trip",
     REQUIRE(decodedNotification);
     REQUIRE(decodedNotification->GetOpcode() == kNotifyFactionsChanges);
     CHECK(*static_cast<const NotifyFactionsChanges*>(decodedNotification.get()) == notification);
+}
+
+TEST_CASE("Inventory send distinguishes a fixed wire limit from unavailable memory", "[encoding.send][encoding.inventory]")
+{
+    class UnavailableAllocator final : public TiltedPhoques::Allocator
+    {
+    public:
+        void* Allocate(size_t) noexcept override { return nullptr; }
+        void Free(void*) noexcept override {}
+        size_t Size(void*) noexcept override { return 0; }
+    };
+
+    constexpr size_t cTransportCapacity = 512 * 1024;
+    RequestInventoryChanges request{};
+    request.ServerId = 42;
+    request.OwnershipEpoch = 1;
+    request.OperationId = 7;
+    request.Item.BaseId = GameId{1, 2};
+    request.Item.Count = -1;
+
+    UnavailableAllocator unavailable;
+    const SendBuffer::PacketBuffer withoutMemory(request, unavailable, cTransportCapacity);
+    REQUIRE_FALSE(withoutMemory.IsComplete());
+    CHECK_FALSE(withoutMemory.ExceededCapacity());
+
+    auto& allocator = *TiltedPhoques::Allocator::GetDefault();
+    const SendBuffer::PacketBuffer ordinary(request, allocator, cTransportCapacity);
+    REQUIRE(ordinary.IsComplete());
+    CHECK_FALSE(ordinary.ExceededCapacity());
+
+    auto& effects = request.Item.EnchantData.Effects;
+    Inventory::EffectItem effect{};
+    effect.Area = 0xF1230000u;
+    effect.Duration = 0xF2340000u;
+    effect.EffectId = GameId{0xF3450000u, 0xF4560000u};
+    effects.resize(32768, effect);
+    const SendBuffer::PacketBuffer oversized(request, allocator, cTransportCapacity);
+    REQUIRE_FALSE(oversized.IsComplete());
+    CHECK(oversized.ExceededCapacity());
+
+    effects.clear();
+    const SendBuffer::PacketBuffer retry(request, allocator, cTransportCapacity);
+    REQUIRE(retry.IsComplete());
+    CHECK_FALSE(retry.ExceededCapacity());
 }

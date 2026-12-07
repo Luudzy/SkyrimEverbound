@@ -540,7 +540,7 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
     // F3: the transport reports admission (TC-02). Keep operation order across refusals (see OrderedOutbox).
     FlushInventoryOutbox();
     const QueuedInventoryBinding cQueued{*iter, serverId, acEvent.OwnershipEpoch, pBinding->CreatedAt};
-    switch (m_inventoryOutbox.Submit(std::move(request), cQueued, [this](const RequestInventoryChanges& acRequest) { return m_transport.Send(acRequest); }))
+    switch (m_inventoryOutbox.Submit(std::move(request), cQueued, [this](const RequestInventoryChanges& acRequest) { return TrySendInventoryChange(acRequest); }))
     {
     case InventoryOutbox::Submission::Sent:
         pBinding->LastSentOperation = acEvent.OperationId;
@@ -581,6 +581,24 @@ InventoryBindingState* InventoryService::ResolveQueuedBinding(const QueuedInvent
     return pBinding && pBinding->CreatedAt == acQueued.CreatedAt ? pBinding : nullptr;
 }
 
+bool InventoryService::TrySendInventoryChange(const RequestInventoryChanges& acRequest) noexcept
+{
+    // The head retains an immutable request. Do not serialize a deterministic over-limit payload
+    // again on every update. It still participates in the existing binding and session fences.
+    if (acRequest.OperationId == m_unrepresentableOperation)
+        return false;
+
+    using SendOutcome = TransportService::SendOutcome;
+    const SendOutcome outcome = m_transport.SendWithOutcome(acRequest);
+    if (outcome == SendOutcome::ExceedsMessageCapacity)
+    {
+        m_unrepresentableOperation = acRequest.OperationId;
+        spdlog::error("Inventory operation {} for server id {:X} epoch {} exceeds the wire capacity; retaining its place in the outbox",
+                      acRequest.OperationId, acRequest.ServerId, acRequest.OwnershipEpoch);
+    }
+    return outcome == SendOutcome::Admitted;
+}
+
 void InventoryService::FlushInventoryOutbox() noexcept
 {
     if (m_inventoryOutbox.Empty() || !m_transport.IsConnected())
@@ -588,7 +606,7 @@ void InventoryService::FlushInventoryOutbox() noexcept
 
     const size_t cSent = m_inventoryOutbox.Flush(
         [this](const QueuedInventoryBinding& acQueued) { return ResolveQueuedBinding(acQueued) != nullptr; },
-        [this](const RequestInventoryChanges& acRequest) { return m_transport.Send(acRequest); },
+        [this](const RequestInventoryChanges& acRequest) { return TrySendInventoryChange(acRequest); },
         [this](const InventoryOutbox::Entry& acEntry)
         {
             if (auto* pBinding = ResolveQueuedBinding(acEntry.Binding))
@@ -608,6 +626,7 @@ void InventoryService::FlushInventoryOutbox() noexcept
 
 void InventoryService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
+    m_unrepresentableOperation = 0;
     if (m_inventoryOutbox.Empty())
         return;
 

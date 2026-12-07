@@ -80,6 +80,7 @@ private:
     using InventoryOutbox = InventoryCausalOrder::OrderedOutbox<RequestInventoryChanges, QueuedInventoryBinding>;
 
     InventoryBindingState* ResolveQueuedBinding(const QueuedInventoryBinding& acQueued) noexcept;
+    bool TrySendInventoryChange(const RequestInventoryChanges& acRequest) noexcept;
     void FlushInventoryOutbox() noexcept;
     void OnDisconnected(const DisconnectedEvent&) noexcept;
     void OnInventorySnapshot(const NotifyInventorySnapshot& acMessage) noexcept;
@@ -105,4 +106,5 @@ private:
     entt::scoped_connection m_equipmentChangeConnection;
     entt::scoped_connection m_disconnectedConnection;
     InventoryOutbox m_inventoryOutbox;
+    uint64_t m_unrepresentableOperation{};
 };

@@ -23,6 +23,7 @@ public:
         if (aSize > m_capacity)
         {
             m_failed = true;
+            m_exceededCapacity = true;
             return nullptr;
         }
         void* pData = m_allocator.Allocate(aSize);
@@ -33,12 +34,18 @@ public:
     void Free(void* apData) noexcept override { m_allocator.Free(apData); }
     size_t Size(void* apData) noexcept override { return m_allocator.Size(apData); }
     [[nodiscard]] bool Failed() const noexcept { return m_failed; }
-    void ResetFailed() noexcept { m_failed = false; }
+    [[nodiscard]] bool ExceededCapacity() const noexcept { return m_exceededCapacity; }
+    void ResetFailed() noexcept
+    {
+        m_failed = false;
+        m_exceededCapacity = false;
+    }
 
 private:
     TiltedPhoques::Allocator& m_allocator;
     size_t m_capacity;
     bool m_failed{false};
+    bool m_exceededCapacity{false};
 };
 
 template <typename MessageT>
@@ -63,6 +70,7 @@ public:
         return !m_allocator.Failed() && m_buffer.GetWriteData() != nullptr && m_writer.Size() <= m_buffer.GetSize();
     }
 
+    [[nodiscard]] bool ExceededCapacity() const noexcept { return m_allocator.ExceededCapacity(); }
     [[nodiscard]] uint8_t* GetData() const noexcept { return m_buffer.GetWriteData(); }
     [[nodiscard]] size_t Size() const noexcept { return m_writer.Size(); }
 
