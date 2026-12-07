@@ -6,6 +6,8 @@ void InventoryCorrectionApplied::SerializeRaw(TiltedPhoques::Buffer::Writer& aWr
     Serialization::WriteVarInt(aWriter, ServerId);
     Serialization::WriteVarInt(aWriter, OwnershipEpoch);
     Serialization::WriteVarInt(aWriter, OperationId);
+    if (Revision != 0)
+        Serialization::WriteVarInt(aWriter, Revision);
 }
 
 void InventoryCorrectionApplied::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -16,6 +18,13 @@ void InventoryCorrectionApplied::DeserializeRaw(TiltedPhoques::Buffer::Reader& a
     OperationId = Serialization::ReadVarInt(aReader);
     if ((cServerId >> 32) || (cEpoch >> 32) || OperationId == 0)
         NoteReadViolation();
+    Revision = 0;
+    if (HasRemainingBits(aReader, 8))
+    {
+        Revision = Serialization::ReadVarInt(aReader);
+        if (Revision == 0)
+            NoteReadViolation();
+    }
     ServerId = static_cast<uint32_t>(cServerId);
     OwnershipEpoch = static_cast<uint32_t>(cEpoch);
 }

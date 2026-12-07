@@ -353,7 +353,8 @@ void InventoryService::OnCausalInventoryCorrection(const NotifyCausalInventoryCo
         if (acMessage.OwnershipEpoch == 0)
         {
             auto* pObject = m_world.try_get<ObjectComponent>(*entity);
-            return pObject && pObject->Id == acMessage.ServerId ? &pObject->InventoryBinding : nullptr;
+            return pObject && pObject->Id == acMessage.ServerId &&
+                pObject->ConvergenceRevision.Accepts(acMessage.Revision) ? &pObject->InventoryBinding : nullptr;
         }
         if (auto* pLocal = m_world.try_get<LocalComponent>(*entity))
             return pLocal->Id == acMessage.ServerId && pLocal->OwnershipEpoch == acMessage.OwnershipEpoch &&
@@ -368,6 +369,8 @@ void InventoryService::OnCausalInventoryCorrection(const NotifyCausalInventoryCo
         receipt.ServerId = acMessage.ServerId;
         receipt.OwnershipEpoch = acMessage.OwnershipEpoch;
         receipt.OperationId = acMessage.AckOperationId;
+        if (m_transport.GetCapabilities() & kCapInventoryCorrectionRevision)
+            receipt.Revision = acMessage.Revision;
         m_transport.Send(receipt);
     };
 
@@ -375,7 +378,8 @@ void InventoryService::OnCausalInventoryCorrection(const NotifyCausalInventoryCo
     const auto* pForm = m_world.try_get<FormIdComponent>(*entity);
     if (!pBinding || !pForm)
         return;
-    if (pBinding->LastAppliedCorrection == acMessage.AckOperationId)
+    if (pBinding->LastAppliedCorrection == acMessage.AckOperationId &&
+        pBinding->LastAppliedCorrectionRevision == acMessage.Revision)
     {
         acknowledge();
         return;
@@ -457,6 +461,7 @@ void InventoryService::OnCausalInventoryCorrection(const NotifyCausalInventoryCo
     if (!pCurrent || !covered() || fence.Breached())
         return;
     pCurrent->LastAppliedCorrection = acMessage.AckOperationId;
+    pCurrent->LastAppliedCorrectionRevision = acMessage.Revision;
     if (auto* pRemote = m_world.try_get<RemoteComponent>(*entity))
         pRemote->LastRecoveredInventoryRevision = acMessage.Revision;
     else if (auto* pLocal = m_world.try_get<LocalComponent>(*entity))

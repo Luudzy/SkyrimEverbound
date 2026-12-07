@@ -25,7 +25,7 @@ namespace
 {
 Console::Setting bEnableItemDrops{"Gameplay:bEnableItemDrops", "(Experimental) Syncs dropped items by players", false};
 
-bool TrySendBoundedInventorySnapshot(
+uint64_t TrySendBoundedInventorySnapshot(
     const Player& acPlayer, NotifyInventorySnapshot& aResponse, const InventoryComponent& acInventory) noexcept
 {
     // Bound the work and wire size before copying the snapshot, including nested effects.
@@ -33,19 +33,19 @@ bool TrySendBoundedInventorySnapshot(
     constexpr size_t cMaxEffects = 1024;
     const auto& inventory = acInventory.GetContent();
     if (inventory.Entries.size() > cMaxEntries)
-        return false;
+        return 0;
 
     size_t remainingEffects = cMaxEffects;
     for (const auto& entry : inventory.Entries)
     {
         if (entry.EnchantData.Effects.size() > remainingEffects)
-            return false;
+            return 0;
         remainingEffects -= entry.EnchantData.Effects.size();
     }
 
     aResponse.Revision = std::max<uint64_t>(1, acInventory.GetRevision());
     aResponse.CurrentInventory = inventory;
-    return acPlayer.Send(aResponse);
+    return acPlayer.Send(aResponse) ? aResponse.Revision : 0;
 }
 
 void LogCorrectionDrop(const Player& acPlayer, const InventoryCausalOrder::PendingCorrections::Entry& acEntry,
@@ -110,7 +110,11 @@ void InventoryService::OnCorrectionApplied(const PacketEvent<InventoryCorrection
     if (!pPlayer || !(pPlayer->GetCapabilities() & kCapCausalInventoryCorrection))
         return;
     const auto& packet = acEvent.Packet;
-    pPlayer->GetPendingInventoryCorrections().Confirm({packet.ServerId, packet.OwnershipEpoch}, packet.OperationId);
+    const bool cUsesRevision = (pPlayer->GetCapabilities() & kCapInventoryCorrectionRevision) != 0;
+    if ((packet.Revision != 0) != cUsesRevision)
+        return;
+    pPlayer->GetPendingInventoryCorrections().Confirm(
+        {packet.ServerId, packet.OwnershipEpoch}, packet.OperationId, packet.Revision);
 }
 
 void InventoryService::OnUpdate(const UpdateEvent&) noexcept

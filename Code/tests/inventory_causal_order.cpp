@@ -70,7 +70,57 @@ TEST_CASE("Causal inventory snapshots and receipts use explicit opcodes", "[enco
     REQUIRE(pReceipt);
     REQUIRE(pReceipt->GetOpcode() == kInventoryCorrectionApplied);
     REQUIRE(static_cast<const InventoryCorrectionApplied&>(*pReceipt).OperationId == correction.AckOperationId);
+    CHECK(static_cast<const InventoryCorrectionApplied&>(*pReceipt).Revision == 0);
     REQUIRE_FALSE(RoundTrip<ClientMessageFactory>(receipt, 1));
+
+    receipt.Revision = 513;
+    const auto pRevisionReceipt = RoundTrip<ClientMessageFactory>(receipt);
+    REQUIRE(pRevisionReceipt);
+    CHECK(static_cast<const InventoryCorrectionApplied&>(*pRevisionReceipt).Revision == 513);
+    REQUIRE_FALSE(RoundTrip<ClientMessageFactory>(receipt, 1));
+}
+
+TEST_CASE("Only the last admitted revision can close an outstanding revisioned correction", "[encoding.inventory]")
+{
+    using namespace InventoryCausalOrder;
+    using Queue = PendingCorrections;
+    Queue queue;
+    auto now = Queue::Clock::time_point{};
+    constexpr Target cTarget{42, 0};
+    constexpr uint64_t cOperation = 9;
+    uint64_t revision = 11;
+    bool admit = true;
+    unsigned int submissions = 0;
+    const auto resolve = [&](Target) { return Queue::Resolution<uint64_t>::Ready(revision); };
+    const auto send = [&](const Queue::Entry&, uint64_t aRevision)
+    {
+        ++submissions;
+        return admit ? aRevision : 0;
+    };
+    const auto drop = [](const Queue::Entry&, Queue::DropReason) { FAIL("admitted revision should be confirmed"); };
+
+    REQUIRE(queue.Track(cTarget, cOperation, true, now, drop));
+    queue.Update(now, resolve, send, drop);
+    REQUIRE(submissions == 1);
+
+    ++revision;
+    admit = false;
+    now += Queue::kRetryInterval;
+    queue.Update(now, resolve, send, drop);
+    REQUIRE(submissions == 2);
+
+    admit = true;
+    now += Queue::kRetryInterval;
+    queue.Update(now, resolve, send, drop);
+    REQUIRE(submissions == 3);
+    queue.Confirm(cTarget, cOperation, revision - 1);
+
+    now += Queue::kRetryInterval;
+    queue.Update(now, resolve, send, drop);
+    REQUIRE(submissions == 4);
+    queue.Confirm(cTarget, cOperation, revision);
+    queue.Update(now + Queue::kRetention, resolve, send, drop);
+    REQUIRE(submissions == 4);
 }
 
 TEST_CASE("Pending inventory corrections respect epoch, receipts, capacity and retry budget", "[encoding.inventory]")

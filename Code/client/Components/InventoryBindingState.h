@@ -17,6 +17,7 @@ struct InventoryBindingState
     uint64_t CreatedAt{InventoryMutation::NextStamp()};
     uint64_t LastSentOperation{};
     uint64_t LastAppliedCorrection{};
+    uint64_t LastAppliedCorrectionRevision{};
     // Requests of this binding waiting in the ordered outbox behind a transport refusal. The server has not seen
     // them, so no server state may replace this inventory until they are admitted.
     uint32_t QueuedOperations{};

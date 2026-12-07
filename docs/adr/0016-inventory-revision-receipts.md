@@ -1,0 +1,11 @@
+# ADR-0016 · Recibo de aplicação por revisão de inventário
+
+Status proposto para Everbound 1.0. Implementação candidata sujeita a revisão e validação.
+
+Um originador pode receber duas correções para a mesma operação. O servidor recompõe o snapshot a partir do inventário canônico a cada envio, portanto a revisão pode mudar entre as duas emissões. O recibo v5 inclui a entidade, a época e a operação. Isso permite que uma confirmação atrasada da primeira emissão encerre a segunda, inclusive quando o cliente ainda não aplicou seu conteúdo.
+
+A capacidade negociada 0x20 complementa a capacidade causal 0x10. Ela exige uma revisão não nula como VarInt no final de InventoryCorrectionApplied. O servidor rejeita recibos sem revisão de um par que negociou o bit, bem como recibos com revisão de um par que não o negociou. O servidor guarda a última revisão admitida por transporte na obrigação do jogador autenticado. Uma emissão recusada deixa a revisão anterior intacta. A réplica só repete o recibo por duplicata quando a operação e a revisão coincidirem com sua última aplicação verificada naquele vínculo. O contêiner de época zero também respeita o cursor de revisão.
+
+O pedido original e NotifyCausalInventoryCorrection preservam o formato. Pares v5 têm o recibo sem trailer e conservam a confirmação legada. O servidor continua exigindo identidade exata de build. Upgrade e rollback devem instalar launcher, UI, headless e servidor da mesma versão. Admissão registra a última mensagem enviada pelo servidor. Ela não comprova a entrega e o recibo não altera a autoridade sobre inventário. A revisão canônica alterada sem uma nova emissão admitida não substitui o recibo ainda pendente. A rotação, a capacidade, a expiração da recuperação e o orçamento de I1 continuam válidos.
+
+Aceite offline inclui codec legado/v6, revisão truncada, recibo R1 após R2 admitida, R2 recusada, e regressões de autenticação, aplicação de snapshots e conservação. Em jogo é preciso verificar dois jogadores no mesmo alvo e reconexão com preservação dos itens protegidos.

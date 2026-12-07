@@ -14,4 +14,5 @@ struct InventoryCorrectionApplied final : ClientMessage
     uint32_t ServerId{};
     uint32_t OwnershipEpoch{};
     uint64_t OperationId{};
+    uint64_t Revision{}; // Optional trailer for peers with kCapInventoryCorrectionRevision.
 };

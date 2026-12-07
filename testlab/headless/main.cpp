@@ -307,7 +307,7 @@ public:
             req.Capabilities = 0;
         }
         if (m_mode != "inv-origin-burst" && m_mode != "inv-origin-converge" && m_mode != "valid")
-            req.Capabilities &= ~kCapCausalInventoryCorrection;
+            req.Capabilities &= ~(kCapCausalInventoryCorrection | kCapInventoryCorrectionRevision);
         req.WorldSpaceId = GameId{0, 0x3C}; // Tamriel
         req.CellId = GameId{0, 0x9644};
         if (m_mode.rfind("health-far:", 0) == 0)
@@ -660,6 +660,7 @@ public:
         {
             auto pResp = CastUnique<AuthenticationResponse>(std::move(pMessage));
             m_gotAuthResponse = true;
+            m_negotiatedCapabilities = pResp->Capabilities & kProtocolCapabilities;
             m_authResponseTime = std::chrono::steady_clock::now();
             std::cout << "[client] AuthenticationResponse: Type=" << ResponseTypeToStr(pResp->Type)
                       << " Version=" << pResp->Version.c_str()
@@ -2116,6 +2117,8 @@ public:
             receipt.ServerId = pSnap->ServerId;
             receipt.OwnershipEpoch = pSnap->OwnershipEpoch;
             receipt.OperationId = cAck;
+            if (m_negotiatedCapabilities & kCapInventoryCorrectionRevision)
+                receipt.Revision = pSnap->Revision;
             if (m_mode == "inv-origin-burst")
             {
                 std::cout << "[client] INV_BURST_SNAPSHOT: Ack=" << cAck
@@ -2487,6 +2490,7 @@ public:
     int m_originConvergeStage{0};
     int m_dynAdoptStage{0}; // dyn-adopt-creator: 1 released, 2 re-registered, 3 answered
     bool m_dynLooted{false};
+    uint64_t m_negotiatedCapabilities{};
     int m_originSnapshotsReceived{0};
     uint32_t m_objPlayerServerId{0};
     uint32_t m_objOtherPlayerServerId{0};

@@ -20,7 +20,7 @@ Um retorno positivo de `Send` indica admissão pelo GameNetworkingSockets. A ent
 | RequestEquipmentChanges | ServerId | sim | E, D, L, A | confiável | — |
 | RequestInventoryChanges | ServerId | sim (+ OperationId) | E, D, A | confiável | OperationId evita repetição |
 | RequestInventorySnapshot | ServerId | sim (+ Cookie) | E, D, L, A | confiável | Recuperação solicitada, limitada e negociada |
-| NotifyCausalInventoryCorrection / InventoryCorrectionApplied | ServerId | sim (+ OperationId) | E, D, L, A | confiável | Capability v5. ACK identifica a última operação aceita do originador no vínculo. O cliente confirma após aplicar e verificar. |
+| NotifyCausalInventoryCorrection / InventoryCorrectionApplied | ServerId | sim (+ OperationId) | E, D, L, A | confiável | Capability v5 para correção causal. O ACK v6 com bit 0x20 também identifica a revisão admitida correspondente. O cliente confirma após aplicar e verificar. |
 | RequestOwnershipClaim / Transfer | ServerId | sim | E (D) | confiável | — |
 | MountRequest | Rider/Mount | sim (ambos) | E, D, A | confiável | — |
 | AssignCharacterRequest | ReferenceId | — (criação) | E/D no caminho de adoção, L | confiável | QER: decisão por `ClassifyRegistration` (b857ee00) |

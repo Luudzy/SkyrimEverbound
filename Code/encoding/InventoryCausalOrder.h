@@ -145,6 +145,7 @@ public:
         uint8_t Attempts{};
         Clock::time_point Expires;
         Clock::time_point NextAttempt;
+        uint64_t LastAdmittedRevision{};
     };
 
     template<class TDrop>
@@ -159,6 +160,7 @@ public:
             {
                 it->OperationId = aOperationId;
                 it->Attempts = 0;
+                it->LastAdmittedRevision = 0;
                 it->Expires = aNow + kRetention;
                 it->NextAttempt = aNow;
             }
@@ -179,10 +181,11 @@ public:
         return true;
     }
 
-    void Confirm(Target aBinding, uint64_t aOperationId) noexcept
+    void Confirm(Target aBinding, uint64_t aOperationId, uint64_t aRevision = 0) noexcept
     {
         const auto it = Find(aBinding);
-        if (it != m_entries.end() && it->Attempts != 0 && it->OperationId == aOperationId)
+        if (it != m_entries.end() && it->Attempts != 0 && it->OperationId == aOperationId &&
+            (aRevision == 0 || aRevision == it->LastAdmittedRevision))
             m_entries.erase(it);
     }
 
@@ -212,10 +215,14 @@ public:
             auto entry = *it;
             m_entries.erase(it);
             entry.NextAttempt = aNow + kRetryInterval;
-            const bool cSubmitted = aSend(entry, *resolution.Inventory);
-            // Keep refused submissions eligible until expiry. Only an admitted message can await a receipt.
+            // The sender returns the admitted snapshot revision, or zero for a local refusal.
+            const uint64_t cRevision = aSend(entry, *resolution.Inventory);
+            const bool cSubmitted = cRevision != 0;
             if (cSubmitted)
+            {
                 ++entry.Attempts;
+                entry.LastAdmittedRevision = cRevision;
+            }
             if (entry.OperationId != 0 || !cSubmitted)
                 m_entries.push_back(entry);
             m_nextSend = aNow + kSendInterval;
