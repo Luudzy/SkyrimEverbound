@@ -177,6 +177,7 @@ char TP_MAKE_THISCALL(HookPickUpObject, PlayerCharacter, TESObjectREFR* apObject
     uint32_t tracedEpoch = 0;
     Inventory::Entry tracedEntry{};
 
+    InventoryMutation::Tracker::Capture capture;
     if (ActorNativeGuard::ShouldEmitInventoryHookEvent(cOverridden) && cpBaseForm)
     {
         auto& modSystem = World::Get().GetModSystem();
@@ -201,7 +202,6 @@ char TP_MAKE_THISCALL(HookPickUpObject, PlayerCharacter, TESObjectREFR* apObject
         // The player still needs its server entity and ownership epoch so stale inventory events can be rejected. Like every
         // other inventory producer, the change is stamped and admitted by InventoryMutation (causal order, FIFO with the
         // stamp); a change that bypassed it would carry no operation id and never reach the server.
-        InventoryMutation::Tracker::Capture capture;
         auto& runner = World::Get().GetRunner();
         if (const auto ownershipToken = Utils::GetLocalOwnershipToken(apThis->formID))
         {

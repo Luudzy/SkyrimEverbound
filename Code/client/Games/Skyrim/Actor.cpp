@@ -1387,6 +1387,7 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, Extra
 {
     const bool cOverridden = ScopedInventoryOverride::IsOverriden();
     const bool cTrace = spdlog::should_log(spdlog::level::debug) && apItem != nullptr;
+    const uint32_t cOldOwnerFormId = apOldOwner ? apOldOwner->formID : 0u;
     const int64_t cBefore = cTrace ? apThis->SafeGetItemCountInInventory(apItem) : 0;
     Inventory::Entry tracedEntry{};
 
@@ -1415,8 +1416,8 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, Extra
         const int64_t cAfter = apThis->SafeGetItemCountInInventory(apItem);
         const uint64_t cSession = World::Get().GetRunner().CaptureSession();
         spdlog::debug(
-            "inv_hook_trace hook=actor_add override={} session={} dst={:X} old_owner={:X} item={:X} req={} before={} after={} delta={} partial={} hp={:.2f} ench={:X}:{:X} soul={} quest={}",
-            cOverridden, cSession, apThis->formID, apOldOwner ? apOldOwner->formID : 0u,
+            "inv_hook_trace hook=actor_add corr={} override={} session={} dst={:X} old_owner={:X} item={:X} req={} before={} after={} delta={} partial={} hp={:.2f} ench={:X}:{:X} soul={} quest={}",
+            TESObjectREFR::GetActiveInventoryTransferCorrelationId(), cOverridden, cSession, apThis->formID, cOldOwnerFormId,
             apItem->formID, aCount, cBefore, cAfter, cAfter - cBefore, (cAfter - cBefore) != aCount,
             tracedEntry.ExtraHealth, tracedEntry.ExtraEnchantId.ModId, tracedEntry.ExtraEnchantId.BaseId,
             tracedEntry.ExtraSoulLevel, tracedEntry.IsQuestItem);

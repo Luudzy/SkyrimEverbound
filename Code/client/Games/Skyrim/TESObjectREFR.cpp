@@ -47,20 +47,29 @@ struct ScopedTransferCorrId
 {
     uint64_t Previous{0};
     uint64_t Current{0};
+    bool Active{false};
 
-    ScopedTransferCorrId() noexcept
+    explicit ScopedTransferCorrId(const bool aEnabled) noexcept
         : Previous(t_activeTransferCorrId)
-        , Current(s_nextTransferCorrId.fetch_add(1, std::memory_order_relaxed))
+        , Current(aEnabled ? s_nextTransferCorrId.fetch_add(1, std::memory_order_relaxed) : 0)
+        , Active(aEnabled)
     {
-        t_activeTransferCorrId = Current;
+        if (Active)
+            t_activeTransferCorrId = Current;
     }
 
     ~ScopedTransferCorrId() noexcept
     {
-        t_activeTransferCorrId = Previous;
+        if (Active)
+            t_activeTransferCorrId = Previous;
     }
 };
 } // namespace
+
+uint64_t TESObjectREFR::GetActiveInventoryTransferCorrelationId() noexcept
+{
+    return t_activeTransferCorrId;
+}
 
 extern const AnimationGraphDescriptor* BehaviorVarPatch(BSAnimationGraphManager* pManager, Actor* pActor);
 
@@ -568,16 +577,26 @@ int64_t TESObjectREFR::SafeGetItemCountInInventory(TESForm* apItem) const noexce
         return 0;
 
     int64_t count = 0;
-    if (auto* pContainer = GetContainer())
-        count = pContainer->GetItemCount(apItem);
-
-    if (auto* pChanges = GetContainerChanges(); pChanges && pChanges->entries)
+    // Pure read-only base container scan (matches 1.7.104.0 ID 14529 without mutating state).
+    if (const auto* pContainer = GetContainer(); pContainer && pContainer->entries)
     {
-        for (auto* pChange : *pChanges->entries)
+        for (uint32_t i = 0; i < pContainer->count; ++i)
+        {
+            const auto* pEntry = pContainer->entries[i];
+            if (pEntry && pEntry->form && pEntry->form->formID == apItem->formID)
+                count += static_cast<int64_t>(pEntry->count);
+        }
+    }
+
+    // Pure read-only BSReadLock lookup (never calls mutating GetContainerChanges ID 16040).
+    if (const auto* pExtra = static_cast<const ExtraContainerChanges*>(extraData.GetByType(ExtraDataType::ContainerChanges));
+        pExtra && pExtra->data && pExtra->data->entries)
+    {
+        for (const auto* pChange : *pExtra->data->entries)
         {
             if (pChange && pChange->form && pChange->form->formID == apItem->formID)
             {
-                count += pChange->count;
+                count += static_cast<int64_t>(pChange->count);
                 break;
             }
         }
@@ -1148,6 +1167,7 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
 {
     const bool cTrace = spdlog::should_log(spdlog::level::debug) && apItem != nullptr;
     const bool cOverridden = ScopedInventoryOverride::IsOverriden();
+    const uint32_t cOldOwnerFormId = apOldOwner ? apOldOwner->formID : 0u;
     const int64_t cBefore = cTrace ? apThis->SafeGetItemCountInInventory(apItem) : 0;
     Inventory::Entry tracedEntry{};
 
@@ -1179,7 +1199,7 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
         const uint64_t cSession = World::Get().GetRunner().CaptureSession();
         spdlog::debug(
             "inv_hook_trace hook=ref_add corr={} override={} session={} dst={:X} old_owner={:X} item={:X} req={} before={} after={} delta={} partial={} hp={:.2f} ench={:X}:{:X} charge={} soul={} quest={}",
-            t_activeTransferCorrId, cOverridden, cSession, apThis->formID, apOldOwner ? apOldOwner->formID : 0u,
+            t_activeTransferCorrId, cOverridden, cSession, apThis->formID, cOldOwnerFormId,
             apItem->formID, aCount, cBefore, cAfter, cAfter - cBefore, (cAfter - cBefore) != aCount,
             tracedEntry.ExtraHealth, tracedEntry.ExtraEnchantId.ModId, tracedEntry.ExtraEnchantId.BaseId,
             tracedEntry.ExtraEnchantCharge, tracedEntry.ExtraSoulLevel, tracedEntry.IsQuestItem);
@@ -1191,6 +1211,7 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
 {
     const bool cTrace = spdlog::should_log(spdlog::level::debug) && apItem != nullptr;
     const bool cOverridden = ScopedInventoryOverride::IsOverriden();
+    const uint32_t cDstFormId = apMoveToRef ? apMoveToRef->formID : 0u;
     const int64_t cSrcBefore = cTrace ? apThis->SafeGetItemCountInInventory(apItem) : 0;
     const int64_t cDstBefore = (cTrace && apMoveToRef) ? apMoveToRef->SafeGetItemCountInInventory(apItem) : 0;
     Inventory::Entry tracedEntry{};
@@ -1222,7 +1243,7 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
     spdlog::debug("Removing inventory item {:X} from {:X}", apItem->formID, apThis->formID);
 
     ScopedEquipOverride _;
-    ScopedTransferCorrId corrScope;
+    ScopedTransferCorrId corrScope(cTrace);
 
     auto* pResult = TiltedPhoques::ThisCall(RealRemoveInventoryItem, apThis, apResult, apItem, aCount, aReason, apExtraList, apMoveToRef, apDropLoc, apRotate);
 
@@ -1241,7 +1262,7 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
         const uint64_t cSession = World::Get().GetRunner().CaptureSession();
         spdlog::debug(
             "inv_hook_trace hook=ref_remove corr={} override={} session={} src={:X} dst={:X} item={:X} reason={} req={} src_before={} src_after={} src_delta={} partial_src={} dst_before={} dst_after={} dst_delta={} partial_dst={} spawned={:X} hp={:.2f} ench={:X}:{:X} charge={} soul={} quest={}",
-            corrScope.Current, cOverridden, cSession, apThis->formID, apMoveToRef ? apMoveToRef->formID : 0u,
+            corrScope.Current, cOverridden, cSession, apThis->formID, cDstFormId,
             apItem->formID, static_cast<int>(aReason), aCount,
             cSrcBefore, cSrcAfter, cEff.SourceDelta, cEff.IsPartialSource,
             cDstBefore, cDstAfter, cEff.TargetDelta, cEff.IsPartialTarget,
