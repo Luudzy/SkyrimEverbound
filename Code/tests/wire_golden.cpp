@@ -206,6 +206,24 @@ TEST_CASE("Inventory transfer wire preserves endpoint versions and exact termina
     CHECK(cDecodedRequest.Stack == request.Stack);
     CHECK_FALSE(Protocol::IsPreAuthPacketAllowed(cRequest.data(), cRequest.size()));
 
+    const auto rejectsRequest = [](std::vector<uint8_t> aBytes)
+    {
+        TiltedPhoques::ViewBuffer view(aBytes.data(), aBytes.size());
+        TiltedPhoques::Buffer::Reader reader(&view);
+        return !ClientMessageFactory{}.Extract(reader);
+    };
+    auto nonCanonical = cRequest;
+    nonCanonical.push_back(0);
+    CHECK(rejectsRequest(nonCanonical));
+    nonCanonical = cRequest;
+    nonCanonical[11] |= 0x80;
+    nonCanonical.insert(nonCanonical.begin() + 12, {0x80, 0x80, 0x80, 0x10});
+    CHECK(rejectsRequest(nonCanonical));
+    nonCanonical = cRequest;
+    nonCanonical[13] = 0x80;
+    nonCanonical.insert(nonCanonical.begin() + 14, {0x80, 0x80, 0x80, 0x10});
+    CHECK(rejectsRequest(nonCanonical));
+
     NotifyInventoryTransferResult result;
     result.Transfer = request.Transfer;
     result.Result = InventoryTransfer::Result::Applied;
@@ -289,6 +307,13 @@ TEST_CASE("Inventory transfer factories reject incomplete or inconsistent payloa
         CHECK_FALSE(extractServer(bytes));
     }
 
+    result.Destination->Count = 0;
+    bytes = SerializeServer(result);
+    CHECK_FALSE(extractServer(bytes));
+    result.Destination->Count = 1;
+    result.Source->Revision = 0;
+    bytes = SerializeServer(result);
+    CHECK_FALSE(extractServer(bytes));
     result.Source.reset();
     bytes = SerializeServer(result);
     CHECK_FALSE(extractServer(bytes));
