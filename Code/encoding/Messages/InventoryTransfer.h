@@ -62,6 +62,8 @@ struct RequestInventoryTransfer final : ClientMessage
     void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
 
+    [[nodiscard]] bool SameIntent(const RequestInventoryTransfer& acOther) const noexcept;
+
     InventoryTransfer::Identity Transfer{};
     // The entry describes stack identity only. Quantity is encoded separately as a positive int32.
     Inventory::Entry Stack{};

@@ -1,6 +1,7 @@
 #include <EncodingPch.h>
 #include <server/Game/InventoryTransferSession.h>
 #include <catch2/catch.hpp>
+#include <limits>
 
 TEST_CASE("Inventory transfer retries and receipts stay bound to the stored result", "[inventory.transfer]")
 {
@@ -55,4 +56,24 @@ TEST_CASE("Inventory transfer retries and receipts stay bound to the stored resu
     CHECK_FALSE(session.MarkApplied(result.Transfer));
     CHECK(session.IsAwaitingApplication());
     CHECK(session.MarkApplied(later.Transfer));
+}
+
+
+TEST_CASE("A rejected non-finite stack can recover its terminal receipt", "[inventory.transfer]")
+{
+    InventoryTransferSession session;
+    RequestInventoryTransfer request;
+    request.Transfer = {7, 9, {3, 0}, {4, 2}};
+    request.Stack.BaseId = GameId(0, 0x63);
+    request.Stack.ExtraCharge = std::numeric_limits<float>::quiet_NaN();
+    request.Quantity = 1;
+    auto retry = request;
+
+    NotifyInventoryTransferResult result;
+    result.Transfer = request.Transfer;
+    session.Store(std::move(request), result);
+    REQUIRE(session.Find(retry));
+    CHECK(session.Find(retry)->Result == InventoryTransfer::Result::Rejected);
+    retry.Stack.ExtraCharge = 0.0f;
+    CHECK_FALSE(session.Find(retry));
 }

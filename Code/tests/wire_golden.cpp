@@ -204,6 +204,15 @@ TEST_CASE("Inventory transfer wire preserves endpoint versions and exact termina
     CHECK(cDecodedRequest.Transfer == request.Transfer);
     CHECK(cDecodedRequest.Quantity == 3);
     CHECK(cDecodedRequest.Stack == request.Stack);
+
+    auto enchanted = request;
+    enchanted.Stack.ExtraEnchantId = GameId(7, 0x421);
+    enchanted.Stack.ExtraEnchantCharge = 345;
+    enchanted.Stack.ExtraHealth = 1.25f;
+    enchanted.Stack.ExtraSoulLevel = -1;
+    enchanted.Stack.EnchantData.Effects.push_back({1.75f, 2, 3, 4.25f, GameId(2, 0x321)});
+    const auto cDecodedEnchanted = ExtractClient<RequestInventoryTransfer>(SerializeClient(enchanted));
+    CHECK(cDecodedEnchanted.Stack == enchanted.Stack);
     CHECK_FALSE(Protocol::IsPreAuthPacketAllowed(cRequest.data(), cRequest.size()));
 
     const auto rejectsRequest = [](std::vector<uint8_t> aBytes)
@@ -323,4 +332,9 @@ TEST_CASE("Inventory transfer factories reject incomplete or inconsistent payloa
     result.AppliedQuantity = 0;
     bytes = SerializeServer(result);
     CHECK(extractServer(bytes));
+    bytes.push_back(0);
+    CHECK_FALSE(extractServer(bytes));
+    result.Result = InventoryTransfer::Result::RecoveryRequired;
+    bytes = SerializeServer(result);
+    CHECK_FALSE(extractServer(bytes));
 }

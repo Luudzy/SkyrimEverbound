@@ -278,11 +278,15 @@ void InventoryService::OnInventoryTransfer(const PacketEvent<RequestInventoryTra
         }
 
         if (pSource)
-            response.Source = InventoryTransfer::StackState{pSource->GetRevision(),
-                                                            static_cast<uint32_t>(pSource->CountStack(request.Stack))};
+        {
+            if (const auto cCount = pSource->CountStack(request.Stack))
+                response.Source = InventoryTransfer::StackState{pSource->GetRevision(), static_cast<uint32_t>(*cCount)};
+        }
         if (pDestination)
-            response.Destination = InventoryTransfer::StackState{pDestination->GetRevision(),
-                                                                 static_cast<uint32_t>(pDestination->CountStack(request.Stack))};
+        {
+            if (const auto cCount = pDestination->CountStack(request.Stack))
+                response.Destination = InventoryTransfer::StackState{pDestination->GetRevision(), static_cast<uint32_t>(*cCount)};
+        }
     }
 
     // Retain the result before the first attempt to publish it. A retry only reads this result.

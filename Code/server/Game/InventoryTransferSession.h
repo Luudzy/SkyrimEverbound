@@ -18,9 +18,7 @@ public:
         if (!HasOutcome(acRequest.Transfer.OperationId))
             return nullptr;
 
-        const auto& request = m_outcome->Request;
-        if (request.Transfer != acRequest.Transfer || request.Quantity != acRequest.Quantity ||
-            !request.Stack.CanBeMerged(acRequest.Stack))
+        if (!m_outcome->Request.SameIntent(acRequest))
             return nullptr;
 
         return &m_outcome->Response;

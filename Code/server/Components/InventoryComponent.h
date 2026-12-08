@@ -33,15 +33,15 @@ struct InventoryComponent
         return cApplied;
     }
 
-    [[nodiscard]] int32_t CountStack(const Inventory::Entry& acStack) const noexcept
+    [[nodiscard]] std::optional<int32_t> CountStack(const Inventory::Entry& acStack) const noexcept
     {
         int64_t count = 0;
         for (const auto& entry : m_content.Entries)
         {
             if (entry.Count > 0 && entry.CanBeMerged(acStack))
                 count += entry.Count;
-            if (count >= std::numeric_limits<int32_t>::max())
-                return std::numeric_limits<int32_t>::max();
+            if (count > std::numeric_limits<int32_t>::max())
+                return std::nullopt;
         }
         return static_cast<int32_t>(count);
     }
@@ -62,9 +62,12 @@ struct InventoryComponent
 
         // Copy the canonical stack before either vector can invalidate references.
         Inventory::Entry change = *source;
-        const int32_t cAvailable = CountStack(change);
-        const int32_t cDestinationSpace = std::numeric_limits<int32_t>::max() - aDestination.CountStack(change);
-        change.Count = std::min({acRequested.Count, cAvailable, cDestinationSpace});
+        const auto cAvailable = CountStack(change);
+        const auto cDestinationCount = aDestination.CountStack(change);
+        if (!cAvailable || !cDestinationCount)
+            return 0;
+        const int32_t cDestinationSpace = std::numeric_limits<int32_t>::max() - *cDestinationCount;
+        change.Count = std::min({acRequested.Count, *cAvailable, cDestinationSpace});
         if (change.Count == 0)
             return 0;
 

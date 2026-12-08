@@ -137,3 +137,28 @@ TEST_CASE("Inventory transfer requires an ordinary matching canonical stack", "[
     CHECK(source.GetRevision() == 1);
     CHECK(destination.GetRevision() == 0);
 }
+
+
+TEST_CASE("Out-of-range aggregate stack counts leave both transfer endpoints untouched", "[inventory.transfer]")
+{
+    Inventory::Entry stack{};
+    stack.BaseId = GameId(0, 0x63B44);
+    stack.Count = std::numeric_limits<int32_t>::max();
+
+    Inventory invalid;
+    invalid.Entries.push_back(stack);
+    stack.Count = 1;
+    invalid.Entries.push_back(stack);
+    InventoryComponent oversized;
+    InventoryComponent regular;
+    oversized.Replace(invalid);
+    REQUIRE(regular.ApplyDelta(stack) == 1);
+
+    CHECK_FALSE(oversized.CountStack(stack));
+    CHECK(oversized.TransferTo(regular, stack) == 0);
+    CHECK(regular.TransferTo(oversized, stack) == 0);
+    CHECK(oversized.GetContent() == invalid);
+    CHECK(regular.CountStack(stack) == 1);
+    CHECK(oversized.GetRevision() == 1);
+    CHECK(regular.GetRevision() == 1);
+}

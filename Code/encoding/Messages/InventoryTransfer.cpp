@@ -8,6 +8,7 @@
 namespace
 {
 constexpr uint32_t kMaxCount = std::numeric_limits<int32_t>::max();
+constexpr size_t kTransferWireBytes = 4096; // A 64-effect stack stays below 3 KiB.
 
 uint32_t ReadTransferField(TiltedPhoques::Buffer::Reader& aReader,
                            uint32_t aMax = std::numeric_limits<uint32_t>::max()) noexcept
@@ -28,15 +29,14 @@ void RequireCanonicalTransfer(TiltedPhoques::Buffer::Reader& aReader, size_t aSt
                               const TMessage& acMessage) noexcept
 {
     const size_t cEnd = aReader.GetBitPosition();
-    constexpr size_t cStackBytes = 4096; // The capped stack with 64 effects uses less than 3 KiB.
     if (cEnd > ReaderTotalBits(aReader) || ReaderTotalBits(aReader) - cEnd >= 8 ||
-        cEnd - aStart > (cStackBytes - 1) * 8)
+        cEnd - aStart > (kTransferWireBytes - 1) * 8)
     {
         NoteReadViolation();
         return;
     }
 
-    std::array<uint8_t, cStackBytes> bytes{};
+    std::array<uint8_t, kTransferWireBytes> bytes{};
     TiltedPhoques::ViewBuffer buffer(bytes.data(), bytes.size());
     TiltedPhoques::Buffer::Writer writer(&buffer);
     const size_t cStartOffset = aStart % 8;
@@ -136,6 +136,26 @@ void RequestInventoryTransfer::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRe
         return;
     }
     RequireCanonicalTransfer(aReader, cStart, *this);
+}
+
+bool RequestInventoryTransfer::SameIntent(const RequestInventoryTransfer& acOther) const noexcept
+{
+    if (Transfer != acOther.Transfer || Quantity != acOther.Quantity ||
+        Stack.EnchantData.Effects.size() > InventoryTransfer::kMaxStackEffects ||
+        acOther.Stack.EnchantData.Effects.size() > InventoryTransfer::kMaxStackEffects)
+        return false;
+
+    // The server retains terminal rejection receipts too. Float comparison cannot
+    // recognize a retry of the original NaN-bearing request, but the wire can.
+    std::array<uint8_t, kTransferWireBytes> bytes{}, otherBytes{};
+    TiltedPhoques::ViewBuffer buffer(bytes.data(), bytes.size());
+    TiltedPhoques::ViewBuffer otherBuffer(otherBytes.data(), otherBytes.size());
+    TiltedPhoques::Buffer::Writer writer(&buffer);
+    TiltedPhoques::Buffer::Writer otherWriter(&otherBuffer);
+    Stack.Serialize(writer);
+    acOther.Stack.Serialize(otherWriter);
+    return writer.GetBitPosition() == otherWriter.GetBitPosition() &&
+           std::equal(bytes.begin(), bytes.begin() + writer.Size(), otherBytes.begin());
 }
 
 void InventoryTransferApplied::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
