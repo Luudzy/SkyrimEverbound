@@ -490,3 +490,36 @@ def test_live_harness_restores_only_unchanged_current_export(tmp_path: Path, mon
         session.reg_backup.write_bytes(b"changed after export")
     assert session.close(0) == (9 if mutate_backup else 0)
     assert imports == ([] if mutate_backup else [str(session.reg_backup)])
+
+
+def test_adr0017_evaluate_conservation_oracle():
+    from envl.v1_adr0017_transaction_suite import evaluate_conservation
+
+    # Duplication (1 -> 2) fails closed
+    dup = evaluate_conservation(
+        p1_before=0, p2_before=0, src_before={"P1": 1, "P2": 1},
+        p1_after=1, p2_after=1, src_after={"P1": 0, "P2": 0},
+        expected_total=1,
+    )
+    assert dup["passed"] is False
+    assert dup["duplicated"] is True
+    assert dup["lost"] is False
+
+    # Conservation (1 -> 1) passes
+    ok = evaluate_conservation(
+        p1_before=0, p2_before=0, src_before={"P1": 1, "P2": 1},
+        p1_after=1, p2_after=0, src_after={"P1": 0, "P2": 0},
+        expected_total=1,
+    )
+    assert ok["passed"] is True
+    assert ok["duplicated"] is False
+    assert ok["lost"] is False
+
+    # Container divergence between P1 and P2 fails closed
+    div = evaluate_conservation(
+        p1_before=0, p2_before=0, src_before={"P1": 1, "P2": 1},
+        p1_after=1, p2_after=0, src_after={"P1": 0, "P2": 1},
+        expected_total=1,
+    )
+    assert div["passed"] is False
+    assert div["container_consistent"] is False
