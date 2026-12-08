@@ -33,6 +33,19 @@ struct InventoryComponent
         return cApplied;
     }
 
+    [[nodiscard]] int32_t CountStack(const Inventory::Entry& acStack) const noexcept
+    {
+        int64_t count = 0;
+        for (const auto& entry : m_content.Entries)
+        {
+            if (entry.Count > 0 && entry.CanBeMerged(acStack))
+                count += entry.Count;
+            if (count >= std::numeric_limits<int32_t>::max())
+                return std::numeric_limits<int32_t>::max();
+        }
+        return static_cast<int32_t>(count);
+    }
+
     // The caller owns both components on the server update thread. No inventory event
     // or observer publication may run inside this commit.
     [[nodiscard]] int32_t TransferTo(InventoryComponent& aDestination, const Inventory::Entry& acRequested) noexcept
@@ -49,21 +62,9 @@ struct InventoryComponent
 
         // Copy the canonical stack before either vector can invalidate references.
         Inventory::Entry change = *source;
-        constexpr int64_t cMaxStackCount = std::numeric_limits<int32_t>::max();
-        const auto matchingCount = [&](const Inventory& acInventory) noexcept
-        {
-            int64_t total = 0;
-            for (const Inventory::Entry& entry : acInventory.Entries)
-            {
-                if (entry.Count > 0 && entry.CanBeMerged(change))
-                    total = std::min(cMaxStackCount, total + entry.Count);
-            }
-            return total;
-        };
-
-        const int64_t cAvailable = matchingCount(m_content);
-        const int64_t cDestinationSpace = cMaxStackCount - matchingCount(aDestination.m_content);
-        change.Count = static_cast<int32_t>(std::min({static_cast<int64_t>(acRequested.Count), cAvailable, cDestinationSpace}));
+        const int32_t cAvailable = CountStack(change);
+        const int32_t cDestinationSpace = std::numeric_limits<int32_t>::max() - aDestination.CountStack(change);
+        change.Count = std::min({acRequested.Count, cAvailable, cDestinationSpace});
         if (change.Count == 0)
             return 0;
 

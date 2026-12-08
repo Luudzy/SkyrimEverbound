@@ -159,7 +159,8 @@ template <typename TFactory, typename TMessage> bool RoundTripsStrictly(const ch
         message.Revision = 1;
     }
     if constexpr (std::is_same_v<TMessage, RequestInventoryTransfer> ||
-                  std::is_same_v<TMessage, NotifyInventoryTransferResult>)
+                  std::is_same_v<TMessage, NotifyInventoryTransferResult> ||
+                  std::is_same_v<TMessage, InventoryTransferApplied>)
         message.Transfer = {1, 1, {1, 0}, {2, 1}};
     if constexpr (std::is_same_v<TMessage, RequestInventoryTransfer>)
     {

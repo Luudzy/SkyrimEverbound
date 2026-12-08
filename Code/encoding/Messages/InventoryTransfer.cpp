@@ -138,6 +138,20 @@ void RequestInventoryTransfer::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRe
     RequireCanonicalTransfer(aReader, cStart, *this);
 }
 
+void InventoryTransferApplied::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
+{
+    Transfer.Serialize(aWriter);
+}
+
+void InventoryTransferApplied::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
+{
+    ClientMessage::DeserializeRaw(aReader);
+    const size_t cStart = aReader.GetBitPosition();
+    Transfer.Deserialize(aReader);
+    if (!t_readViolation)
+        RequireCanonicalTransfer(aReader, cStart, *this);
+}
+
 void NotifyInventoryTransferResult::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
     Transfer.Serialize(aWriter);

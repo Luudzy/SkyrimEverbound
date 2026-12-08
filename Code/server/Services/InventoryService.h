@@ -6,6 +6,8 @@ struct World;
 struct UpdateEvent;
 struct RequestObjectInventoryChanges;
 struct RequestInventoryChanges;
+struct RequestInventoryTransfer;
+struct InventoryTransferApplied;
 struct RequestInventorySnapshot;
 struct RequestEquipmentChanges;
 struct DrawWeaponRequest;
@@ -34,6 +36,8 @@ public:
     void OnWeaponDrawnRequest(const PacketEvent<DrawWeaponRequest>& acMessage) noexcept;
 
 private:
+    void OnInventoryTransfer(const PacketEvent<RequestInventoryTransfer>& acEvent) noexcept;
+    void OnInventoryTransferApplied(const PacketEvent<InventoryTransferApplied>& acEvent) noexcept;
     void OnInventorySnapshotRequest(const PacketEvent<RequestInventorySnapshot>& acEvent) noexcept;
 
     void OnUpdate(const UpdateEvent&) noexcept;
@@ -46,6 +50,8 @@ private:
     entt::scoped_connection m_inventorySnapshotConnection;
 
     entt::scoped_connection m_inventoryChangeConnection;
+    entt::scoped_connection m_inventoryTransferConnection;
+    entt::scoped_connection m_inventoryTransferAppliedConnection;
     entt::scoped_connection m_equipmentChangeConnection;
     entt::scoped_connection m_drawWeaponConnection;
 };

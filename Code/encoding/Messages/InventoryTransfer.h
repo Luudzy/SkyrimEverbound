@@ -68,6 +68,19 @@ struct RequestInventoryTransfer final : ClientMessage
     uint32_t Quantity{};
 };
 
+struct InventoryTransferApplied final : ClientMessage
+{
+    static constexpr ClientOpcode Opcode = kInventoryTransferApplied;
+
+    InventoryTransferApplied() : ClientMessage(Opcode) {}
+
+    void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
+    void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
+
+    // Unlike a causal correction, the terminal result of one transfer never changes revisions.
+    InventoryTransfer::Identity Transfer{};
+};
+
 struct NotifyInventoryTransferResult final : ServerMessage
 {
     static constexpr ServerOpcode Opcode = kNotifyInventoryTransferResult;

@@ -5,6 +5,7 @@
 #include <unordered_set>
 #include <InventoryCausalOrder.h>
 #include <Protocol.h>
+#include "InventoryTransferSession.h"
 
 struct ServerMessage;
 struct Player
@@ -76,6 +77,7 @@ struct Player
         return true;
     }
 
+    InventoryTransferSession& GetInventoryTransfers() noexcept { return m_inventoryTransfers; }
     [[nodiscard]] bool TryConsumeInventorySnapshotBudget() noexcept;
     InventoryCausalOrder::PendingCorrections& GetPendingInventoryCorrections() noexcept { return m_pendingInventoryCorrections; }
     [[nodiscard]] bool TryConsumePlayerRespawnCooldown() noexcept;
@@ -99,6 +101,7 @@ private:
     uint16_t m_level{0};
     uint64_t m_capabilities{0};
     uint64_t m_lastInventoryOperation{};
+    InventoryTransferSession m_inventoryTransfers;
     InventoryCausalOrder::PendingCorrections m_pendingInventoryCorrections;
     std::chrono::steady_clock::time_point m_nextInventorySnapshotRequest{};
     std::chrono::steady_clock::time_point m_nextPlayerRespawn{};

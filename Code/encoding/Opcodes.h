@@ -57,6 +57,7 @@ enum ClientOpcode : unsigned char
     kRequestInventorySnapshot,
     kInventoryCorrectionApplied,
     kRequestInventoryTransfer,
+    kInventoryTransferApplied,
     kClientOpcodeMax
 };
 

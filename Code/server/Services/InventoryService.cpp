@@ -10,6 +10,7 @@
 #include <Messages/RequestInventorySnapshot.h>
 #include <Messages/NotifyInventorySnapshot.h>
 #include <Messages/InventoryCorrectionApplied.h>
+#include <Messages/InventoryTransfer.h>
 #include <Events/UpdateEvent.h>
 #include <Protocol.h>
 #include <Messages/RequestEquipmentChanges.h>
@@ -19,6 +20,7 @@
 #include <Setting.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace
@@ -64,6 +66,8 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher)
     m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&InventoryService::OnUpdate>(this);
     m_correctionAppliedConnection = aDispatcher.sink<PacketEvent<InventoryCorrectionApplied>>().connect<&InventoryService::OnCorrectionApplied>(this);
     m_inventoryChangeConnection = aDispatcher.sink<PacketEvent<RequestInventoryChanges>>().connect<&InventoryService::OnInventoryChanges>(this);
+    m_inventoryTransferConnection = aDispatcher.sink<PacketEvent<RequestInventoryTransfer>>().connect<&InventoryService::OnInventoryTransfer>(this);
+    m_inventoryTransferAppliedConnection = aDispatcher.sink<PacketEvent<InventoryTransferApplied>>().connect<&InventoryService::OnInventoryTransferApplied>(this);
     m_equipmentChangeConnection = aDispatcher.sink<PacketEvent<RequestEquipmentChanges>>().connect<&InventoryService::OnEquipmentChanges>(this);
     m_inventorySnapshotConnection = aDispatcher.sink<PacketEvent<RequestInventorySnapshot>>().connect<&InventoryService::OnInventorySnapshotRequest>(this);
     m_drawWeaponConnection = aDispatcher.sink<PacketEvent<DrawWeaponRequest>>().connect<&InventoryService::OnWeaponDrawnRequest>(this);
@@ -174,6 +178,116 @@ void InventoryService::OnUpdate(const UpdateEvent&) noexcept
                 LogCorrectionDrop(*pPlayer, acEntry, aReason);
             });
     }
+}
+
+void InventoryService::OnInventoryTransferApplied(const PacketEvent<InventoryTransferApplied>& acEvent) noexcept
+{
+    auto* pSender = acEvent.GetSender();
+    if (!pSender || !(pSender->GetCapabilities() & kCapInventoryTransfer) ||
+        acEvent.Packet.Transfer.SessionId != pSender->GetId())
+        return;
+
+    (void)pSender->GetInventoryTransfers().MarkApplied(acEvent.Packet.Transfer);
+}
+
+void InventoryService::OnInventoryTransfer(const PacketEvent<RequestInventoryTransfer>& acEvent) noexcept
+{
+    auto* pSender = acEvent.GetSender();
+    const auto& request = acEvent.Packet;
+    const auto& transfer = request.Transfer;
+    if (!pSender || !(pSender->GetCapabilities() & kCapInventoryTransfer) ||
+        transfer.SessionId != pSender->GetId())
+        return;
+
+    NotifyInventoryTransferResult response;
+    response.Transfer = transfer;
+    auto& session = pSender->GetInventoryTransfers();
+    if (const auto* pCached = session.Find(request))
+    {
+        pSender->Send(*pCached);
+        return;
+    }
+    if (session.IsAwaitingApplication() || !pSender->RegisterOperation(transfer.OperationId))
+    {
+        // A stale or altered request gives no information about the original outcome.
+        response.Result = InventoryTransfer::Result::RecoveryRequired;
+        pSender->Send(response);
+        return;
+    }
+
+    const auto cSource = static_cast<entt::entity>(transfer.Source.ServerId);
+    const auto cDestination = static_cast<entt::entity>(transfer.Destination.ServerId);
+    const auto cPlayer = pSender->GetCharacter();
+    const bool cOwnsSource = cPlayer == cSource;
+    const bool cOwnsDestination = cPlayer == cDestination;
+    if (cOwnsSource != cOwnsDestination && request.Stack.BaseId && !request.Stack.IsQuestItem &&
+        !request.Stack.IsWorn() && std::isfinite(request.Stack.ExtraCharge) &&
+        std::isfinite(request.Stack.ExtraHealth) &&
+        std::all_of(request.Stack.EnchantData.Effects.begin(), request.Stack.EnchantData.Effects.end(),
+                    [](const Inventory::EffectItem& acEffect) noexcept
+                    {
+                        return std::isfinite(acEffect.Magnitude) && std::isfinite(acEffect.RawCost);
+                    }))
+    {
+        const auto resolve = [this, pSender](entt::entity aEntity, uint32_t aEpoch, bool aOwn) -> InventoryComponent*
+        {
+            if (!m_world.valid(aEntity))
+                return nullptr;
+
+            if (aOwn)
+            {
+                const auto* pOwner = m_world.try_get<OwnerComponent>(aEntity);
+                if (!pOwner || pOwner->GetOwner() != pSender || pOwner->OwnershipEpoch != aEpoch)
+                    return nullptr;
+            }
+            else
+            {
+                const auto* pCell = m_world.try_get<CellIdComponent>(aEntity);
+                const auto& playerCell = pSender->GetCellComponent();
+                if (!pCell || !*pCell || !playerCell || !pCell->IsInRange(playerCell, false) ||
+                    !m_world.IsInActorNarrativeScope(aEntity, *pSender))
+                    return nullptr;
+
+                if (const auto* pObject = m_world.try_get<ObjectComponent>(aEntity))
+                {
+                    if (aEpoch != 0 || pObject->CurrentLockData.IsLocked)
+                        return nullptr;
+                }
+                else
+                {
+                    const auto* pCharacter = m_world.try_get<CharacterComponent>(aEntity);
+                    const auto* pOwner = m_world.try_get<OwnerComponent>(aEntity);
+                    if (!pCharacter || pCharacter->IsPlayer() || !pCharacter->IsDead() ||
+                        !pOwner || !pOwner->GetOwner() || pOwner->OwnershipEpoch != aEpoch)
+                        return nullptr;
+                }
+            }
+
+            return m_world.try_get<InventoryComponent>(aEntity);
+        };
+
+        auto* pSource = resolve(cSource, transfer.Source.OwnershipEpoch, cOwnsSource);
+        auto* pDestination = resolve(cDestination, transfer.Destination.OwnershipEpoch, cOwnsDestination);
+        if (pSource && pDestination)
+        {
+            auto stack = request.Stack;
+            stack.Count = static_cast<int32_t>(request.Quantity);
+            response.AppliedQuantity = static_cast<uint32_t>(pSource->TransferTo(*pDestination, stack));
+            if (response.AppliedQuantity != 0)
+                response.Result = InventoryTransfer::Result::Applied;
+        }
+
+        if (pSource)
+            response.Source = InventoryTransfer::StackState{pSource->GetRevision(),
+                                                            static_cast<uint32_t>(pSource->CountStack(request.Stack))};
+        if (pDestination)
+            response.Destination = InventoryTransfer::StackState{pDestination->GetRevision(),
+                                                                 static_cast<uint32_t>(pDestination->CountStack(request.Stack))};
+    }
+
+    // Retain the result before the first attempt to publish it. A retry only reads this result.
+    session.Store(std::move(acEvent.Packet), response);
+    pSender->Send(response);
 }
 
 void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept
