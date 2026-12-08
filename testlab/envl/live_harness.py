@@ -25,7 +25,7 @@ import struct
 import subprocess
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 from urllib.parse import urlparse
 
@@ -35,6 +35,7 @@ if str(TESTLAB_DIR) not in sys.path:
     sys.path.insert(0, str(TESTLAB_DIR))
 
 from envl.devbench import DevBenchClient  # noqa: E402
+from envl.provision import _assert_safe_write_target  # noqa: E402
 
 DEFAULT_ENVL_ROOT = Path(r"D:/tmp/evb-envl")
 SAVES_GUARD = TESTLAB_DIR / "scripts" / "saves_guard.py"
@@ -239,6 +240,20 @@ def find_key_nodes(nodes_data: dict[str, Any]) -> dict[str, Any]:
     return found
 
 
+def _reserve_run_directory(envl_root: Path, out_root: Path | None, run_id: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}", run_id) or run_id.endswith(".") or PureWindowsPath(run_id).is_reserved():
+        raise ValueError(f"Invalid ENVL run-id: {run_id!r}")
+
+    root = envl_root.absolute()
+    if root.resolve(strict=True) != root:
+        raise ValueError(f"ENVL root must not traverse a symlink or junction: {root}")
+
+    out_dir = ((out_root or (root / "v1-runs")).absolute()) / run_id
+    _assert_safe_write_target(out_dir, root)
+    out_dir.mkdir(parents=True, exist_ok=False)
+    return out_dir
+
+
 class LiveSession:
     def __init__(
         self,
@@ -256,13 +271,12 @@ class LiveSession:
         server_console: bool = False,
     ) -> None:
         self.run_id = run_id
-        self.envl_root = envl_root
+        self.envl_root = envl_root.absolute()
         self.server_port = server_port
         self.extra_ini = dict(extra_ini or {})
         self.server_console = bool(server_console)
-        self.server_src = server_src or (envl_root / "server-v1")
-        self.out_dir = (out_root or (envl_root / "v1-runs")) / run_id
-        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.server_src = server_src or (self.envl_root / "server-v1")
+        self.out_dir = _reserve_run_directory(self.envl_root, out_root, run_id)
         self.evidence_path = self.out_dir / "evidence.jsonl"
 
         self.clients: dict[str, dict[str, Any]] = {
@@ -286,6 +300,7 @@ class LiveSession:
         self.srv_dir = self.out_dir / "server"
         self.srv_log_fh: Any = None
         self.reg_backup = self.out_dir / "hkcu-before.reg"
+        self._reg_backup_sha256: str | None = None
         self.saves_backup: str | None = None
         self.log_offsets: dict[str, int] = {}
         self._closed: bool = False
@@ -593,16 +608,24 @@ class LiveSession:
             return 4
 
         # 2. Fail-closed HKCU backup and verify/reuse existing baseline saves backup
-        reg_exp = subprocess.run(["reg", "export", HKCU_KEY, str(self.reg_backup), "/y"], capture_output=True, text=True)
-        reg_valid = False
-        if reg_exp.returncode == 0 and self.reg_backup.is_file() and self.reg_backup.stat().st_size >= 64:
+        try:
+            _assert_safe_write_target(self.reg_backup, self.envl_root)
+            if self.reg_backup.exists():
+                raise ValueError("HKCU backup already exists before export")
+        except (OSError, ValueError) as exc:
+            self.rec("abort", reason=str(exc))
+            return 4
+        reg_exp = subprocess.run(["reg", "export", HKCU_KEY, str(self.reg_backup)], capture_output=True, text=True)
+        if reg_exp.returncode == 0:
             try:
-                head = self.reg_backup.read_bytes()[:64].decode("utf-16-le", errors="ignore")
-                reg_valid = "Windows Registry Editor" in head
-            except Exception:
-                reg_valid = False
-        self.rec("hkcu_backup", rc=reg_exp.returncode, valid=reg_valid, path=str(self.reg_backup))
-        if not reg_valid:
+                _assert_safe_write_target(self.reg_backup, self.envl_root)
+                exported = self.reg_backup.read_bytes()
+                if len(exported) >= 64 and "Windows Registry Editor" in exported[:64].decode("utf-16-le", errors="ignore"):
+                    self._reg_backup_sha256 = hashlib.sha256(exported).hexdigest()
+            except (OSError, ValueError):
+                pass
+        self.rec("hkcu_backup", rc=reg_exp.returncode, valid=self._reg_backup_sha256 is not None, path=str(self.reg_backup))
+        if self._reg_backup_sha256 is None:
             self.rec("abort", reason="fail-closed HKCU registry backup failed")
             return 4
         baseline_bk = self.envl_root / "saves-backup" / "backup-20261206-225352"
@@ -849,10 +872,17 @@ class LiveSession:
         except Exception as exc:
             self.rec("post_exit_log_save_error", error=str(exc))
 
-        if self.reg_backup.is_file():
-            r = subprocess.run(["reg", "import", str(self.reg_backup)], capture_output=True, text=True)
-            self.rec("hkcu_restore", rc=r.returncode, err=r.stderr.strip()[:200])
-            if r.returncode != 0 and code == 0:
+        if self._reg_backup_sha256 is not None:
+            try:
+                _assert_safe_write_target(self.reg_backup, self.envl_root)
+                if hashlib.sha256(self.reg_backup.read_bytes()).hexdigest() != self._reg_backup_sha256:
+                    raise ValueError("HKCU backup changed after export")
+                r = subprocess.run(["reg", "import", str(self.reg_backup)], capture_output=True, text=True)
+                restore_rc, restore_err = r.returncode, r.stderr.strip()[:200]
+            except (OSError, ValueError) as exc:
+                restore_rc, restore_err = 1, str(exc)
+            self.rec("hkcu_restore", rc=restore_rc, err=restore_err)
+            if restore_rc != 0 and code == 0:
                 code = 9
         if self.saves_backup:
             v = subprocess.run(
