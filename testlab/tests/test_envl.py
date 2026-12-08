@@ -398,3 +398,95 @@ def test_coop_soak_evaluate_passed_uses_exact_schema_keys():
 
 
 
+@pytest.mark.parametrize("run_id", ("../outside", "C:/outside", "run/child", "AUX", "name."))
+def test_live_harness_rejects_unsafe_run_ids(tmp_path: Path, run_id: str):
+    from envl.live_harness import LiveSession
+
+    root = tmp_path / "envl"
+    root.mkdir()
+    with pytest.raises(ValueError, match="Invalid ENVL run-id"):
+        LiveSession(run_id, envl_root=root)
+    assert not list(root.iterdir())
+
+
+def test_live_harness_reserves_fresh_contained_run_directory(tmp_path: Path):
+    from envl.live_harness import LiveSession
+
+    root = tmp_path / "envl"
+    root.mkdir()
+    with pytest.raises(ValueError, match="escapes"):
+        LiveSession("RUN", envl_root=root, out_root=tmp_path / "outside")
+    assert not (tmp_path / "outside").exists()
+
+    session = LiveSession("RUN", envl_root=root)
+    session.reg_backup.write_bytes(b"previous run")
+    with pytest.raises(FileExistsError):
+        LiveSession("RUN", envl_root=root)
+    assert session.reg_backup.read_bytes() == b"previous run"
+    assert not session.evidence_path.exists()
+
+
+def test_live_harness_rejects_run_output_junction(tmp_path: Path):
+    import os
+    import subprocess
+    from envl.live_harness import LiveSession
+
+    if os.name != "nt":
+        pytest.skip("requires an NTFS junction")
+    root = tmp_path / "envl"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    junction = root / "v1-runs"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(outside)], check=True, capture_output=True)
+    try:
+        with pytest.raises(ValueError, match="symlink/junction"):
+            LiveSession("RUN", envl_root=root)
+        assert not list(outside.iterdir())
+    finally:
+        junction.rmdir()
+
+
+def test_live_harness_preflight_refusal_never_imports_stale_backup(tmp_path: Path, monkeypatch):
+    from envl import live_harness
+
+    session = live_harness.LiveSession("RUN", envl_root=tmp_path)
+    session.reg_backup.write_bytes("Windows Registry Editor Version 5.00\r\n".encode("utf-16"))
+    monkeypatch.setattr(live_harness, "tasklist_csv", lambda: '"SkyrimSE.exe","100"')
+    monkeypatch.setattr(live_harness, "port_busy", lambda *args, **kwargs: False)
+
+    def fail_if_called(command, **kwargs):
+        pytest.fail(f"Preflight refusal must not run a subprocess: {command}")
+
+    monkeypatch.setattr(live_harness.subprocess, "run", fail_if_called)
+    assert session.close(session.start()) == 3
+    assert "hkcu_restore" not in session.evidence_path.read_text("utf-8")
+
+
+@pytest.mark.parametrize("mutate_backup", (False, True))
+def test_live_harness_restores_only_unchanged_current_export(tmp_path: Path, monkeypatch, mutate_backup: bool):
+    from subprocess import CompletedProcess
+    from envl import live_harness
+
+    session = live_harness.LiveSession("RUN", envl_root=tmp_path)
+    monkeypatch.setattr(live_harness, "tasklist_csv", lambda: "")
+    monkeypatch.setattr(live_harness, "port_busy", lambda *args, **kwargs: False)
+    monkeypatch.setattr(session, "verify_instance_isolation", lambda: (True, {}))
+    imports = []
+
+    def intercept(command, **kwargs):
+        if command[:2] == ["reg", "export"]:
+            session.reg_backup.write_bytes("Windows Registry Editor Version 5.00\r\n".encode("utf-16"))
+        if command[:2] == ["reg", "import"]:
+            imports.append(command[2])
+        if str(live_harness.SAVES_GUARD) in command:
+            # Stop after the registry backup so the test never reaches process startup.
+            return CompletedProcess(command, 1, "", "")
+        return CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(live_harness.subprocess, "run", intercept)
+    assert session.start() != 0
+    if mutate_backup:
+        session.reg_backup.write_bytes(b"changed after export")
+    assert session.close(0) == (9 if mutate_backup else 0)
+    assert imports == ([] if mutate_backup else [str(session.reg_backup)])
