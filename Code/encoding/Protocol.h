@@ -21,6 +21,10 @@ inline constexpr uint64_t kCapInventorySnapshotRecovery = 1ull << 2; // bounded 
 inline constexpr uint64_t kCapMovementOwnershipEpoch = 1ull << 3;
 inline constexpr uint64_t kCapCausalInventoryCorrection = 1ull << 4;
 inline constexpr uint64_t kCapInventoryCorrectionRevision = 1ull << 5;
+// Reserved for the complete v7 transfer contract. Advertise only when recovery and native handling are available.
+inline constexpr uint64_t kCapInventoryTransfer = 1ull << 6;
+inline constexpr uint64_t kInventoryTransferPrerequisites =
+    kCapInventorySnapshotRecovery | kCapCausalInventoryCorrection | kCapInventoryCorrectionRevision;
 inline constexpr uint64_t kProtocolCapabilities =
     kCapServerShutdownNotice | kCapOwnershipEpochEvents | kCapInventorySnapshotRecovery | kCapMovementOwnershipEpoch |
     kCapCausalInventoryCorrection | kCapInventoryCorrectionRevision;

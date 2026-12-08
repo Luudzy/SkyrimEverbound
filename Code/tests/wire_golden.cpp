@@ -188,3 +188,114 @@ TEST_CASE("Golden wire byte vectors stay bit-identical across compilers and arch
         CHECK(ExtractClient<AuthenticationRequest>(cGolden) == msg);
     }
 }
+
+TEST_CASE("Inventory transfer wire preserves endpoint versions and exact terminal result", "[wire.golden][inventory.transfer]")
+{
+    RequestInventoryTransfer request;
+    request.Transfer = {7, 9, {0x1234, 2}, {0x100005, 0}};
+    request.Stack.BaseId = GameId(0, 0x63);
+    request.Quantity = 3;
+    const std::vector<uint8_t> cRequest{
+        0x36, 0x07, 0x09, 0xB4, 0x24, 0x02, 0x85, 0x80, 0x40, 0x00, 0x03,
+        0x63, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    CHECK(SerializeClient(request) == cRequest);
+    const auto cDecodedRequest = ExtractClient<RequestInventoryTransfer>(cRequest);
+    CHECK(cDecodedRequest.Transfer == request.Transfer);
+    CHECK(cDecodedRequest.Quantity == 3);
+    CHECK(cDecodedRequest.Stack == request.Stack);
+    CHECK_FALSE(Protocol::IsPreAuthPacketAllowed(cRequest.data(), cRequest.size()));
+
+    NotifyInventoryTransferResult result;
+    result.Transfer = request.Transfer;
+    result.Result = InventoryTransfer::Result::Applied;
+    result.AppliedQuantity = 2;
+    result.Source = InventoryTransfer::StackState{1, 0};
+    result.Destination = InventoryTransfer::StackState{3, 2};
+    const std::vector<uint8_t> cResult{
+        0x3A, 0x07, 0x09, 0xB4, 0x24, 0x02, 0x85, 0x80, 0x40, 0x00,
+        0x01, 0x02, 0x07, 0x00, 0x0C, 0x08, 0x00};
+    CHECK(SerializeServer(result) == cResult);
+    const auto cDecodedResult = ExtractServer<NotifyInventoryTransferResult>(cResult);
+    CHECK(cDecodedResult.Transfer == request.Transfer);
+    CHECK(cDecodedResult.Result == InventoryTransfer::Result::Applied);
+    CHECK(cDecodedResult.AppliedQuantity == 2);
+    CHECK(cDecodedResult.Source == result.Source);
+    CHECK(cDecodedResult.Destination == result.Destination);
+
+    result.Result = InventoryTransfer::Result::RecoveryRequired;
+    result.AppliedQuantity = 0;
+    result.Source.reset();
+    result.Destination.reset();
+    const auto cRecovery = ExtractServer<NotifyInventoryTransferResult>(SerializeServer(result));
+    CHECK(cRecovery.Result == InventoryTransfer::Result::RecoveryRequired);
+    CHECK_FALSE(cRecovery.Source.has_value());
+    CHECK_FALSE(cRecovery.Destination.has_value());
+}
+
+TEST_CASE("Inventory transfer factories reject incomplete or inconsistent payloads", "[wire.golden][inventory.transfer]")
+{
+    const auto extractClient = [](std::vector<uint8_t>& aBytes)
+    {
+        TiltedPhoques::ViewBuffer view(aBytes.data(), aBytes.size());
+        TiltedPhoques::Buffer::Reader reader(&view);
+        return ClientMessageFactory{}.Extract(reader);
+    };
+    const auto extractServer = [](std::vector<uint8_t>& aBytes)
+    {
+        TiltedPhoques::ViewBuffer view(aBytes.data(), aBytes.size());
+        TiltedPhoques::Buffer::Reader reader(&view);
+        return ServerMessageFactory{}.Extract(reader);
+    };
+
+    RequestInventoryTransfer request;
+    request.Transfer = {7, 9, {0, 0}, {5, 2}};
+    request.Stack.BaseId = GameId(0, 0x63);
+    request.Quantity = 1;
+    auto bytes = SerializeClient(request);
+    REQUIRE(extractClient(bytes));
+    for (size_t i = bytes.size() - 1; i > 0; --i)
+    {
+        bytes.resize(i);
+        CHECK_FALSE(extractClient(bytes));
+    }
+
+    request.Quantity = 0x80000000;
+    bytes = SerializeClient(request);
+    CHECK_FALSE(extractClient(bytes));
+    request.Quantity = 1;
+    request.Stack.Count = 1;
+    bytes = SerializeClient(request);
+    CHECK_FALSE(extractClient(bytes));
+    request.Stack.Count = 0;
+    request.Stack.EnchantData.Effects.resize(InventoryTransfer::kMaxStackEffects);
+    bytes = SerializeClient(request);
+    REQUIRE(extractClient(bytes));
+    request.Stack.EnchantData.Effects.emplace_back();
+    bytes = SerializeClient(request);
+    CHECK_FALSE(extractClient(bytes));
+
+    NotifyInventoryTransferResult result;
+    result.Transfer = request.Transfer;
+    result.Result = InventoryTransfer::Result::Applied;
+    result.AppliedQuantity = 1;
+    result.Source = InventoryTransfer::StackState{1, 0};
+    result.Destination = InventoryTransfer::StackState{1, 1};
+    bytes = SerializeServer(result);
+    REQUIRE(extractServer(bytes));
+    for (size_t i = bytes.size() - 1; i > 0; --i)
+    {
+        bytes.resize(i);
+        CHECK_FALSE(extractServer(bytes));
+    }
+
+    result.Source.reset();
+    bytes = SerializeServer(result);
+    CHECK_FALSE(extractServer(bytes));
+    result.Result = InventoryTransfer::Result::Rejected;
+    bytes = SerializeServer(result);
+    CHECK_FALSE(extractServer(bytes));
+    result.AppliedQuantity = 0;
+    bytes = SerializeServer(result);
+    CHECK(extractServer(bytes));
+}

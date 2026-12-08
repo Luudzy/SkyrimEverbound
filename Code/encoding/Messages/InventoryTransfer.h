@@ -1,0 +1,86 @@
+#pragma once
+
+#include "Message.h"
+#include <Structs/Inventory.h>
+
+namespace InventoryTransfer
+{
+inline constexpr uint32_t kMaxStackEffects = 64;
+
+struct Endpoint
+{
+    // The full server entity ID includes its allocation version. Objects use epoch zero.
+    uint32_t ServerId{};
+    uint32_t OwnershipEpoch{};
+
+    bool operator==(const Endpoint&) const noexcept = default;
+
+    void Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept;
+    void Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
+};
+
+struct Identity
+{
+    // PlayerId from the successful authentication response for the original connection.
+    uint32_t SessionId{};
+    uint64_t OperationId{};
+    Endpoint Source{};
+    Endpoint Destination{};
+
+    bool operator==(const Identity&) const noexcept = default;
+
+    void Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept;
+    void Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
+};
+
+struct StackState
+{
+    // Capture of the canonical exact stack at this revision. A fresh inventory may be at revision zero.
+    uint64_t Revision{};
+    uint32_t Count{};
+
+    bool operator==(const StackState&) const noexcept = default;
+
+    void Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept;
+    void Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
+};
+
+enum class Result : uint8_t
+{
+    Rejected,
+    Applied,
+    RecoveryRequired
+};
+}
+
+struct RequestInventoryTransfer final : ClientMessage
+{
+    static constexpr ClientOpcode Opcode = kRequestInventoryTransfer;
+
+    RequestInventoryTransfer() : ClientMessage(Opcode) {}
+
+    void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
+    void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
+
+    InventoryTransfer::Identity Transfer{};
+    // The entry describes stack identity only. Quantity is encoded separately as a positive int32.
+    Inventory::Entry Stack{};
+    uint32_t Quantity{};
+};
+
+struct NotifyInventoryTransferResult final : ServerMessage
+{
+    static constexpr ServerOpcode Opcode = kNotifyInventoryTransferResult;
+
+    NotifyInventoryTransferResult() : ServerMessage(Opcode) {}
+
+    void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
+    void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
+
+    InventoryTransfer::Identity Transfer{};
+    InventoryTransfer::Result Result{InventoryTransfer::Result::Rejected};
+    uint32_t AppliedQuantity{};
+    // A missing endpoint state carries no authority to write that endpoint locally.
+    std::optional<InventoryTransfer::StackState> Source{};
+    std::optional<InventoryTransfer::StackState> Destination{};
+};

@@ -54,7 +54,7 @@ void Inventory::Entry::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const n
     Serialization::WriteBool(aWriter, IsQuestItem);
 }
 
-void Inventory::Entry::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
+void Inventory::Entry::Deserialize(TiltedPhoques::Buffer::Reader& aReader, uint32_t aMaxEffects) noexcept
 {
     BaseId.Deserialize(aReader);
     Count = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
@@ -63,8 +63,13 @@ void Inventory::Entry::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexc
 
     ExtraEnchantId.Deserialize(aReader);
     ExtraEnchantCharge = Serialization::ReadVarInt(aReader) & 0xFFFF;
-    uint64_t effectCount = ReadBoundedCount(aReader);
-    for (uint64_t i = 0; i < effectCount; i++)
+    const uint32_t cEffectCount = ReadBoundedCount(aReader);
+    if (cEffectCount > aMaxEffects)
+    {
+        NoteReadViolation();
+        return;
+    }
+    for (uint64_t i = 0; i < cEffectCount; i++)
     {
         EffectItem effect;
         effect.Deserialize(aReader);

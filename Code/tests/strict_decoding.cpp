@@ -158,6 +158,14 @@ template <typename TFactory, typename TMessage> bool RoundTripsStrictly(const ch
         message.AckOperationId = 1;
         message.Revision = 1;
     }
+    if constexpr (std::is_same_v<TMessage, RequestInventoryTransfer> ||
+                  std::is_same_v<TMessage, NotifyInventoryTransferResult>)
+        message.Transfer = {1, 1, {1, 0}, {2, 1}};
+    if constexpr (std::is_same_v<TMessage, RequestInventoryTransfer>)
+    {
+        message.Quantity = 1;
+        message.Stack.BaseId = GameId(0, 0x63);
+    }
     Buffer buffer(16384);
     Buffer::Writer writer(&buffer);
     message.Serialize(writer);

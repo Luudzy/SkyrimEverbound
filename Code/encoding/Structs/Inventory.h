@@ -57,7 +57,7 @@ struct Inventory
         bool operator!=(const Entry& acRhs) const noexcept;
 
         void Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept;
-        void Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
+        void Deserialize(TiltedPhoques::Buffer::Reader& aReader, uint32_t aMaxEffects = UINT32_MAX) noexcept;
 
         bool ContainsExtraData() const noexcept { return !IsExtraDataEquals(Entry{}); }
 
