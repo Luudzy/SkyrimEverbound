@@ -50,6 +50,42 @@ uint64_t TrySendBoundedInventorySnapshot(
     return acPlayer.Send(aResponse) ? aResponse.Revision : 0;
 }
 
+bool CanObserveTransferEndpoint(const World& acWorld, const Player& acPlayer, entt::entity aEntity) noexcept
+{
+    const auto* pCell = acWorld.try_get<CellIdComponent>(aEntity);
+    const auto& playerCell = acPlayer.GetCellComponent();
+    const auto* pCharacter = acWorld.try_get<CharacterComponent>(aEntity);
+    return pCell && *pCell && playerCell && pCell->IsInRange(playerCell, pCharacter && pCharacter->IsDragon()) &&
+           acWorld.IsInActorNarrativeScope(aEntity, acPlayer);
+}
+
+void RefreshTransferObservation(const World& acWorld, const Player& acPlayer, const Inventory::Entry& acStack,
+                                std::optional<NotifyInventoryTransferObservation::EndpointState>& aEndpoint) noexcept
+{
+    if (!aEndpoint)
+        return;
+
+    const auto cEntity = static_cast<entt::entity>(aEndpoint->Binding.ServerId);
+    if (acWorld.valid(cEntity) && CanObserveTransferEndpoint(acWorld, acPlayer, cEntity))
+    {
+        const auto* pOwner = acWorld.try_get<OwnerComponent>(cEntity);
+        const auto* pInventory = acWorld.try_get<InventoryComponent>(cEntity);
+        const bool cMatches = pOwner ? pOwner->GetOwner() && pOwner->OwnershipEpoch == aEndpoint->Binding.OwnershipEpoch
+                                     : aEndpoint->Binding.OwnershipEpoch == 0 && acWorld.all_of<ObjectComponent>(cEntity);
+        if (pInventory && cMatches)
+        {
+            if (const auto cCount = pInventory->CountStack(acStack))
+            {
+                aEndpoint->Stack = {pInventory->GetRevision(), static_cast<uint32_t>(*cCount)};
+                return;
+            }
+        }
+    }
+
+    // A new binding obtains its inventory through ordinary replication.
+    aEndpoint.reset();
+}
+
 void LogCorrectionDrop(const Player& acPlayer, const InventoryCausalOrder::PendingCorrections::Entry& acEntry,
                        InventoryCausalOrder::PendingCorrections::DropReason aReason) noexcept
 {
@@ -125,8 +161,21 @@ void InventoryService::OnUpdate(const UpdateEvent&) noexcept
 {
     using namespace InventoryCausalOrder;
     const auto now = PendingCorrections::Clock::now();
+    Vector<ConnectionId_t> expiredObservers;
     for (Player* pPlayer : m_world.GetPlayerManager())
     {
+        if ((pPlayer->GetCapabilities() & kCapInventoryTransfer) &&
+            !pPlayer->GetInventoryTransfers().PublishObservation(now, [this, pPlayer](const auto& acPending)
+            {
+                auto observation = acPending;
+                // If a publication was refused, include any intervening canonical
+                // mutations instead of replaying a stale delta to the observer.
+                RefreshTransferObservation(m_world, *pPlayer, observation.Stack, observation.Source);
+                RefreshTransferObservation(m_world, *pPlayer, observation.Stack, observation.Destination);
+                return (!observation.Source && !observation.Destination) || pPlayer->Send(observation);
+            }))
+            expiredObservers.push_back(pPlayer->GetConnectionId());
+
         using Resolution = PendingCorrections::Resolution<InventoryComponent>;
         auto resolve = [this, pPlayer](Target aBinding) -> Resolution
         {
@@ -177,6 +226,16 @@ void InventoryService::OnUpdate(const UpdateEvent&) noexcept
             {
                 LogCorrectionDrop(*pPlayer, acEntry, aReason);
             });
+    }
+
+    // Kick can synchronously remove Player objects from the manager.
+    for (ConnectionId_t connection : expiredObservers)
+    {
+        if (const auto* pPlayer = m_world.GetPlayerManager().GetByConnectionId(connection))
+        {
+            spdlog::warn("Inventory observation expired for player {}; reconnect required for a fresh snapshot", pPlayer->GetId());
+            GameServer::Get()->Kick(connection);
+        }
     }
 }
 
@@ -270,11 +329,52 @@ void InventoryService::OnInventoryTransfer(const PacketEvent<RequestInventoryTra
         auto* pDestination = resolve(cDestination, transfer.Destination.OwnershipEpoch, cOwnsDestination);
         if (pSource && pDestination)
         {
-            auto stack = request.Stack;
-            stack.Count = static_cast<int32_t>(request.Quantity);
-            response.AppliedQuantity = static_cast<uint32_t>(pSource->TransferTo(*pDestination, stack));
-            if (response.AppliedQuantity != 0)
-                response.Result = InventoryTransfer::Result::Applied;
+            using ObservationEndpoint = NotifyInventoryTransferObservation::EndpointState;
+            struct Recipient
+            {
+                Player* Observer{};
+                bool SeesSource{};
+                bool SeesDestination{};
+            };
+            Vector<Recipient> recipients;
+            bool canPublish = true;
+            for (Player* pObserver : m_world.GetPlayerManager())
+            {
+                if (pObserver == pSender || !(pObserver->GetCapabilities() & kCapInventoryTransfer))
+                    continue;
+                const bool cSeesSource = CanObserveTransferEndpoint(m_world, *pObserver, cSource);
+                const bool cSeesDestination = CanObserveTransferEndpoint(m_world, *pObserver, cDestination);
+                if (!cSeesSource && !cSeesDestination)
+                    continue;
+                if (!pObserver->GetInventoryTransfers().HasObservationCapacity())
+                {
+                    canPublish = false;
+                    break;
+                }
+                recipients.push_back({pObserver, cSeesSource, cSeesDestination});
+            }
+
+            if (canPublish)
+            {
+                auto stack = request.Stack;
+                stack.Count = static_cast<int32_t>(request.Quantity);
+                response.AppliedQuantity = static_cast<uint32_t>(pSource->TransferTo(*pDestination, stack));
+                if (response.AppliedQuantity != 0)
+                {
+                    response.Result = InventoryTransfer::Result::Applied;
+                    const auto now = InventoryTransferSession::Clock::now();
+                    for (const auto& recipient : recipients)
+                    {
+                        NotifyInventoryTransferObservation observation;
+                        observation.Stack = request.Stack;
+                        if (recipient.SeesSource)
+                            observation.Source = ObservationEndpoint{transfer.Source, {}};
+                        if (recipient.SeesDestination)
+                            observation.Destination = ObservationEndpoint{transfer.Destination, {}};
+                        recipient.Observer->GetInventoryTransfers().QueueObservation(std::move(observation), now);
+                    }
+                }
+            }
         }
 
         if (pSource)

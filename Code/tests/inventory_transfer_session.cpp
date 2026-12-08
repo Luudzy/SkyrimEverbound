@@ -77,3 +77,45 @@ TEST_CASE("A rejected non-finite stack can recover its terminal receipt", "[inve
     retry.Stack.ExtraCharge = 0.0f;
     CHECK_FALSE(session.Find(retry));
 }
+
+
+TEST_CASE("Inventory observation refusal retains bounded ordered publication", "[inventory.transfer]")
+{
+    InventoryTransferSession session;
+    using Clock = InventoryTransferSession::Clock;
+    const Clock::time_point cNow{};
+    for (uint32_t i = 0; i < InventoryTransferSession::kObservationCapacity; ++i)
+    {
+        REQUIRE(session.HasObservationCapacity());
+        NotifyInventoryTransferObservation message;
+        message.Stack.BaseId = GameId(0, 0x63 + i);
+        message.Source = NotifyInventoryTransferObservation::EndpointState{{7, 0}, {}};
+        session.QueueObservation(std::move(message), cNow);
+    }
+    CHECK_FALSE(session.HasObservationCapacity());
+
+    size_t attempts = 0;
+    REQUIRE(session.PublishObservation(cNow, [&](const auto& acMessage)
+    {
+        ++attempts;
+        CHECK(acMessage.Stack.BaseId == GameId(0, 0x63));
+        return false;
+    }));
+    CHECK_FALSE(session.HasObservationCapacity());
+
+    REQUIRE(session.PublishObservation(cNow, [&](const auto& acMessage)
+    {
+        ++attempts;
+        CHECK(acMessage.Stack.BaseId == GameId(0, 0x63));
+        return true;
+    }));
+    CHECK(session.HasObservationCapacity());
+    CHECK(attempts == 2);
+
+    CHECK_FALSE(session.PublishObservation(cNow + InventoryTransferSession::kObservationRetention, [&](const auto&)
+    {
+        ++attempts;
+        return true;
+    }));
+    CHECK(attempts == 2);
+}

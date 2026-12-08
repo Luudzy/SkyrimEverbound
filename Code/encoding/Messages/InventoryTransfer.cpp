@@ -214,3 +214,54 @@ void NotifyInventoryTransferResult::DeserializeRaw(TiltedPhoques::Buffer::Reader
     if (!t_readViolation)
         RequireCanonicalTransfer(aReader, cStart, *this);
 }
+
+
+void NotifyInventoryTransferObservation::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
+{
+    Stack.Serialize(aWriter);
+    Serialization::WriteBool(aWriter, Source.has_value());
+    Serialization::WriteBool(aWriter, Destination.has_value());
+    if (Source)
+    {
+        Source->Binding.Serialize(aWriter);
+        Source->Stack.Serialize(aWriter);
+    }
+    if (Destination)
+    {
+        Destination->Binding.Serialize(aWriter);
+        Destination->Stack.Serialize(aWriter);
+    }
+}
+
+void NotifyInventoryTransferObservation::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
+{
+    ServerMessage::DeserializeRaw(aReader);
+    const size_t cStart = aReader.GetBitPosition();
+    Stack.Deserialize(aReader, InventoryTransfer::kMaxStackEffects);
+    if (Stack.Count != 0 || !Stack.BaseId || t_readViolation)
+    {
+        NoteReadViolation();
+        return;
+    }
+
+    Source.reset();
+    Destination.reset();
+    const bool cHasSource = Serialization::ReadBool(aReader);
+    const bool cHasDestination = Serialization::ReadBool(aReader);
+    if (cHasSource)
+    {
+        auto& endpoint = Source.emplace();
+        endpoint.Binding.Deserialize(aReader);
+        endpoint.Stack.Deserialize(aReader);
+    }
+    if (cHasDestination)
+    {
+        auto& endpoint = Destination.emplace();
+        endpoint.Binding.Deserialize(aReader);
+        endpoint.Stack.Deserialize(aReader);
+    }
+    if ((!Source && !Destination) || (Source && Destination && Source->Binding.ServerId == Destination->Binding.ServerId))
+        NoteReadViolation();
+    if (!t_readViolation)
+        RequireCanonicalTransfer(aReader, cStart, *this);
+}

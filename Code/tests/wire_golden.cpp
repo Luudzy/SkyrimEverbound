@@ -338,3 +338,25 @@ TEST_CASE("Inventory transfer factories reject incomplete or inconsistent payloa
     bytes = SerializeServer(result);
     CHECK_FALSE(extractServer(bytes));
 }
+
+
+TEST_CASE("Inventory observation carries only the endpoint in view", "[wire.golden][inventory.transfer]")
+{
+    NotifyInventoryTransferObservation observation;
+    observation.Stack.BaseId = GameId(0, 0x63);
+    observation.Destination = NotifyInventoryTransferObservation::EndpointState{{0x100005, 2}, {9, 1}};
+    const auto cEncoded = SerializeServer(observation);
+    const auto cReceived = ExtractServer<NotifyInventoryTransferObservation>(cEncoded);
+    CHECK(cEncoded.front() == 0x3B);
+    CHECK(cReceived.Stack == observation.Stack);
+    CHECK_FALSE(cReceived.Source.has_value());
+    REQUIRE(cReceived.Destination);
+    CHECK(cReceived.Destination->Binding == observation.Destination->Binding);
+    CHECK(cReceived.Destination->Stack == observation.Destination->Stack);
+
+    observation.Source = observation.Destination;
+    auto bytes = SerializeServer(observation);
+    TiltedPhoques::ViewBuffer view(bytes.data(), bytes.size());
+    TiltedPhoques::Buffer::Reader reader(&view);
+    CHECK_FALSE(ServerMessageFactory{}.Extract(reader));
+}

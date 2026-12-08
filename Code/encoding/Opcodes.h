@@ -122,5 +122,6 @@ enum ServerOpcode : unsigned char
     kNotifyInventorySnapshot,
     kNotifyCausalInventoryCorrection,
     kNotifyInventoryTransferResult,
+    kNotifyInventoryTransferObservation,
     kServerOpcodeMax
 };

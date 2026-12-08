@@ -99,3 +99,24 @@ struct NotifyInventoryTransferResult final : ServerMessage
     std::optional<InventoryTransfer::StackState> Source{};
     std::optional<InventoryTransfer::StackState> Destination{};
 };
+
+
+struct NotifyInventoryTransferObservation final : ServerMessage
+{
+    static constexpr ServerOpcode Opcode = kNotifyInventoryTransferObservation;
+
+    NotifyInventoryTransferObservation() : ServerMessage(Opcode) {}
+
+    void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
+    void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
+
+    struct EndpointState
+    {
+        InventoryTransfer::Endpoint Binding{};
+        InventoryTransfer::StackState Stack{};
+    };
+
+    Inventory::Entry Stack{};
+    std::optional<EndpointState> Source{};
+    std::optional<EndpointState> Destination{};
+};
