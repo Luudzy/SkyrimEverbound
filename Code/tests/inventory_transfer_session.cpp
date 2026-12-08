@@ -231,6 +231,32 @@ TEST_CASE("ADR-0017 client delta compensation and shared reconciliation conserve
     CHECK(ComputeSharedReconciliationDelta(1, 0, +1) == 0);
     // And if chest locally had 0 while server has 2 and another withdraw (-1) is still queued:
     CHECK(ComputeSharedReconciliationDelta(0, 2, -1) == +1);
+
+    // ADR17-F1: cross-session non-zero player compensation must sync to the new server session.
+    CHECK(ShouldSyncPlayerCompensationToNewSession(true, -1));
+    CHECK(ShouldSyncPlayerCompensationToNewSession(true, +2));
+    CHECK_FALSE(ShouldSyncPlayerCompensationToNewSession(true, 0));
+    CHECK_FALSE(ShouldSyncPlayerCompensationToNewSession(false, -1));
+
+    // ADR17-F4: mixed-extra batch nested adds stay distinct buckets while homogeneous stacks coalesce.
+    std::vector<Inventory::Entry> buckets;
+    Inventory::Entry plain{};
+    plain.BaseId = GameId(0, 0x12EB7);
+    plain.Count = 1;
+    Inventory::Entry enchanted = plain;
+    enchanted.ExtraEnchantId = GameId(0, 0x4605A);
+    enchanted.ExtraEnchantCharge = 250;
+    Inventory::Entry plain2 = plain;
+    plain2.Count = 2;
+
+    RecordNestedTransferBucket(buckets, plain);
+    RecordNestedTransferBucket(buckets, enchanted);
+    RecordNestedTransferBucket(buckets, plain2);
+    REQUIRE(buckets.size() == 2);
+    CHECK(buckets[0].Count == 3);
+    CHECK(buckets[0].ExtraEnchantId == GameId{});
+    CHECK(buckets[1].Count == 1);
+    CHECK(buckets[1].ExtraEnchantId == GameId(0, 0x4605A));
 }
 
 TEST_CASE("Astra I3 OrderedOutbox unblocks permanently unrepresentable head while preserving transient refusal order", "[inventory.outbox][astra.i3]")

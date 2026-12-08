@@ -130,6 +130,7 @@ private:
         RequestInventoryTransfer OriginalRequest{};
         uint32_t CapturedQuantity{};
         bool IsWithdraw{};
+        uint64_t ReservedSyncOperationId{};
         std::chrono::steady_clock::time_point NextRetryAt{};
         uint8_t Attempts{0};
     };
@@ -141,6 +142,16 @@ private:
         InventoryTransfer::StackState State{};
     };
 
+    // ADR17-F1: After reconnect, CharacterService::OnConnected already uploaded the pre-compensation
+    // local player inventory to the new server session. Any non-zero player delta applied by
+    // cross-session recovery must also be sent to the new server session in OperationId order.
+    struct PendingNewSessionPlayerSync
+    {
+        Inventory::Entry Stack{};
+        int32_t Delta{};
+        uint64_t OperationId{};
+    };
+
     using InventoryOutbox = InventoryCausalOrder::OrderedOutbox<QueuedInventoryItem, QueuedInventoryBinding>;
 
     InventoryBindingState* ResolveQueuedBinding(const QueuedInventoryBinding& acQueued) noexcept;
@@ -150,6 +161,8 @@ private:
                                  const InventoryTransfer::StackState& acAuthoritative,
                                  const QueuedInventoryBinding* apExpectedBinding, uint64_t aExpectedNativeInstanceId) noexcept;
     void ApplyPlayerDeltaCompensation(const Inventory::Entry& acStack, int32_t aDelta) noexcept;
+    void QueueNewSessionPlayerSync(const Inventory::Entry& acStack, int32_t aDelta, uint64_t aReservedOperationId) noexcept;
+    void ReverseLocalSharedEndpointDelta(const QueuedTransferData& acData) noexcept;
     void RetainObservation(const InventoryTransfer::Endpoint& acBinding, const Inventory::Entry& acStack,
                            const InventoryTransfer::StackState& acState) noexcept;
     void DrainRetainedObservations() noexcept;
@@ -187,5 +200,6 @@ private:
     InventoryOutbox m_inventoryOutbox;
     std::optional<ActiveTransferState> m_activeTransfer;
     std::optional<PendingRecoveryState> m_pendingRecoveryTransfer;
+    std::deque<PendingNewSessionPlayerSync> m_pendingNewSessionPlayerSync;
     std::deque<RetainedObservation> m_retainedObservations;
 };

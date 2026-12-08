@@ -36,10 +36,12 @@
 #include <Structs/AnimationGraphDescriptorManager.h>
 #include <Structs/AnimationVariables.h>
 #include <ActorNativeGuard.h>
+#include <InventoryTransferReconcile.h>
 #include <Messages/InventoryTransfer.h>
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <vector>
 
 namespace
 {
@@ -51,9 +53,12 @@ struct ActivePairedTransferCapture
     uint32_t SourceFormId{};
     uint32_t DestFormId{};
     uint32_t ItemFormId{};
-    bool HasCapturedExtra{};
-    Inventory::Entry CapturedExtra{};
+    GameId BaseId{};
+    bool HasOuterExtra{};
     bool SuppressedNestedAdd{};
+    // ADR17-F4: tracks distinct nested AddObjectToContainer stack buckets so mixed-extra
+    // batch transfers (apExtraList == nullptr, aCount > 1) never collapse heterogeneous stacks.
+    std::vector<Inventory::Entry> NestedBuckets{};
 };
 
 thread_local ActivePairedTransferCapture* t_activePairedTransfer{nullptr};
@@ -64,7 +69,8 @@ struct ScopedPairedTransferSuppression
     ActivePairedTransferCapture* Previous{nullptr};
     bool Active{false};
 
-    ScopedPairedTransferSuppression(bool aEnabled, uint32_t aSrcFormId, uint32_t aDstFormId, uint32_t aItemFormId, bool aHasExtra) noexcept
+    ScopedPairedTransferSuppression(bool aEnabled, uint32_t aSrcFormId, uint32_t aDstFormId, uint32_t aItemFormId,
+                                    GameId aBaseId, bool aHasOuterExtra) noexcept
         : Previous(t_activePairedTransfer)
         , Active(aEnabled)
     {
@@ -73,7 +79,8 @@ struct ScopedPairedTransferSuppression
             State.SourceFormId = aSrcFormId;
             State.DestFormId = aDstFormId;
             State.ItemFormId = aItemFormId;
-            State.HasCapturedExtra = aHasExtra;
+            State.BaseId = aBaseId;
+            State.HasOuterExtra = aHasOuterExtra;
             t_activePairedTransfer = &State;
         }
     }
@@ -141,11 +148,18 @@ bool TESObjectREFR::TrySuppressNestedInventoryAdd(
         return false;
 
     pActive->SuppressedNestedAdd = true;
-    if (!pActive->HasCapturedExtra && apExtraData)
+    if (!pActive->HasOuterExtra)
     {
-        ScopedExtraDataOverride _;
-        TESObjectREFR::GetItemFromExtraData(pActive->CapturedExtra, apExtraData);
-        pActive->HasCapturedExtra = true;
+        Inventory::Entry observed{};
+        observed.BaseId = pActive->BaseId;
+        observed.Count = aCount;
+        if (apExtraData)
+        {
+            ScopedExtraDataOverride _;
+            TESObjectREFR::GetItemFromExtraData(observed, apExtraData);
+            observed.Count = aCount;
+        }
+        InventoryTransferReconcile::RecordNestedTransferBucket(pActive->NestedBuckets, observed);
     }
     return true;
 }
@@ -1410,7 +1424,7 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
     ScopedEquipOverride _;
     ScopedTransferCorrId corrScope(cTrace || isPairedTransfer);
     ScopedPairedTransferSuppression pairedSuppression(
-        isPairedTransfer, apThis->formID, cDstFormId, apItem ? apItem->formID : 0u, cHadOuterExtra);
+        isPairedTransfer, apThis->formID, cDstFormId, apItem ? apItem->formID : 0u, pairedStack.BaseId, cHadOuterExtra);
 
     auto* pResult = TiltedPhoques::ThisCall(RealRemoveInventoryItem, apThis, apResult, apItem, aCount, aReason, apExtraList, apMoveToRef, apDropLoc, apRotate);
 
@@ -1425,40 +1439,76 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
         const int64_t cDstAdded = cEff.TargetDelta > 0 ? cEff.TargetDelta : 0;
         const int64_t cEffectiveMoved = std::min(cSrcRemoved, cDstAdded);
 
-        // If the outer RemoveItem had no ExtraDataList but the nested Add did, adopt its captured extras.
-        if (!cHadOuterExtra && pairedSuppression.State.HasCapturedExtra)
-        {
-            const GameId cSavedBase = pairedStack.BaseId;
-            pairedStack = pairedSuppression.State.CapturedExtra;
-            pairedStack.BaseId = cSavedBase;
-            pairedStack.Count = 0;
-        }
-
         auto& runner = World::Get().GetRunner();
         const uint64_t cSession = runner.CaptureSession();
-        if (cEffectiveMoved > 0 && cEffectiveMoved <= std::numeric_limits<int32_t>::max() &&
-            IsStackEligibleForPairedTransfer(pairedStack))
-        {
-            InventoryTransferEvent transferEvent{};
-            transferEvent.SourceFormId = apThis->formID;
-            transferEvent.DestFormId = cDstFormId;
-            transferEvent.SourceServerId = srcServerId;
-            transferEvent.SourceEpoch = srcEpoch;
-            transferEvent.DestServerId = dstServerId;
-            transferEvent.DestEpoch = dstEpoch;
-            transferEvent.Stack = pairedStack;
-            transferEvent.Stack.Count = 0;
-            transferEvent.Quantity = static_cast<uint32_t>(cEffectiveMoved);
-            transferEvent.IsWithdraw = isWithdraw;
+        int64_t pairedEmitted = 0;
 
-            InventoryMutation::Tracker::Capture postSrcCapture;
-            InventoryMutation::Tracker::Capture postDstCapture;
-            InventoryMutation::QueueTransfer(postSrcCapture, postDstCapture, runner, cSession, std::move(transferEvent));
+        auto emitBucket = [&](Inventory::Entry aStack, int64_t aBucketQty) noexcept
+        {
+            if (aBucketQty <= 0 || aBucketQty > std::numeric_limits<int32_t>::max())
+                return;
+            aStack.BaseId = pairedStack.BaseId;
+            aStack.Count = 0;
+            if (IsStackEligibleForPairedTransfer(aStack))
+            {
+                InventoryTransferEvent transferEvent{};
+                transferEvent.SourceFormId = apThis->formID;
+                transferEvent.DestFormId = cDstFormId;
+                transferEvent.SourceServerId = srcServerId;
+                transferEvent.SourceEpoch = srcEpoch;
+                transferEvent.DestServerId = dstServerId;
+                transferEvent.DestEpoch = dstEpoch;
+                transferEvent.Stack = std::move(aStack);
+                transferEvent.Quantity = static_cast<uint32_t>(aBucketQty);
+                transferEvent.IsWithdraw = isWithdraw;
+
+                InventoryMutation::Tracker::Capture postSrcCapture;
+                InventoryMutation::Tracker::Capture postDstCapture;
+                InventoryMutation::QueueTransfer(postSrcCapture, postDstCapture, runner, cSession, std::move(transferEvent));
+                pairedEmitted += aBucketQty;
+            }
+            else
+            {
+                // Ineligible bucket (e.g., quest/worn extra revealed on nested add): emit exact single-leg pair.
+                Inventory::Entry srcLeg = aStack;
+                srcLeg.Count = -static_cast<int32_t>(aBucketQty);
+                InventoryMutation::Tracker::Capture remSrcCapture;
+                QueueReferenceInventoryChange(remSrcCapture, apThis, InventoryChangeEvent(apThis->formID, std::move(srcLeg), false), apMoveToRef);
+
+                Inventory::Entry dstLeg = aStack;
+                dstLeg.Count = static_cast<int32_t>(aBucketQty);
+                InventoryMutation::Tracker::Capture remDstCapture;
+                QueueReferenceInventoryChange(remDstCapture, apMoveToRef, InventoryChangeEvent(cDstFormId, std::move(dstLeg), false), apThis);
+                pairedEmitted += aBucketQty;
+            }
+        };
+
+        if (cEffectiveMoved > 0)
+        {
+            if (!cHadOuterExtra && pairedSuppression.State.NestedBuckets.size() > 1)
+            {
+                // ADR17-F4: heterogeneous batch transfer — emit per-bucket without collapsing extras.
+                int64_t remaining = cEffectiveMoved;
+                for (auto& bucket : pairedSuppression.State.NestedBuckets)
+                {
+                    if (remaining <= 0)
+                        break;
+                    const int64_t cQty = std::min<int64_t>(remaining, bucket.Count);
+                    emitBucket(bucket, cQty);
+                    remaining -= cQty;
+                }
+            }
+            else
+            {
+                if (!cHadOuterExtra && pairedSuppression.State.NestedBuckets.size() == 1)
+                    pairedStack = pairedSuppression.State.NestedBuckets.front();
+                emitBucket(pairedStack, cEffectiveMoved);
+            }
         }
 
         // Preserve any asymmetric remainder if only one side actually changed.
-        const int64_t cUnpairedSrc = cSrcRemoved - (IsStackEligibleForPairedTransfer(pairedStack) ? cEffectiveMoved : 0);
-        const int64_t cUnpairedDst = cDstAdded - (IsStackEligibleForPairedTransfer(pairedStack) ? cEffectiveMoved : 0);
+        const int64_t cUnpairedSrc = cSrcRemoved - pairedEmitted;
+        const int64_t cUnpairedDst = cDstAdded - pairedEmitted;
         if (cUnpairedSrc > 0 && cUnpairedSrc <= std::numeric_limits<int32_t>::max())
         {
             Inventory::Entry rem = pairedStack;

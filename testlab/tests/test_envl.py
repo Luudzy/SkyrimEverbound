@@ -520,6 +520,17 @@ def test_adr0017_evaluate_conservation_oracle():
         p1_before=0, p2_before=0, src_before={"P1": 1, "P2": 1},
         p1_after=1, p2_after=0, src_after={"P1": 0, "P2": 1},
         expected_total=1,
+        expected_src_before=1,
     )
     assert div["passed"] is False
     assert div["container_consistent"] is False
+
+    # ENVL-F1: pre-race container divergence (setup never replicated to P2) MUST fail closed
+    uncontested = evaluate_conservation(
+        p1_before=0, p2_before=0, src_before={"P1": 1, "P2": 0},
+        p1_after=1, p2_after=0, src_after={"P1": 0, "P2": 0},
+        expected_total=1,
+        expected_src_before=1,
+    )
+    assert uncontested["passed"] is False
+    assert uncontested["pre_race_consistent"] is False

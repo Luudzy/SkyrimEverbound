@@ -84,14 +84,21 @@ def evaluate_conservation(
     p2_after: int,
     src_after: dict[str, int],
     expected_total: int,
+    expected_src_before: int | None = None,
 ) -> dict[str, Any]:
     p1_delta = p1_after - p1_before
     p2_delta = p2_after - p2_before
+    pre_race_consistent = (
+        src_before["P1"] == src_before["P2"]
+        and src_before["P1"] >= 0
+        and (expected_src_before is None or src_before["P1"] == expected_src_before)
+    )
     src_consistent = src_after["P1"] == src_after["P2"]
     total_from_p1_view = p1_after + p2_after + src_after["P1"]
     total_from_p2_view = p1_after + p2_after + src_after["P2"]
     conserved = (
-        src_consistent
+        pre_race_consistent
+        and src_consistent
         and total_from_p1_view == expected_total
         and total_from_p2_view == expected_total
         and p1_after >= 0
@@ -105,6 +112,7 @@ def evaluate_conservation(
         "expected_total": expected_total,
         "observed_total_p1_view": total_from_p1_view,
         "observed_total_p2_view": total_from_p2_view,
+        "pre_race_consistent": pre_race_consistent,
         "container_consistent": src_consistent,
         "duplicated": total_from_p1_view > expected_total or total_from_p2_view > expected_total,
         "lost": total_from_p1_view < expected_total or total_from_p2_view < expected_total,
@@ -166,6 +174,7 @@ def main() -> int:
             p2_after=get_item_count(session, "P2", "0x14", RUBY),
             src_after={r: get_item_count(session, r, CHEST, RUBY) for r in ("P1", "P2")},
             expected_total=s1a_p1_b + s1a_p2_b + s1a_ch_b["P1"],
+            expected_src_before=1,
         )
         s1a["passed"] = bool(s1a["passed"] and (s1a["deltas"]["P1"] + s1a["deltas"]["P2"] == 1) and s1a["after"]["container"] == {"P1": 0, "P2": 0})
         session.rec("s1a_concurrent_1_ruby", **s1a)
@@ -193,6 +202,7 @@ def main() -> int:
             p2_after=get_item_count(session, "P2", "0x14", SAPPHIRE),
             src_after={r: get_item_count(session, r, CHEST, SAPPHIRE) for r in ("P1", "P2")},
             expected_total=s1b_p1_b + s1b_p2_b + s1b_ch_b["P1"],
+            expected_src_before=1,
         )
         s1b["passed"] = bool(s1b["passed"] and (s1b["deltas"]["P1"] + s1b["deltas"]["P2"] == 1) and s1b["after"]["container"] == {"P1": 0, "P2": 0})
         session.rec("s1b_concurrent_1_sapphire_reversed", **s1b)
@@ -219,6 +229,7 @@ def main() -> int:
             p2_after=get_item_count(session, "P2", "0x14", DIAMOND),
             src_after={r: get_item_count(session, r, CHEST, DIAMOND) for r in ("P1", "P2")},
             expected_total=s2_p1_b + s2_p2_b + s2_ch_b["P1"],
+            expected_src_before=2,
         )
         s2["passed"] = bool(s2["passed"] and s2["deltas"]["P1"] == 1 and s2["deltas"]["P2"] == 1)
         session.rec("s2_concurrent_2_diamonds_split", **s2)
@@ -246,6 +257,7 @@ def main() -> int:
             p2_after=get_item_count(session, "P2", "0x14", GARNET),
             src_after={r: get_item_count(session, r, CHEST, GARNET) for r in ("P1", "P2")},
             expected_total=s3_p1_b + s3_p2_b + s3_ch_b["P1"],
+            expected_src_before=2,
         )
         session.rec("s3_concurrent_opposite_directions", **s3)
         summary["tests"]["s3_concurrent_opposite_directions"] = s3
@@ -296,6 +308,7 @@ def main() -> int:
                 p2_after=get_item_count(session, "P2", "0x14", WOLF_PELT),
                 src_after={"P1": get_item_count(session, "P1", w_p1, WOLF_PELT), "P2": get_item_count(session, "P2", w_p2, WOLF_PELT)},
                 expected_total=s5_p1_b + s5_p2_b + s5_c_b["P1"],
+                expected_src_before=1,
             )
             s5["passed"] = bool(s5["passed"] and (s5["deltas"]["P1"] + s5["deltas"]["P2"] == 1) and s5["after"]["container"] == {"P1": 0, "P2": 0})
             s5["w_p1"] = w_p1

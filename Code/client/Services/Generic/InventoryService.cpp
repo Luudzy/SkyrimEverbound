@@ -630,17 +630,28 @@ void InventoryService::OnInventoryTransferEvent(const InventoryTransferEvent& ac
     uint32_t sharedServerId = acEvent.IsWithdraw ? acEvent.SourceServerId : acEvent.DestServerId;
     const uint32_t cSharedEpoch = acEvent.IsWithdraw ? acEvent.SourceEpoch : acEvent.DestEpoch;
 
+    const auto compensateDiscardedTransfer = [&]() noexcept
+    {
+        ApplyPlayerDeltaCompensation(
+            acEvent.Stack,
+            InventoryTransferReconcile::ComputePlayerCompensationDelta(acEvent.Quantity, 0, acEvent.IsWithdraw));
+    };
+
     const entt::entity cPlayerEntity = findEntityByForm(cPlayerFormId);
     auto* pPlayerLocal = cPlayerEntity != entt::null ? m_world.try_get<LocalComponent>(cPlayerEntity) : nullptr;
     if (!pPlayerLocal || cPlayerEpoch == 0 || pPlayerLocal->Id != cPlayerServerId || pPlayerLocal->OwnershipEpoch != cPlayerEpoch)
     {
-        spdlog::debug("Discarded paired inventory transfer {} because local player binding changed", acEvent.OperationId);
+        spdlog::debug("Discarded paired inventory transfer {} because local player binding changed; compensating local delta", acEvent.OperationId);
+        compensateDiscardedTransfer();
         return;
     }
 
     if (InventoryCausalOrder::AdmitLocalChange(acEvent.OperationId, pPlayerLocal->InventoryBinding.CreatedAt) !=
         InventoryCausalOrder::ChangeAdmission::Send)
+    {
+        compensateDiscardedTransfer();
         return;
+    }
 
     // Resolve the shared endpoint (synced container or dead NPC).
     const entt::entity cSharedEntity = findEntityByForm(cSharedFormId);
@@ -670,6 +681,7 @@ void InventoryService::OnInventoryTransferEvent(const InventoryTransferEvent& ac
             if (m_inventoryOutbox.Enqueue(std::move(item), cPlayerQueued) == InventoryOutbox::Submission::Overflow)
             {
                 pPlayerLocal->InventoryBinding.SendFailed = true;
+                compensateDiscardedTransfer();
                 return;
             }
             ++pPlayerLocal->InventoryBinding.QueuedOperations;
@@ -678,7 +690,8 @@ void InventoryService::OnInventoryTransferEvent(const InventoryTransferEvent& ac
         }
         if (!pObject->IsContainer)
         {
-            spdlog::warn("Rejected paired inventory transfer {} targeting non-container object {:X}", acEvent.OperationId, cSharedFormId);
+            spdlog::warn("Rejected paired inventory transfer {} targeting non-container object {:X}; compensating local delta", acEvent.OperationId, cSharedFormId);
+            compensateDiscardedTransfer();
             return;
         }
         sharedServerId = pObject->Id;
@@ -699,14 +712,18 @@ void InventoryService::OnInventoryTransferEvent(const InventoryTransferEvent& ac
         }
         else
         {
-            spdlog::debug("Discarded paired inventory transfer {} for corpse {:X}: ownership changed", acEvent.OperationId, cSharedFormId);
+            spdlog::debug("Discarded paired inventory transfer {} for corpse {:X}: ownership changed; compensating local delta", acEvent.OperationId, cSharedFormId);
+            compensateDiscardedTransfer();
             return;
         }
     }
 
     if (InventoryCausalOrder::AdmitLocalChange(acEvent.OperationId, pSharedBinding->CreatedAt) !=
         InventoryCausalOrder::ChangeAdmission::Send)
+    {
+        compensateDiscardedTransfer();
         return;
+    }
 
     QueuedTransferData transferData{};
     transferData.SessionToken = sessionToken;
@@ -835,6 +852,56 @@ void InventoryService::ApplyPlayerDeltaCompensation(const Inventory::Entry& acSt
     spdlog::info("ADR-0017 player delta compensation: item {:X}:{:X} delta {}",
                  acStack.BaseId.ModId, acStack.BaseId.BaseId, aDelta);
     ApplyExactStackDelta(pPlayer, acStack, aDelta);
+}
+
+void InventoryService::QueueNewSessionPlayerSync(
+    const Inventory::Entry& acStack, int32_t aDelta, uint64_t aReservedOperationId) noexcept
+{
+    if (!InventoryTransferReconcile::ShouldSyncPlayerCompensationToNewSession(true, aDelta))
+        return;
+    constexpr size_t kMaxPendingPlayerSync = 16;
+    if (m_pendingNewSessionPlayerSync.size() >= kMaxPendingPlayerSync)
+        m_pendingNewSessionPlayerSync.pop_front();
+    PendingNewSessionPlayerSync sync{};
+    sync.Stack = acStack;
+    sync.Delta = aDelta;
+    sync.OperationId = aReservedOperationId != 0 ? aReservedOperationId : InventoryMutation::NextStamp();
+    m_pendingNewSessionPlayerSync.push_back(std::move(sync));
+}
+
+void InventoryService::ReverseLocalSharedEndpointDelta(const QueuedTransferData& acData) noexcept
+{
+    if (!ResolveQueuedBinding(acData.SharedBinding))
+        return;
+    const uint32_t cSharedFormId = acData.IsWithdraw ? acData.SourceFormId : acData.DestFormId;
+    const uint32_t cClamped = std::min<uint32_t>(
+        acData.CapturedQuantity, static_cast<uint32_t>(std::numeric_limits<int32_t>::max()));
+    const int32_t cReverseDelta = acData.IsWithdraw ? static_cast<int32_t>(cClamped) : -static_cast<int32_t>(cClamped);
+    if (cReverseDelta == 0)
+        return;
+
+    if (acData.SharedBinding.OwnershipEpoch == 0)
+    {
+        auto* pObject = m_world.try_get<ObjectComponent>(acData.SharedBinding.Entity);
+        auto* pRef = Cast<TESObjectREFR>(TESForm::GetById(cSharedFormId));
+        if (!pObject || !pObject->IsContainer || !pRef || Cast<Actor>(pRef) || !pRef->baseForm ||
+            pRef->baseForm->formType != FormType::Container)
+            return;
+        spdlog::info("ADR-0017 RecoveryRequired container {:X} local reverse delta {}", cSharedFormId, cReverseDelta);
+        ApplyExactStackDelta(pRef, acData.Request.Stack, cReverseDelta);
+        return;
+    }
+
+    if (auto* pRemote = m_world.try_get<RemoteComponent>(acData.SharedBinding.Entity))
+    {
+        if (acData.SharedNativeInstanceId != 0 && pRemote->CachedReference.InstanceId != acData.SharedNativeInstanceId)
+            return;
+    }
+    auto* pActor = Cast<Actor>(TESForm::GetById(cSharedFormId));
+    if (!pActor || pActor->formID == 0x14 || !pActor->GetNiNode())
+        return;
+    spdlog::info("ADR-0017 RecoveryRequired corpse {:X} local reverse delta {}", cSharedFormId, cReverseDelta);
+    ApplyExactStackDelta(pActor, acData.Request.Stack, cReverseDelta);
 }
 
 void InventoryService::ReconcileSharedEndpoint(
@@ -1041,22 +1108,24 @@ void InventoryService::FlushInventoryOutbox() noexcept
     {
         if (!(m_transport.GetCapabilities() & kCapInventoryTransfer))
         {
-            ApplyPlayerDeltaCompensation(
-                m_pendingRecoveryTransfer->OriginalRequest.Stack,
-                InventoryTransferReconcile::ComputePlayerCompensationDelta(
-                    m_pendingRecoveryTransfer->CapturedQuantity, 0, m_pendingRecoveryTransfer->IsWithdraw));
+            const int32_t cDelta = InventoryTransferReconcile::ComputePlayerCompensationDelta(
+                m_pendingRecoveryTransfer->CapturedQuantity, 0, m_pendingRecoveryTransfer->IsWithdraw);
+            ApplyPlayerDeltaCompensation(m_pendingRecoveryTransfer->OriginalRequest.Stack, cDelta);
+            QueueNewSessionPlayerSync(m_pendingRecoveryTransfer->OriginalRequest.Stack, cDelta,
+                                      m_pendingRecoveryTransfer->ReservedSyncOperationId);
             m_pendingRecoveryTransfer.reset();
         }
         else if (now >= m_pendingRecoveryTransfer->NextRetryAt)
         {
             if (m_pendingRecoveryTransfer->Attempts >= kMaxRecoveryAttempts)
             {
-                spdlog::warn("ADR-0017 cross-session recovery timed out for op {}; compensating local player delta",
+                spdlog::warn("ADR-0017 cross-session recovery timed out for op {}; compensating local player delta and syncing to new session",
                              m_pendingRecoveryTransfer->OriginalRequest.Transfer.OperationId);
-                ApplyPlayerDeltaCompensation(
-                    m_pendingRecoveryTransfer->OriginalRequest.Stack,
-                    InventoryTransferReconcile::ComputePlayerCompensationDelta(
-                        m_pendingRecoveryTransfer->CapturedQuantity, 0, m_pendingRecoveryTransfer->IsWithdraw));
+                const int32_t cDelta = InventoryTransferReconcile::ComputePlayerCompensationDelta(
+                    m_pendingRecoveryTransfer->CapturedQuantity, 0, m_pendingRecoveryTransfer->IsWithdraw);
+                ApplyPlayerDeltaCompensation(m_pendingRecoveryTransfer->OriginalRequest.Stack, cDelta);
+                QueueNewSessionPlayerSync(m_pendingRecoveryTransfer->OriginalRequest.Stack, cDelta,
+                                          m_pendingRecoveryTransfer->ReservedSyncOperationId);
                 m_pendingRecoveryTransfer.reset();
             }
             else
@@ -1076,6 +1145,53 @@ void InventoryService::FlushInventoryOutbox() noexcept
         {
             return;
         }
+    }
+
+    // Phase 0.5 (ADR17-F1): synchronize any cross-session player compensation delta to the new server
+    // session once local player 0x14 is bound, before flushing subsequent operations.
+    while (!m_pendingNewSessionPlayerSync.empty())
+    {
+        auto view = m_world.view<FormIdComponent, LocalComponent>();
+        LocalComponent* pPlayerLocal = nullptr;
+        for (auto entity : view)
+        {
+            if (view.get<FormIdComponent>(entity).Id == 0x14)
+            {
+                pPlayerLocal = &view.get<LocalComponent>(entity);
+                break;
+            }
+        }
+        if (!pPlayerLocal || pPlayerLocal->OwnershipEpoch == 0)
+            return; // Wait until AssignCharacterResponse binds local player 0x14 in the new session.
+
+        auto& sync = m_pendingNewSessionPlayerSync.front();
+
+        RequestInventoryChanges syncReq{};
+        syncReq.ServerId = pPlayerLocal->Id;
+        syncReq.OwnershipEpoch = pPlayerLocal->OwnershipEpoch;
+        syncReq.Item = sync.Stack;
+        syncReq.Item.Count = sync.Delta;
+        syncReq.Drop = false;
+        syncReq.UpdateClients = true;
+        syncReq.OperationId = sync.OperationId;
+
+        const SendOutcome outcome = m_transport.SendWithOutcome(syncReq);
+        if (outcome == SendOutcome::Admitted)
+        {
+            pPlayerLocal->InventoryBinding.LastSentOperation =
+                std::max(pPlayerLocal->InventoryBinding.LastSentOperation, sync.OperationId);
+            spdlog::info("ADR-0017 synced cross-session player compensation op {} (item {:X}:{:X}, delta {}) to new session",
+                         sync.OperationId, sync.Stack.BaseId.ModId, sync.Stack.BaseId.BaseId, sync.Delta);
+            m_pendingNewSessionPlayerSync.pop_front();
+            continue;
+        }
+        if (outcome == SendOutcome::ExceedsMessageCapacity)
+        {
+            pPlayerLocal->InventoryBinding.SendFailed = true;
+            m_pendingNewSessionPlayerSync.pop_front();
+            continue;
+        }
+        return; // Transient refusal: retry on next update before flushing later ops.
     }
 
     // Phase 1: progress the active in-flight paired transfer (at most one per session).
@@ -1251,6 +1367,9 @@ void InventoryService::OnConnected(const ConnectedEvent&) noexcept
 void InventoryService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
     m_retainedObservations.clear();
+    // On disconnect, any unsent new-session player sync already applied locally to 0x14 will be
+    // included in the next session's AssignCharacterRequest InitialInventory automatically.
+    m_pendingNewSessionPlayerSync.clear();
 
     if (m_activeTransfer)
     {
@@ -1263,6 +1382,9 @@ void InventoryService::OnDisconnected(const DisconnectedEvent&) noexcept
             rec.OriginalRequest = m_activeTransfer->Data.Request;
             rec.CapturedQuantity = m_activeTransfer->Data.CapturedQuantity;
             rec.IsWithdraw = m_activeTransfer->Data.IsWithdraw;
+            // Reserve a strictly earlier OperationId before any new-session operation can be stamped,
+            // so Phase 0.5 compensation sync always precedes new-session outbox operations on the server.
+            rec.ReservedSyncOperationId = InventoryMutation::NextStamp();
             m_pendingRecoveryTransfer.emplace(std::move(rec));
             spdlog::info("Session ended with unresolved paired transfer {}; armed cross-session recovery query",
                          m_pendingRecoveryTransfer->OriginalRequest.Transfer.OperationId);
@@ -1315,6 +1437,8 @@ void InventoryService::OnNotifyInventoryTransferResult(const NotifyInventoryTran
         spdlog::info("ADR-0017 cross-session recovery op {} resolved: result={} applied={}/{} player_delta={}",
                      acMessage.Transfer.OperationId, static_cast<int>(acMessage.Result), cApplied, cCaptured, cPlayerDelta);
         ApplyPlayerDeltaCompensation(m_pendingRecoveryTransfer->OriginalRequest.Stack, cPlayerDelta);
+        QueueNewSessionPlayerSync(m_pendingRecoveryTransfer->OriginalRequest.Stack, cPlayerDelta,
+                                  m_pendingRecoveryTransfer->ReservedSyncOperationId);
         m_pendingRecoveryTransfer.reset();
         FlushInventoryOutbox();
         return;
@@ -1331,6 +1455,35 @@ void InventoryService::OnNotifyInventoryTransferResult(const NotifyInventoryTran
     {
         spdlog::warn("Ignored inconsistent NotifyInventoryTransferResult op {}: applied {} > captured {}",
                      acMessage.Transfer.OperationId, acMessage.AppliedQuantity, data.CapturedQuantity);
+        return;
+    }
+
+    // ADR17-F3: RecoveryRequired in a live session means the server did not store this operation
+    // (stale/altered intent or server-side precondition). Reverse both local optimistic legs without
+    // sending a spurious InventoryTransferApplied receipt, and unblock the outbox.
+    if (acMessage.Result == InventoryTransfer::Result::RecoveryRequired)
+    {
+        const int32_t cPlayerDelta = InventoryTransferReconcile::ComputePlayerCompensationDelta(
+            data.CapturedQuantity, 0, data.IsWithdraw);
+        spdlog::warn("ADR-0017 live transfer op {} returned RecoveryRequired; reversing local player (delta {}) and shared endpoint without receipt",
+                     acMessage.Transfer.OperationId, cPlayerDelta);
+        ApplyPlayerDeltaCompensation(data.Request.Stack, cPlayerDelta);
+        ReverseLocalSharedEndpointDelta(data);
+        if (auto* pPlayerBinding = ResolveQueuedBinding(m_activeTransfer->PlayerBinding))
+        {
+            pPlayerBinding->SendFailed = true;
+            if (pPlayerBinding->QueuedOperations != 0)
+                --pPlayerBinding->QueuedOperations;
+        }
+        if (auto* pSharedBinding = ResolveQueuedBinding(data.SharedBinding))
+        {
+            pSharedBinding->SendFailed = true;
+            if (pSharedBinding->QueuedOperations != 0)
+                --pSharedBinding->QueuedOperations;
+        }
+        m_activeTransfer.reset();
+        DrainRetainedObservations();
+        FlushInventoryOutbox();
         return;
     }
 

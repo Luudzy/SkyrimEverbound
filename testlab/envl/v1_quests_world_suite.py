@@ -134,11 +134,10 @@ def main() -> int:
         summary["tests"]["q1_pinv1_pinv3_equip_consume_reconnect"] = q1
 
         # Q2: Protagonist Mode Matrix (MS13 + MQ104 + Riften Gate 0xAA0B3 exclusion)
-        p2_pid_matches = [int(m) for m in re.findall(r"New player '[^']*' \[[^\]]+\] connected.*?id[:\s=]+(\d+)", srv_log_q1, re.I)]
-        p2_player_id = p2_pid_matches[-1] if p2_pid_matches else 3
+        # After P2 reconnects, P2 receives playerId 3 on a fresh server (invite both 2 and 3 to be deterministic).
         session.eval_ui("P1", "skyrimtogether.launchParty('1'); 'ok'")
         time.sleep(1.5)
-        for cand_id in (2, 3, p2_player_id):
+        for cand_id in (2, 3):
             session.eval_ui("P1", f"skyrimtogether.createPartyInvite({cand_id}, '1'); 'ok'")
             time.sleep(0.5)
         time.sleep(1.0)

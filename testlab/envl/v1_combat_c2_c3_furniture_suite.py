@@ -3,14 +3,15 @@
 Hardened against EVB-REV-V1-ENVL-PROBES-01:
 - T1: strictly requires P2 CEF DOM receipt (`p2_ui_received is True`), P1 send, and zero parse errors.
 - T2: requires mounted P2 + `#334` refusal log.
-- T3: strictly requires observed HP reduction on P1 wolf from non-owner Firebolt before kill + dead convergence.
-- T4: strictly verifies remote 3D unload/absence while away, deferred recovery on return, AND post-return corpse loot parity.
-- T5: verifies Delphine/Orgnar pose parity + essential bleedout (`p1_bleeding_out` or `<40 HP`) with P2 clamped alive (`p2_hp > 0`).
+- T3: strictly requires observed HP reduction on P1 wolf from non-owner DamageActorValue before kill + dead convergence.
+- T4: strictly verifies remote 3D unload/absence while away, target-anchored deferred recovery on return, AND post-return corpse loot parity.
+- T5: verifies Delphine/Orgnar pose parity + essential bleedout (`p1_bleeding_out` or `<40 HP`) with P2 clamped alive (`p2_hp > 0`) and post-recovery convergence (`rec_dist < 25.0`).
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -140,7 +141,7 @@ def main() -> int:
         session.rec("t2_pup334_mounted_teleport", **t2)
         summary["tests"]["t2_pup334_mounted_teleport"] = t2
 
-        # T3: Non-owner Combat Magic (Firebolt) + HP change proof + Wolf Ragdoll
+        # T3: Non-owner Combat Damage (DamageActorValue) + HP change proof + Wolf Ragdoll
         session.db["P1"].call_tool("console", {"command": "player.placeatme 00023ABE 1"})
         wolf_p1 = wait_until(lambda: find_temp_by_base(session, "P1", "23ABE"), 15.0, 0.5)
         wolf_p2 = wait_until(lambda: find_temp_by_base(session, "P2", "23ABE"), 15.0, 0.5)
@@ -197,10 +198,26 @@ def main() -> int:
             time.sleep(8.0)
             bandit_p2_ret = wait_until(lambda: find_temp_by_base(session, "P2", "B6CE1"), 15.0, 0.5)
             logs_t4 = session.read_new_client_logs()
-            recovery_logged = any(
-                marker in logs_t4.get("P2", "")
-                for marker in ("WaitingFor3D", "KillAfter", "PendingRemoteDeath", "Applied 3D")
-            )
+            p2_t4_log = logs_t4.get("P2", "")
+            target_hex = bandit_p2_ret[2:] if bandit_p2_ret and bandit_p2_ret.lower().startswith("0x") else (bandit_p2_ret or "")
+            target_sid = None
+            if target_hex:
+                m_spawn = re.search(
+                    rf"CharacterSpawnRequest,\s*server id:\s*([0-9A-Fa-f]+),\s*form id:\s*0*{re.escape(target_hex.lstrip('0'))}\b",
+                    p2_t4_log,
+                    re.I,
+                )
+                if m_spawn:
+                    target_sid = m_spawn.group(1)
+            # ENVL-F2: anchor recovery verification to the target bandit's FormID or correlated ServerId.
+            recovery_logged = False
+            if target_hex:
+                form_pat = rf"0*{re.escape(target_hex.lstrip('0'))}\b"
+                for line in p2_t4_log.splitlines():
+                    if any(m in line for m in ("WaitingFor3D", "KillAfter", "PendingRemoteDeath", "Applied 3D", "dead: true")):
+                        if re.search(form_pat, line, re.I) or (target_sid and re.search(rf"\b0*{re.escape(target_sid.lstrip('0') or '0')}\b", line, re.I)):
+                            recovery_logged = True
+                            break
             s1_b = capture_actor_snapshot(session, "P1", bandit_p1)
             s2_b = capture_actor_snapshot(session, "P2", bandit_p2_ret) if bandit_p2_ret else {}
             dist_b = vec_dist(s1_b.get("ref_pos"), s2_b.get("ref_pos")) if bandit_p2_ret else None
@@ -296,6 +313,8 @@ def main() -> int:
                 and hp_bleed_p2 > 0.0
                 and d1_rec.get("alive") is True
                 and d2_rec.get("alive") is True
+                and rec_dist is not None
+                and rec_dist < 25.0
                 and (npc_checks["Delphine"]["ref_dist"] is not None and npc_checks["Delphine"]["ref_dist"] < 25.0)
                 and (npc_checks["Orgnar"]["ref_dist"] is not None and npc_checks["Orgnar"]["ref_dist"] < 25.0)
             ),

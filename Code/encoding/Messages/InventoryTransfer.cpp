@@ -2,6 +2,7 @@
 #include <ReadCount.h>
 #include <TiltedCore/ViewBuffer.hpp>
 
+#include <algorithm>
 #include <array>
 #include <limits>
 
