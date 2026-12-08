@@ -15,6 +15,8 @@ void AuthenticationResponse::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter
     Serialization::WriteVarInt(aWriter, ProtocolVersion);
     Serialization::WriteVarInt(aWriter, Capabilities);
     Serialization::WriteVarInt(aWriter, Settings.ProtagonistMode ? 1u : 0u);
+    if (Type == ResponseType::kAccepted && (Capabilities & kCapInventoryTransfer))
+        TransferSession.Serialize(aWriter);
 }
 
 void AuthenticationResponse::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -30,6 +32,7 @@ void AuthenticationResponse::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRead
     Settings.ProtagonistMode = false;
     ProtocolVersion = 0;
     Capabilities = 0;
+    TransferSession = {};
     if (HasRemainingBits(aReader, 8))
     {
         ProtocolVersion = static_cast<uint32_t>(Serialization::ReadVarInt(aReader) & 0xFFFFFFFF);
@@ -38,4 +41,6 @@ void AuthenticationResponse::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRead
         if (HasRemainingBits(aReader, 8))
             Settings.ProtagonistMode = Serialization::ReadVarInt(aReader) == 1;
     }
+    if (Type == ResponseType::kAccepted && (Capabilities & kCapInventoryTransfer))
+        TransferSession.Deserialize(aReader);
 }

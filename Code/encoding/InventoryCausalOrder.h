@@ -49,6 +49,13 @@ public:
         TBinding Binding;
     };
 
+    enum class SendDisposition
+    {
+        Admitted,
+        RetryLater,
+        Unrepresentable
+    };
+
     // aSend(const TRequest&) returns true when the transport admitted the request.
     template<class TSend>
     Submission Submit(TRequest aRequest, TBinding aBinding, TSend&& aSend)
@@ -61,10 +68,22 @@ public:
         return Submission::Queued;
     }
 
-    // Sends queued requests in order and stops at the first refusal. aValid(const TBinding&) false discards an entry
-    // whose binding was replaced (the server would reject its epoch); later entries still go.
-    template<class TValid, class TSend, class TAdmitted, class TDiscarded>
-    size_t Flush(TValid&& aValid, TSend&& aSend, TAdmitted&& aAdmitted, TDiscarded&& aDiscarded)
+    // Always appends to the tail without attempting an immediate send (used when a paired transfer
+    // or cross-session recovery holds the causal head).
+    Submission Enqueue(TRequest aRequest, TBinding aBinding)
+    {
+        if (m_entries.size() >= kCapacity)
+            return Submission::Overflow;
+        m_entries.push_back({std::move(aRequest), std::move(aBinding)});
+        return Submission::Queued;
+    }
+
+    // Sends queued requests in order, stopping on transient transport refusal (RetryLater),
+    // discarding replaced bindings, and unblocking permanently unrepresentable heads (Astra I3)
+    // via aUnrepresentable so unrelated targets are never wedged up to kCapacity.
+    template<class TValid, class TSend, class TAdmitted, class TDiscarded, class TUnrepresentable>
+    size_t FlushWithDisposition(TValid&& aValid, TSend&& aSend, TAdmitted&& aAdmitted, TDiscarded&& aDiscarded,
+                                TUnrepresentable&& aUnrepresentable)
     {
         size_t sent = 0;
         while (!m_entries.empty())
@@ -76,13 +95,35 @@ public:
                 m_entries.pop_front();
                 continue;
             }
-            if (!aSend(static_cast<const TRequest&>(front.Request)))
+            const SendDisposition cDisposition = aSend(static_cast<const TRequest&>(front.Request));
+            if (cDisposition == SendDisposition::RetryLater)
                 break;
+            if (cDisposition == SendDisposition::Unrepresentable)
+            {
+                aUnrepresentable(static_cast<const Entry&>(front));
+                m_entries.pop_front();
+                continue;
+            }
             aAdmitted(static_cast<const Entry&>(front));
             m_entries.pop_front();
             ++sent;
         }
         return sent;
+    }
+
+    // Sends queued requests in order and stops at the first refusal. aValid(const TBinding&) false discards an entry
+    // whose binding was replaced (the server would reject its epoch); later entries still go.
+    template<class TValid, class TSend, class TAdmitted, class TDiscarded>
+    size_t Flush(TValid&& aValid, TSend&& aSend, TAdmitted&& aAdmitted, TDiscarded&& aDiscarded)
+    {
+        return FlushWithDisposition(
+            std::forward<TValid>(aValid),
+            [&aSend](const TRequest& acRequest)
+            {
+                return aSend(acRequest) ? SendDisposition::Admitted : SendDisposition::RetryLater;
+            },
+            std::forward<TAdmitted>(aAdmitted), std::forward<TDiscarded>(aDiscarded),
+            [](const Entry&) {});
     }
 
     // The session ended: queued requests can no longer be delivered.
@@ -94,6 +135,7 @@ public:
         m_entries.clear();
     }
 
+    [[nodiscard]] const std::deque<Entry>& Entries() const noexcept { return m_entries; }
     [[nodiscard]] bool Empty() const noexcept { return m_entries.empty(); }
     [[nodiscard]] size_t Size() const noexcept { return m_entries.size(); }
 

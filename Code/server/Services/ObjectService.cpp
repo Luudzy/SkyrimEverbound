@@ -95,7 +95,7 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
     if (!acMessage.pPlayer)
         return;
 
-    auto view = m_world.view<FormIdComponent, ObjectComponent, InventoryComponent>();
+    auto view = m_world.view<FormIdComponent, ObjectComponent>();
     const auto& senderCell = acMessage.pPlayer->GetCellComponent();
 
     AssignObjectsResponse response;
@@ -140,9 +140,13 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
 
             auto& objectComponent = view.get<ObjectComponent>(*iter);
             objectData.CurrentLockData = objectComponent.CurrentLockData;
+            objectData.IsContainer = objectComponent.IsContainer;
 
-            auto& inventoryComponent = view.get<InventoryComponent>(*iter);
-            objectData.CurrentInventory = inventoryComponent.GetContent();
+            if (objectComponent.IsContainer)
+            {
+                if (const auto* pInventoryComponent = m_world.try_get<InventoryComponent>(*iter))
+                    objectData.CurrentInventory = pInventoryComponent->GetContent();
+            }
 
             objectData.IsSenderFirst = false;
 
@@ -154,17 +158,21 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
 
             m_world.emplace<FormIdComponent>(cEntity, object.Id);
 
-            auto& objectComponent = m_world.emplace<ObjectComponent>(cEntity, acMessage.pPlayer->GetId());
+            auto& objectComponent = m_world.emplace<ObjectComponent>(cEntity, acMessage.pPlayer->GetId(), object.IsContainer);
             objectComponent.CurrentLockData = object.CurrentLockData;
 
             m_world.emplace<CellIdComponent>(cEntity, object.CellId, object.WorldSpaceId, object.CurrentCoords);
-            auto& inventoryComp = m_world.emplace<InventoryComponent>(cEntity);
-            inventoryComp.Replace(object.CurrentInventory);
+            if (object.IsContainer)
+            {
+                auto& inventoryComp = m_world.emplace<InventoryComponent>(cEntity);
+                inventoryComp.Replace(object.CurrentInventory);
+            }
 
             ObjectData objectData;
             objectData.Id = object.Id;
             objectData.ServerId = World::ToInteger(cEntity);
             objectData.IsSenderFirst = true;
+            objectData.IsContainer = object.IsContainer;
 
             response.Objects.push_back(objectData);
         }

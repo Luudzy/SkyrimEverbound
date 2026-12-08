@@ -32,6 +32,8 @@
 #include <Messages/RequestInventorySnapshot.h>
 #include <Messages/NotifyInventorySnapshot.h>
 #include <Messages/InventoryCorrectionApplied.h>
+#include <Messages/InventoryTransfer.h>
+#include <Protocol.h>
 #include <Messages/NotifyOwnershipTransfer.h>
 #include <Messages/RequestInventoryChanges.h>
 #include <Messages/NotifyInventoryChanges.h>
@@ -306,8 +308,9 @@ public:
             req.ProtocolVersion = 0;
             req.Capabilities = 0;
         }
-        if (m_mode != "inv-origin-burst" && m_mode != "inv-origin-converge" && m_mode != "valid")
-            req.Capabilities &= ~(kCapCausalInventoryCorrection | kCapInventoryCorrectionRevision);
+        const bool cIsTransferMode = m_mode.rfind("inv-transfer-", 0) == 0;
+        if (m_mode != "inv-origin-burst" && m_mode != "inv-origin-converge" && m_mode != "valid" && !cIsTransferMode)
+            req.Capabilities &= ~(kCapCausalInventoryCorrection | kCapInventoryCorrectionRevision | kCapInventoryTransfer);
         req.WorldSpaceId = GameId{0, 0x3C}; // Tamriel
         req.CellId = GameId{0, 0x9644};
         if (m_mode.rfind("health-far:", 0) == 0)
@@ -491,6 +494,7 @@ public:
         obj.Id = GameId{0, baseId};
         obj.CellId = GameId{0, 0x9644};
         obj.WorldSpaceId = GameId{0, 0x3C};
+        obj.IsContainer = true;
         if (initialGold != 0)
             obj.CurrentInventory.Entries.push_back(MakeGoldEntry(initialGold));
         return obj;
@@ -660,14 +664,52 @@ public:
         {
             auto pResp = CastUnique<AuthenticationResponse>(std::move(pMessage));
             m_gotAuthResponse = true;
-            m_negotiatedCapabilities = pResp->Capabilities & kProtocolCapabilities;
+            m_negotiatedCapabilities = Protocol::NegotiateCapabilities(pResp->Capabilities, kProtocolCapabilities);
+            m_transferSession = pResp->TransferSession;
             m_authResponseTime = std::chrono::steady_clock::now();
             std::cout << "[client] AuthenticationResponse: Type=" << ResponseTypeToStr(pResp->Type)
                       << " Version=" << pResp->Version.c_str()
                       << " PlayerId=" << pResp->PlayerId
+                      << " Capabilities=0x" << std::hex << m_negotiatedCapabilities << std::dec
+                      << " TransferSession=" << m_transferSession.SessionId
                       << " ModsCount=" << pResp->UserMods.ModList.size()
                       << " Difficulty=" << pResp->Settings.Difficulty << " ProtagonistMode=" << pResp->Settings.ProtagonistMode
                       << "\n" << std::flush;
+
+            if (pResp->Type == AuthenticationResponse::ResponseType::kAccepted && m_mode.rfind("inv-transfer-", 0) == 0)
+            {
+                if (m_mode == "inv-transfer-recover" && !m_profileReleaseFile.empty())
+                {
+                    FILE* fp = std::fopen(m_profileReleaseFile.string().c_str(), "r");
+                    if (fp)
+                    {
+                        unsigned long long sid = 0, sh = 0, sl = 0, op = 0;
+                        unsigned int srcId = 0, srcEp = 0, dstId = 0, dstEp = 0, qty = 1;
+                        if (std::fscanf(fp, "%llu %llu %llu %llu %u %u %u %u %u", &sid, &sh, &sl, &op, &srcId, &srcEp, &dstId, &dstEp, &qty) == 9)
+                        {
+                            RequestInventoryTransferRecovery rec{};
+                            rec.OriginalSession = {sid, sh, sl};
+                            rec.OriginalRequest.Transfer = {sid, op, {srcId, srcEp}, {dstId, dstEp}};
+                            rec.OriginalRequest.Stack = MakeGoldEntry(0);
+                            rec.OriginalRequest.Quantity = qty;
+                            SendMsg(rec);
+                            std::cout << "[client] TRANSFER_RECOVERY_SENT sid=" << sid << " op=" << op << '\n' << std::flush;
+                        }
+                        std::fclose(fp);
+                    }
+                }
+                else
+                {
+                    EnterInteriorCellRequest enter{};
+                    enter.CellId = {0, 0x9644u};
+                    SendMsg(enter);
+                    auto playerAssign = MakePlayerAssignRequest(7701);
+                    playerAssign.WorldSpaceId = {};
+                    playerAssign.CellId = {0, 0x9644u};
+                    playerAssign.CurrentActorData.InitialInventory.Entries.push_back(MakeGoldEntry(5));
+                    SendMsg(playerAssign);
+                }
+            }
 
             if ((m_mode == "replication-source" || m_mode == "replication-observer") &&
                 pResp->Type == AuthenticationResponse::ResponseType::kAccepted)
@@ -1305,6 +1347,33 @@ public:
                 SendMsg(anim);
             }
 
+            if (m_mode == "inv-transfer-door" && pResp->Objects.size() >= 2 && m_hasTransferPlayer && !m_sentInvSetup)
+            {
+                m_sentInvSetup = true;
+                uint32_t doorServerId = 0;
+                for (const auto& obj : pResp->Objects)
+                {
+                    if (obj.Id.BaseId == 0x77002u)
+                        doorServerId = obj.ServerId;
+                }
+                RequestInventoryTransfer req{};
+                req.Transfer = {m_transferSession.SessionId, 100, {m_transferPlayerServerId, m_transferPlayerEpoch}, {doorServerId, 0}};
+                req.Stack = MakeGoldEntry(0);
+                req.Quantity = 1;
+                SendMsg(req);
+            }
+
+            if (m_mode == "inv-transfer-race" && !pResp->Objects.empty() && m_hasTransferPlayer && !m_sentInvSetup)
+            {
+                m_sentInvSetup = true;
+                const uint32_t cChestServerId = pResp->Objects.front().ServerId;
+                RequestInventoryTransfer req{};
+                req.Transfer = {m_transferSession.SessionId, 101, {cChestServerId, 0}, {m_transferPlayerServerId, m_transferPlayerEpoch}};
+                req.Stack = MakeGoldEntry(0);
+                req.Quantity = 1;
+                SendMsg(req);
+            }
+
             if (m_mode == "inv-delta-bounds" && pResp->Objects.size() == 1)
             {
                 const auto& object = pResp->Objects.front();
@@ -1858,6 +1927,27 @@ public:
                 SendMsg(PlayerRespawnRequest{});
                 m_actionTime = std::chrono::steady_clock::now();
             }
+            else if ((m_mode == "inv-transfer-door" || m_mode == "inv-transfer-race") && pResp->Cookie == 7701)
+            {
+                m_hasTransferPlayer = true;
+                m_transferPlayerServerId = pResp->ServerId;
+                m_transferPlayerEpoch = pResp->OwnershipEpoch;
+                AssignObjectsRequest req{};
+                ObjectData chest = MakeTestObject(0x77001u, 1);
+                chest.CellId = {0, 0x9644u};
+                chest.WorldSpaceId = {};
+                req.Objects.push_back(chest);
+                if (m_mode == "inv-transfer-door")
+                {
+                    ObjectData door{};
+                    door.Id = {0, 0x77002u};
+                    door.CellId = {0, 0x9644u};
+                    door.WorldSpaceId = {};
+                    door.IsContainer = false;
+                    req.Objects.push_back(door);
+                }
+                SendMsg(req);
+            }
             else if ((m_mode == "obj-host" || m_mode == "obj-guest" || m_mode == "obj-intruder") && pResp->Cookie == 911)
             {
                 m_objPlayerServerId = pResp->ServerId;
@@ -2152,6 +2242,72 @@ public:
                 m_originConvergeStage = 4;
                 m_actionTime = std::chrono::steady_clock::now();
             }
+            return;
+        }
+
+        if (opcode == kNotifyInventoryTransferResult)
+        {
+            const auto pRes = CastUnique<NotifyInventoryTransferResult>(std::move(pMessage));
+            const char* pResultStr = pRes->Result == InventoryTransfer::Result::Applied ? "Applied"
+                : (pRes->Result == InventoryTransfer::Result::Rejected ? "Rejected" : "RecoveryRequired");
+            std::cout << "[client] TRANSFER_RESULT: SessionId=" << pRes->Transfer.SessionId
+                      << " Op=" << pRes->Transfer.OperationId
+                      << " Result=" << pResultStr
+                      << " AppliedQty=" << pRes->AppliedQuantity
+                      << " SrcCount=" << (pRes->Source ? static_cast<long long>(pRes->Source->Count) : -1ll)
+                      << " SrcRev=" << (pRes->Source ? pRes->Source->Revision : 0ull)
+                      << " DstCount=" << (pRes->Destination ? static_cast<long long>(pRes->Destination->Count) : -1ll)
+                      << " DstRev=" << (pRes->Destination ? pRes->Destination->Revision : 0ull)
+                      << '\n' << std::flush;
+
+            if (m_mode == "inv-transfer-door" && pRes->Transfer.OperationId == 100 && !m_transferDone)
+            {
+                InventoryTransferApplied ack{};
+                ack.Transfer = pRes->Transfer;
+                SendMsg(ack);
+                m_transferDone = true;
+            }
+            else if (m_mode == "inv-transfer-race" && pRes->Transfer.OperationId == 101)
+            {
+                if (!m_profileReleaseFile.empty())
+                {
+                    if (FILE* fp = std::fopen(m_profileReleaseFile.string().c_str(), "w"))
+                    {
+                        std::fprintf(fp, "%llu %llu %llu %llu %u %u %u %u %u\n",
+                                     static_cast<unsigned long long>(m_transferSession.SessionId),
+                                     static_cast<unsigned long long>(m_transferSession.SecretHigh),
+                                     static_cast<unsigned long long>(m_transferSession.SecretLow),
+                                     static_cast<unsigned long long>(pRes->Transfer.OperationId),
+                                     pRes->Transfer.Source.ServerId,
+                                     pRes->Transfer.Source.OwnershipEpoch,
+                                     pRes->Transfer.Destination.ServerId,
+                                     pRes->Transfer.Destination.OwnershipEpoch,
+                                     1u);
+                        std::fclose(fp);
+                    }
+                }
+                if (m_claimId != 99) // claimId 99 intentionally skips ack & disconnects to test cross-session recovery
+                {
+                    InventoryTransferApplied ack{};
+                    ack.Transfer = pRes->Transfer;
+                    SendMsg(ack);
+                }
+                m_transferDone = true;
+            }
+            return;
+        }
+
+        if (opcode == kNotifyInventoryTransferObservation)
+        {
+            const auto pObs = CastUnique<NotifyInventoryTransferObservation>(std::move(pMessage));
+            std::cout << "[client] TRANSFER_OBSERVATION: Base=" << std::hex << pObs->Stack.BaseId.BaseId << std::dec
+                      << " SrcId=" << (pObs->Source ? pObs->Source->Binding.ServerId : 0u)
+                      << " SrcCount=" << (pObs->Source ? static_cast<long long>(pObs->Source->Stack.Count) : -1ll)
+                      << " SrcRev=" << (pObs->Source ? pObs->Source->Stack.Revision : 0ull)
+                      << " DstId=" << (pObs->Destination ? pObs->Destination->Binding.ServerId : 0u)
+                      << " DstCount=" << (pObs->Destination ? static_cast<long long>(pObs->Destination->Stack.Count) : -1ll)
+                      << " DstRev=" << (pObs->Destination ? pObs->Destination->Stack.Revision : 0ull)
+                      << '\n' << std::flush;
             return;
         }
 
@@ -2491,6 +2647,11 @@ public:
     int m_dynAdoptStage{0}; // dyn-adopt-creator: 1 released, 2 re-registered, 3 answered
     bool m_dynLooted{false};
     uint64_t m_negotiatedCapabilities{};
+    InventoryTransfer::SessionToken m_transferSession{};
+    bool m_hasTransferPlayer{false};
+    uint32_t m_transferPlayerServerId{};
+    uint32_t m_transferPlayerEpoch{};
+    bool m_transferDone{false};
     int m_originSnapshotsReceived{0};
     uint32_t m_objPlayerServerId{0};
     uint32_t m_objOtherPlayerServerId{0};
@@ -2585,9 +2746,9 @@ int main(int argc, char** argv)
     client.m_forgeOffset = forgeOffset;
     client.m_claimId = claimId;
     client.m_dupOpId = opId;
+    client.m_profileReleaseFile = std::move(profileReleaseFile);
     if (cReplicationProfile)
     {
-        client.m_profileReleaseFile = std::move(profileReleaseFile);
         client.m_profileShutdownHold = std::chrono::milliseconds(profileShutdownHoldMs);
     }
     if (!client.ConnectByIp(endpoint))

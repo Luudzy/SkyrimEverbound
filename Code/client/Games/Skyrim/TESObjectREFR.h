@@ -178,6 +178,8 @@ struct TESObjectREFR : TESForm
     int64_t GetItemCountInInventory(TESForm* apItem) const noexcept;
     int64_t SafeGetItemCountInInventory(TESForm* apItem) const noexcept;
     static uint64_t GetActiveInventoryTransferCorrelationId() noexcept;
+    static bool TrySuppressNestedInventoryAdd(
+        uint32_t aDstFormId, uint32_t aOldOwnerFormId, uint32_t aItemFormId, ExtraDataList* apExtraData, int32_t aCount) noexcept;
     TESObjectCELL* GetParentCellEx() const noexcept;
 
     void SaveAnimationVariables(AnimationVariables& aWriter) const noexcept;

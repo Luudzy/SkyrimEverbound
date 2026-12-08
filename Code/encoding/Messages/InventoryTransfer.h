@@ -19,10 +19,29 @@ struct Endpoint
     void Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
 };
 
+struct SessionToken
+{
+    uint64_t SessionId{};
+    uint64_t SecretHigh{};
+    uint64_t SecretLow{};
+
+    [[nodiscard]] bool IsValid() const noexcept { return SessionId != 0 && (SecretHigh != 0 || SecretLow != 0); }
+    [[nodiscard]] bool ConstantTimeMatches(const SessionToken& acOther) const noexcept
+    {
+        const volatile uint64_t diff =
+            (SessionId ^ acOther.SessionId) | (SecretHigh ^ acOther.SecretHigh) | (SecretLow ^ acOther.SecretLow);
+        return diff == 0;
+    }
+    bool operator==(const SessionToken&) const noexcept = default;
+
+    void Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept;
+    void Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
+};
+
 struct Identity
 {
-    // PlayerId from the successful authentication response for the original connection.
-    uint32_t SessionId{};
+    // Random transaction session identity from the successful authentication response.
+    uint64_t SessionId{};
     uint64_t OperationId{};
     Endpoint Source{};
     Endpoint Destination{};
@@ -68,6 +87,19 @@ struct RequestInventoryTransfer final : ClientMessage
     // The entry describes stack identity only. Quantity is encoded separately as a positive int32.
     Inventory::Entry Stack{};
     uint32_t Quantity{};
+};
+
+struct RequestInventoryTransferRecovery final : ClientMessage
+{
+    static constexpr ClientOpcode Opcode = kRequestInventoryTransferRecovery;
+
+    RequestInventoryTransferRecovery() : ClientMessage(Opcode) {}
+
+    void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
+    void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
+
+    InventoryTransfer::SessionToken OriginalSession{};
+    RequestInventoryTransfer OriginalRequest{};
 };
 
 struct InventoryTransferApplied final : ClientMessage

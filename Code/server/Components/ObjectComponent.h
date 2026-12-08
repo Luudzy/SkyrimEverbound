@@ -10,11 +10,13 @@
 
 struct ObjectComponent
 {
-    explicit ObjectComponent(const uint32_t aLastSenderId = 0) noexcept
+    explicit ObjectComponent(const uint32_t aLastSenderId = 0, const bool aIsContainer = false) noexcept
         : LastSenderId(aLastSenderId)
+        , IsContainer(aIsContainer)
     {
     }
 
     uint32_t LastSenderId{0};
     LockData CurrentLockData{};
+    bool IsContainer{false};
 };

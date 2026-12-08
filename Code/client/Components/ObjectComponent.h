@@ -10,12 +10,14 @@
 
 struct ObjectComponent
 {
-    ObjectComponent(const uint32_t acId)
+    ObjectComponent(const uint32_t acId, const bool aIsContainer = false)
         : Id(acId)
+        , IsContainer(aIsContainer)
     {
     }
 
     uint32_t Id;
+    bool IsContainer{false};
     InventoryBindingState InventoryBinding;
     InventorySnapshotRevision ConvergenceRevision;
 };

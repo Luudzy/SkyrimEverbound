@@ -26,6 +26,85 @@
 #include <limits>
 #include <resources/ResourceCollection.h>
 
+#ifdef _WIN32
+#include <bcrypt.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/random.h>
+#include <unistd.h>
+#endif
+
+namespace
+{
+bool FillSecureRandomBytes(void* apBuffer, size_t aSize) noexcept
+{
+#ifdef _WIN32
+    return BCryptGenRandom(nullptr, static_cast<PUCHAR>(apBuffer), static_cast<ULONG>(aSize), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#else
+    auto* pOut = static_cast<uint8_t*>(apBuffer);
+    size_t offset = 0;
+    while (offset < aSize)
+    {
+        const ssize_t cRead = getrandom(pOut + offset, aSize - offset, 0);
+        if (cRead > 0)
+        {
+            offset += static_cast<size_t>(cRead);
+            continue;
+        }
+        if (cRead < 0 && errno == EINTR)
+            continue;
+        const int cFd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (cFd < 0)
+            return false;
+        while (offset < aSize)
+        {
+            const ssize_t cUr = read(cFd, pOut + offset, aSize - offset);
+            if (cUr > 0)
+                offset += static_cast<size_t>(cUr);
+            else if (cUr < 0 && errno == EINTR)
+                continue;
+            else
+            {
+                close(cFd);
+                return false;
+            }
+        }
+        close(cFd);
+    }
+    return true;
+#endif
+}
+
+bool GenerateTransferSessionToken(PlayerManager& aPlayers, InventoryTransfer::SessionToken& aOut) noexcept
+{
+    for (int attempt = 0; attempt < 16; ++attempt)
+    {
+        uint64_t words[3]{};
+        if (!FillSecureRandomBytes(words, sizeof(words)))
+            return false;
+        InventoryTransfer::SessionToken candidate{words[0], words[1], words[2]};
+        if (!candidate.IsValid())
+            continue;
+        bool collision = false;
+        for (const Player* pExisting : aPlayers)
+        {
+            if (pExisting && pExisting->GetTransferSessionToken().SessionId == candidate.SessionId)
+            {
+                collision = true;
+                break;
+            }
+        }
+        if (!collision)
+        {
+            aOut = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
 constexpr size_t kMaxServerNameLength = 128u;
 
 // -- Cvars --
@@ -1073,10 +1152,24 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         pPlayer->SetMods(playerMods);
         pPlayer->SetModIds(playerModsIds);
         pPlayer->SetLevel(acRequest->Level);
-        // ADR-0012: the session may use only what both peers support.
-        const uint64_t cNegotiated = acRequest->Capabilities & kProtocolCapabilities;
+        // ADR-0012 / ADR-0017: the session may use only what both peers support and satisfy prerequisites.
+        uint64_t cNegotiated = Protocol::NegotiateCapabilities(acRequest->Capabilities, kProtocolCapabilities);
+        InventoryTransfer::SessionToken transferToken{};
+        if ((cNegotiated & kCapInventoryTransfer) != 0)
+        {
+            if (GenerateTransferSessionToken(m_pWorld->GetPlayerManager(), transferToken))
+            {
+                pPlayer->SetTransferSessionToken(transferToken);
+            }
+            else
+            {
+                spdlog::error("OS CSPRNG failed to generate transfer session token for connection {:x}; disabling kCapInventoryTransfer", aConnectionId);
+                cNegotiated &= ~kCapInventoryTransfer;
+            }
+        }
         pPlayer->SetCapabilities(cNegotiated);
         serverResponse.Capabilities = cNegotiated;
+        serverResponse.TransferSession = transferToken;
 
         auto [canceled, reason] = m_pWorld->GetScriptService().HandlePlayerJoin(aConnectionId);
         // The Lua callback can synchronously kick the provisional player.

@@ -16,7 +16,7 @@ CLIENT = REPO / "Code" / "client"
 ALLOWED = {Path("Services") / "Generic" / "InventoryService.cpp"}
 SOURCES = {".cpp", ".h", ".hpp", ".inl"}
 
-DECLARATION = re.compile(r"\bInventoryChangeEvent\s*&?&?\s+(\w+)\s*[\(\{=;,)]")
+DECLARATION = re.compile(r"\b(?:InventoryChangeEvent|InventoryTransferEvent)\s*&?&?\s+(\w+)\s*[\(\{=;,)]")
 DISPATCH = re.compile(r"\.\s*(?:Trigger|Queue)\s*\(")
 COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 
@@ -39,12 +39,16 @@ def find_direct_dispatches(root: Path) -> list[str]:
         if path.suffix not in SOURCES or path.relative_to(root) in ALLOWED:
             continue
         text = COMMENT.sub("", path.read_text(encoding="utf-8", errors="replace"))
-        if "InventoryChangeEvent" not in text:
+        if "InventoryChangeEvent" not in text and "InventoryTransferEvent" not in text:
             continue
         names = set(DECLARATION.findall(text))
         for match in DISPATCH.finditer(text):
             arguments = _arguments(text, match.end() - 1)
-            if "InventoryChangeEvent" in arguments or any(re.search(rf"\b{re.escape(name)}\b", arguments) for name in names):
+            if (
+                "InventoryChangeEvent" in arguments
+                or "InventoryTransferEvent" in arguments
+                or any(re.search(rf"\b{re.escape(name)}\b", arguments) for name in names)
+            ):
                 line = text.count("\n", 0, match.start()) + 1
                 violations.append(f"{path.relative_to(root).as_posix()}:{line}: {' '.join(arguments.split())[:100]}")
     return violations

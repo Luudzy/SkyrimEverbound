@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <Client.hpp>
+#include <Messages/InventoryTransfer.h>
 
 struct ImguiService;
 struct UpdateEvent;
@@ -45,6 +46,8 @@ struct TransportService : Client
 
     [[nodiscard]] bool IsOnline() const noexcept { return m_connected; }
     [[nodiscard]] uint64_t GetCapabilities() const noexcept { return m_negotiatedCapabilities; }
+    [[nodiscard]] bool IsInventoryTransferEnabled() const noexcept { return m_inventoryTransferActive.load(std::memory_order_acquire); }
+    [[nodiscard]] const InventoryTransfer::SessionToken& GetTransferSessionToken() const noexcept { return m_transferSessionToken; }
     [[nodiscard]] bool ConnectToServer(const std::string& acEndpoint, const std::string& acPassword = {}) noexcept;
     const uint32_t& GetLocalPlayerId() const noexcept { return m_localPlayerId; }
 
@@ -73,6 +76,8 @@ private:
     String m_serverPassword{};
     uint32_t m_localPlayerId{0};
     uint64_t m_negotiatedCapabilities{0};
+    std::atomic<bool> m_inventoryTransferActive{false};
+    InventoryTransfer::SessionToken m_transferSessionToken{};
     double m_lastPollTime{};
 
     entt::scoped_connection m_updateConnection;

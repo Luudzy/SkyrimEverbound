@@ -24,7 +24,7 @@ def test_server_logs_client_protocol_version(run_dir):
         log = srv.log_text()
     finally:
         srv.stop()
-    assert re.search(r"protocol 6 capabilities 0x3f negotiated 0x3f", log), "server must log the announced protocol version"
+    assert re.search(r"protocol 7 capabilities 0x7f negotiated 0x7f", log), "server must log the announced protocol version"
 
 
 @pytest.mark.server

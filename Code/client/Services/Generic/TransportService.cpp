@@ -141,6 +141,8 @@ void TransportService::OnConsume(const void* apData, uint32_t aSize)
 void TransportService::OnConnected()
 {
     m_negotiatedCapabilities = 0;
+    m_transferSessionToken = {};
+    m_inventoryTransferActive.store(false, std::memory_order_release);
     Lifecycle::Recorder::Get().BeginSession();
 
     AuthenticationRequest request{};
@@ -224,6 +226,8 @@ void TransportService::OnDisconnected(EDisconnectReason aReason)
     m_connected = false;
 
     m_negotiatedCapabilities = 0;
+    m_transferSessionToken = {};
+    m_inventoryTransferActive.store(false, std::memory_order_release);
     Lifecycle::Recorder::Get().Record(Lifecycle::Event::SessionEnd, Lifecycle::Phase::Point, Lifecycle::kUnknown, Lifecycle::kUnknown, 0, static_cast<uint32_t>(aReason));
     spdlog::warn("Disconnected from server {}", aReason);
 
@@ -260,10 +264,21 @@ void TransportService::HandleDisconnected(const DisconnectedEvent& acEvent) noex
 void TransportService::HandleAuthenticationResponse(const AuthenticationResponse& acMessage) noexcept
 {
     m_negotiatedCapabilities = 0;
+    m_transferSessionToken = {};
+    m_inventoryTransferActive.store(false, std::memory_order_release);
     using AR = AuthenticationResponse::ResponseType;
     if (acMessage.Type == AR::kAccepted)
     {
-        m_negotiatedCapabilities = acMessage.Capabilities & kProtocolCapabilities;
+        m_negotiatedCapabilities = Protocol::NegotiateCapabilities(acMessage.Capabilities, kProtocolCapabilities);
+        if ((m_negotiatedCapabilities & kCapInventoryTransfer) != 0 && acMessage.TransferSession.IsValid())
+        {
+            m_transferSessionToken = acMessage.TransferSession;
+            m_inventoryTransferActive.store(true, std::memory_order_release);
+        }
+        else
+        {
+            m_negotiatedCapabilities &= ~kCapInventoryTransfer;
+        }
         m_connected = true;
 
         m_world.SetServerSettings(acMessage.Settings);

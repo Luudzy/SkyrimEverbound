@@ -86,6 +86,22 @@ void InventoryTransfer::Endpoint::Deserialize(TiltedPhoques::Buffer::Reader& aRe
     OwnershipEpoch = ReadTransferField(aReader);
 }
 
+void InventoryTransfer::SessionToken::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
+{
+    Serialization::WriteVarInt(aWriter, SessionId);
+    Serialization::WriteVarInt(aWriter, SecretHigh);
+    Serialization::WriteVarInt(aWriter, SecretLow);
+}
+
+void InventoryTransfer::SessionToken::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
+{
+    SessionId = Serialization::ReadVarInt(aReader);
+    SecretHigh = Serialization::ReadVarInt(aReader);
+    SecretLow = Serialization::ReadVarInt(aReader);
+    if (!IsValid())
+        NoteReadViolation();
+}
+
 void InventoryTransfer::Identity::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
     Serialization::WriteVarInt(aWriter, SessionId);
@@ -96,7 +112,7 @@ void InventoryTransfer::Identity::Serialize(TiltedPhoques::Buffer::Writer& aWrit
 
 void InventoryTransfer::Identity::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    SessionId = ReadTransferField(aReader);
+    SessionId = Serialization::ReadVarInt(aReader);
     OperationId = Serialization::ReadVarInt(aReader);
     Source.Deserialize(aReader);
     Destination.Deserialize(aReader);
@@ -156,6 +172,24 @@ bool RequestInventoryTransfer::SameIntent(const RequestInventoryTransfer& acOthe
     acOther.Stack.Serialize(otherWriter);
     return writer.GetBitPosition() == otherWriter.GetBitPosition() &&
            std::equal(bytes.begin(), bytes.begin() + writer.Size(), otherBytes.begin());
+}
+
+void RequestInventoryTransferRecovery::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
+{
+    OriginalSession.Serialize(aWriter);
+    OriginalRequest.SerializeRaw(aWriter);
+}
+
+void RequestInventoryTransferRecovery::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
+{
+    ClientMessage::DeserializeRaw(aReader);
+    const size_t cStart = aReader.GetBitPosition();
+    OriginalSession.Deserialize(aReader);
+    OriginalRequest.DeserializeRaw(aReader);
+    if (OriginalRequest.Transfer.SessionId != OriginalSession.SessionId)
+        NoteReadViolation();
+    if (!t_readViolation)
+        RequireCanonicalTransfer(aReader, cStart, *this);
 }
 
 void InventoryTransferApplied::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept

@@ -1,12 +1,15 @@
 #pragma once
 
 #include <Events/PacketEvent.h>
+#include <Game/InventoryTransferSession.h>
 
 struct World;
 struct UpdateEvent;
+struct PlayerLeaveEvent;
 struct RequestObjectInventoryChanges;
 struct RequestInventoryChanges;
 struct RequestInventoryTransfer;
+struct RequestInventoryTransferRecovery;
 struct InventoryTransferApplied;
 struct RequestInventorySnapshot;
 struct RequestEquipmentChanges;
@@ -37,20 +40,25 @@ public:
 
 private:
     void OnInventoryTransfer(const PacketEvent<RequestInventoryTransfer>& acEvent) noexcept;
+    void OnInventoryTransferRecovery(const PacketEvent<RequestInventoryTransferRecovery>& acEvent) noexcept;
     void OnInventoryTransferApplied(const PacketEvent<InventoryTransferApplied>& acEvent) noexcept;
     void OnInventorySnapshotRequest(const PacketEvent<RequestInventorySnapshot>& acEvent) noexcept;
+    void OnPlayerLeave(const PlayerLeaveEvent& acEvent) noexcept;
 
     void OnUpdate(const UpdateEvent&) noexcept;
     void OnCorrectionApplied(const PacketEvent<InventoryCorrectionApplied>& acEvent) noexcept;
 
     World& m_world;
+    InventoryTransferArchive m_transferArchive;
     entt::scoped_connection m_updateConnection;
+    entt::scoped_connection m_playerLeaveConnection;
     entt::scoped_connection m_correctionAppliedConnection;
 
     entt::scoped_connection m_inventorySnapshotConnection;
 
     entt::scoped_connection m_inventoryChangeConnection;
     entt::scoped_connection m_inventoryTransferConnection;
+    entt::scoped_connection m_inventoryTransferRecoveryConnection;
     entt::scoped_connection m_inventoryTransferAppliedConnection;
     entt::scoped_connection m_equipmentChangeConnection;
     entt::scoped_connection m_drawWeaponConnection;

@@ -172,6 +172,13 @@ template <typename TFactory, typename TMessage> bool RoundTripsStrictly(const ch
         message.Stack.BaseId = GameId(0, 0x63);
         message.Source = NotifyInventoryTransferObservation::EndpointState{{1, 0}, {2, 0}};
     }
+    if constexpr (std::is_same_v<TMessage, RequestInventoryTransferRecovery>)
+    {
+        message.OriginalSession = {1, 2, 3};
+        message.OriginalRequest.Transfer = {1, 1, {1, 0}, {2, 1}};
+        message.OriginalRequest.Quantity = 1;
+        message.OriginalRequest.Stack.BaseId = GameId(0, 0x63);
+    }
     Buffer buffer(16384);
     Buffer::Writer writer(&buffer);
     message.Serialize(writer);

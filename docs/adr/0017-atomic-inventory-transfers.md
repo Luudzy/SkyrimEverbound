@@ -1,6 +1,6 @@
 # ADR-0017 · Transferências de inventário com débito e crédito atômicos
 
-Status proposto. A ativação depende do contrato com os hooks nativos e da verificação de recuperação.
+Status: **implementado (v7 / capability `0x40`)**, sujeito à revisão independente e certificação nativa em Skyrim SE 1.7.104.0.
 
 ## Evidência
 
@@ -28,7 +28,7 @@ Demonstrar quantidade efetivamente aplicada, extras e identidade nas duas pontas
 
 `InventoryTransferApplied` confirma que o cliente aplicou ou reconciliou o resultado imutável da intenção. O servidor conserva um resultado não confirmado por sessão ativa. Uma repetição exata pode recuperar o resultado após recusa de envio e não repete o débito ou o crédito. Recibos com sessão, vínculos ou operação divergentes não avançam a fila. O cliente mantém operações posteriores atrás da pendência até aplicar o resultado e admitir o recibo na fila confiável.
 
-A capability `0x40` exige recuperação de snapshot e correções causais com recibos revisionados (`0x04 | 0x10 | 0x20`). O anúncio continua no contrato v6 até que a reconciliação nativa, a publicação aos observadores e a recuperação em uma nova conexão sejam implementadas e verificadas. A recuperação entre conexões deve provar a posse da obrigação da sessão original e consultar um resultado volátil retido pelo servidor atual. A recuperação durável após reiniciar o servidor permanece sujeita à decisão de persistência do ADR-0012.
+A capability `0x40` exige recuperação de snapshot e correções causais com recibos revisionados (`0x04 | 0x10 | 0x20`), validados em `Protocol::NegotiateCapabilities`. O handshake v7 (`0x7f`) emite um `InventoryTransfer::SessionToken` gerado por CSPRNG (`SessionId` 64 bits + segredo 128 bits) no `AuthenticationResponse`, usado tanto na sessão ativa quanto em `RequestInventoryTransferRecovery` (0x38) para consultar o arquivo volátil `InventoryTransferArchive` sem reexecutar a mutação após reconexão. Objetos de mundo carregam classificação explícita `ObjectData::IsContainer` / `ObjectComponent::IsContainer` (portas não recebem `InventoryComponent` e são recusadas em transferências e deltas). No cliente nativo, `TESObjectREFR::HookRemoveInventoryItem` mede saldos pré/pós-chamada sob `ScopedPairedTransferSuppression` (suprimindo pernas aninhadas em `TESObjectREFR::HookAddInventoryItem` e `Actor::HookAddInventoryItem`), envia uma única intenção na fila causal unificada `OrderedOutbox` (com desbloqueio Astra I3 para cabeças permanentemente irrepresentáveis), aplica compensação aditiva por delta no inventário próprio do jogador e reconcilia o contêiner/cadáver compartilhado contra a contagem autoritativa somada às mutações locais ainda enfileiradas. A recuperação durável após reiniciar o servidor permanece sujeita à decisão de persistência do ADR-0012.
 
 ## Aceite
 

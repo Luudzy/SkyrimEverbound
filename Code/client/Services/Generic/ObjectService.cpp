@@ -185,7 +185,9 @@ void ObjectService::OnCellChange(const CellChangeEvent& acEvent) noexcept
             objectData.CurrentLockData.LockLevel = pLock->lockLevel;
         }
 
-        if (pObject->baseForm && pObject->baseForm->formType == FormType::Container)
+        const bool cIsContainer = pObject->baseForm && pObject->baseForm->formType == FormType::Container;
+        objectData.IsContainer = cIsContainer;
+        if (cIsContainer)
             objectData.CurrentInventory = pObject->GetInventory();
 
         request.Objects.push_back(objectData);
@@ -212,7 +214,8 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& acMessa
             continue;
         }
 
-        CreateObjectEntity(pObject->formID, objectData.ServerId);
+        const bool cLocalIsContainer = pObject->baseForm && pObject->baseForm->formType == FormType::Container;
+        CreateObjectEntity(pObject->formID, objectData.ServerId, cLocalIsContainer);
 
         if (objectData.IsSenderFirst)
             continue;
@@ -247,7 +250,7 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& acMessa
     }
 }
 
-entt::entity ObjectService::CreateObjectEntity(const uint32_t acFormId, const uint32_t acServerId) noexcept
+entt::entity ObjectService::CreateObjectEntity(const uint32_t acFormId, const uint32_t acServerId, const bool aIsContainer) noexcept
 {
     const auto view = m_world.view<FormIdComponent, ObjectComponent>();
 
@@ -269,14 +272,18 @@ entt::entity ObjectService::CreateObjectEntity(const uint32_t acFormId, const ui
         if (form.Id != acFormId)
         {
             form.Id = acFormId;
-            m_world.get<ObjectComponent>(byServer) = ObjectComponent(acServerId);
+            m_world.get<ObjectComponent>(byServer) = ObjectComponent(acServerId, aIsContainer);
+        }
+        else
+        {
+            m_world.get<ObjectComponent>(byServer).IsContainer = aIsContainer;
         }
         return byServer;
     }
 
     if (byForm != entt::null)
     {
-        m_world.get<ObjectComponent>(byForm) = ObjectComponent(acServerId);
+        m_world.get<ObjectComponent>(byForm) = ObjectComponent(acServerId, aIsContainer);
         return byForm;
     }
 
@@ -284,7 +291,7 @@ entt::entity ObjectService::CreateObjectEntity(const uint32_t acFormId, const ui
     spdlog::info("Created object entity, server id: {:X}, form id {:X}", acServerId, acFormId);
 
     m_world.emplace<FormIdComponent>(entity, acFormId);
-    m_world.emplace<ObjectComponent>(entity, acServerId);
+    m_world.emplace<ObjectComponent>(entity, acServerId, aIsContainer);
 
     return entity;
 }

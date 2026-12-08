@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../Events/InventoryChangeEvent.h"
+#include "../Events/InventoryTransferEvent.h"
 #include "../Components/InventoryBindingState.h"
 
 #include <algorithm>
@@ -230,6 +231,83 @@ public:
             aCapture.m_pForm->UnsentOperation = cOperation;
     }
 
+    template<class TEnqueue>
+    void BeginTransfer(Capture& aSrcCapture, Capture& aDstCapture, uint64_t aSession, InventoryTransferEvent aEvent, TEnqueue&& aEnqueue) noexcept
+    {
+        std::unique_lock lock(m_mutex);
+        const uint32_t cFirst = std::min(aEvent.SourceFormId, aEvent.DestFormId);
+        const uint32_t cSecond = std::max(aEvent.SourceFormId, aEvent.DestFormId);
+        AwaitFenceLocked(lock, cFirst);
+        if (cSecond != cFirst)
+            AwaitFenceLocked(lock, cSecond);
+
+        if (aSession < m_session || aEvent.Quantity == 0)
+        {
+            MarkUncapturedLocked(aSrcCapture, aEvent.SourceFormId);
+            MarkUncapturedLocked(aDstCapture, aEvent.DestFormId);
+            return;
+        }
+        if (aSession != m_session)
+        {
+            m_session = aSession;
+            m_forms.clear();
+            m_evictedOperation = 0;
+            m_evictedUnsentOperation = 0;
+            m_overflowed = false;
+        }
+
+        const auto ensureForm = [this](uint32_t aFormId) -> std::shared_ptr<Form>
+        {
+            auto it = m_forms.find(aFormId);
+            if (it == m_forms.end())
+            {
+                if (m_forms.size() == 1024)
+                {
+                    const auto oldest = std::find_if(m_forms.begin(), m_forms.end(), [](const auto& acEntry)
+                    {
+                        return acEntry.second->InProgress.load(std::memory_order_acquire) == 0;
+                    });
+                    if (oldest == m_forms.end())
+                    {
+                        m_overflowed = true;
+                    }
+                    else
+                    {
+                        m_evictedOperation = std::max(m_evictedOperation, oldest->second->LatestOperation);
+                        m_evictedUnsentOperation = std::max(m_evictedUnsentOperation, oldest->second->UnsentOperation);
+                        m_forms.erase(oldest);
+                    }
+                }
+                if (m_forms.size() < 1024)
+                    it = m_forms.emplace(aFormId, std::make_shared<Form>()).first;
+            }
+            return it != m_forms.end() ? it->second : nullptr;
+        };
+
+        aEvent.OperationId = NextStamp();
+        const uint64_t cOperation = aEvent.OperationId;
+        if (auto pSrc = ensureForm(aEvent.SourceFormId))
+        {
+            aSrcCapture.m_pForm = pSrc;
+            pSrc->LatestOperation = cOperation;
+            pSrc->InProgress.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (auto pDst = ensureForm(aEvent.DestFormId))
+        {
+            aDstCapture.m_pForm = pDst;
+            pDst->LatestOperation = cOperation;
+            pDst->InProgress.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        if (!aEnqueue(std::move(aEvent)))
+        {
+            if (aSrcCapture.m_pForm)
+                aSrcCapture.m_pForm->UnsentOperation = cOperation;
+            if (aDstCapture.m_pForm)
+                aDstCapture.m_pForm->UnsentOperation = cOperation;
+        }
+    }
+
     [[nodiscard]] bool Covers(uint64_t aSession, uint32_t aFormId, uint64_t aOperationId, uint64_t aBindingBirth = 0) const noexcept
     {
         std::scoped_lock lock(m_mutex);
@@ -351,4 +429,5 @@ private:
 inline Tracker& g_tracker = *new Tracker();
 
 void Queue(Tracker::Capture& aCapture, RunnerService& aRunner, uint64_t aSession, InventoryChangeEvent aEvent) noexcept;
+void QueueTransfer(Tracker::Capture& aSrcCapture, Tracker::Capture& aDstCapture, RunnerService& aRunner, uint64_t aSession, InventoryTransferEvent aEvent) noexcept;
 } // namespace InventoryMutation

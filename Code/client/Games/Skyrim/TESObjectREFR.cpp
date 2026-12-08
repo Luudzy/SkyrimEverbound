@@ -36,12 +36,70 @@
 #include <Structs/AnimationGraphDescriptorManager.h>
 #include <Structs/AnimationVariables.h>
 #include <ActorNativeGuard.h>
+#include <Messages/InventoryTransfer.h>
 #include <atomic>
+#include <cmath>
+#include <limits>
 
 namespace
 {
 std::atomic<uint64_t> s_nextTransferCorrId{1};
 thread_local uint64_t t_activeTransferCorrId{0};
+
+struct ActivePairedTransferCapture
+{
+    uint32_t SourceFormId{};
+    uint32_t DestFormId{};
+    uint32_t ItemFormId{};
+    bool HasCapturedExtra{};
+    Inventory::Entry CapturedExtra{};
+    bool SuppressedNestedAdd{};
+};
+
+thread_local ActivePairedTransferCapture* t_activePairedTransfer{nullptr};
+
+struct ScopedPairedTransferSuppression
+{
+    ActivePairedTransferCapture State{};
+    ActivePairedTransferCapture* Previous{nullptr};
+    bool Active{false};
+
+    ScopedPairedTransferSuppression(bool aEnabled, uint32_t aSrcFormId, uint32_t aDstFormId, uint32_t aItemFormId, bool aHasExtra) noexcept
+        : Previous(t_activePairedTransfer)
+        , Active(aEnabled)
+    {
+        if (Active)
+        {
+            State.SourceFormId = aSrcFormId;
+            State.DestFormId = aDstFormId;
+            State.ItemFormId = aItemFormId;
+            State.HasCapturedExtra = aHasExtra;
+            t_activePairedTransfer = &State;
+        }
+    }
+
+    ~ScopedPairedTransferSuppression() noexcept
+    {
+        if (Active)
+            t_activePairedTransfer = Previous;
+    }
+};
+
+bool IsStackEligibleForPairedTransfer(const Inventory::Entry& acEntry) noexcept
+{
+    if (!acEntry.BaseId || acEntry.IsQuestItem || acEntry.IsWorn())
+        return false;
+    if (acEntry.EnchantData.Effects.size() > InventoryTransfer::kMaxStackEffects)
+        return false;
+    if (!std::isfinite(acEntry.ExtraCharge) || !std::isfinite(acEntry.ExtraHealth))
+        return false;
+    for (const auto& effect : acEntry.EnchantData.Effects)
+    {
+        if (!std::isfinite(effect.Magnitude) || !std::isfinite(effect.RawCost))
+            return false;
+    }
+    return true;
+}
 
 struct ScopedTransferCorrId
 {
@@ -69,6 +127,27 @@ struct ScopedTransferCorrId
 uint64_t TESObjectREFR::GetActiveInventoryTransferCorrelationId() noexcept
 {
     return t_activeTransferCorrId;
+}
+
+bool TESObjectREFR::TrySuppressNestedInventoryAdd(
+    uint32_t aDstFormId, uint32_t aOldOwnerFormId, uint32_t aItemFormId, ExtraDataList* apExtraData, int32_t aCount) noexcept
+{
+    auto* pActive = t_activePairedTransfer;
+    if (!pActive || aCount <= 0)
+        return false;
+    if (pActive->DestFormId != aDstFormId || pActive->ItemFormId != aItemFormId)
+        return false;
+    if (aOldOwnerFormId != 0 && aOldOwnerFormId != pActive->SourceFormId)
+        return false;
+
+    pActive->SuppressedNestedAdd = true;
+    if (!pActive->HasCapturedExtra && apExtraData)
+    {
+        ScopedExtraDataOverride _;
+        TESObjectREFR::GetItemFromExtraData(pActive->CapturedExtra, apExtraData);
+        pActive->HasCapturedExtra = true;
+    }
+    return true;
 }
 
 extern const AnimationGraphDescriptor* BehaviorVarPatch(BSAnimationGraphManager* pManager, Actor* pActor);
@@ -1172,7 +1251,9 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
     Inventory::Entry tracedEntry{};
 
     InventoryMutation::Tracker::Capture capture;
-    if (ActorNativeGuard::ShouldEmitInventoryHookEvent(cOverridden))
+    const bool cSuppressedByTransfer = !cOverridden && apItem != nullptr &&
+        TESObjectREFR::TrySuppressNestedInventoryAdd(apThis->formID, cOldOwnerFormId, apItem->formID, apExtraData, aCount);
+    if (!cSuppressedByTransfer && ActorNativeGuard::ShouldEmitInventoryHookEvent(cOverridden))
     {
         auto& modSystem = World::Get().GetModSystem();
 
@@ -1198,8 +1279,8 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
         const int64_t cAfter = apThis->SafeGetItemCountInInventory(apItem);
         const uint64_t cSession = World::Get().GetRunner().CaptureSession();
         spdlog::debug(
-            "inv_hook_trace hook=ref_add corr={} override={} session={} dst={:X} old_owner={:X} item={:X} req={} before={} after={} delta={} partial={} hp={:.2f} ench={:X}:{:X} charge={} soul={} quest={}",
-            t_activeTransferCorrId, cOverridden, cSession, apThis->formID, cOldOwnerFormId,
+            "inv_hook_trace hook=ref_add corr={} override={} suppressed={} session={} dst={:X} old_owner={:X} item={:X} req={} before={} after={} delta={} partial={} hp={:.2f} ench={:X}:{:X} charge={} soul={} quest={}",
+            t_activeTransferCorrId, cOverridden, cSuppressedByTransfer, cSession, apThis->formID, cOldOwnerFormId,
             apItem->formID, aCount, cBefore, cAfter, cAfter - cBefore, (cAfter - cBefore) != aCount,
             tracedEntry.ExtraHealth, tracedEntry.ExtraEnchantId.ModId, tracedEntry.ExtraEnchantId.BaseId,
             tracedEntry.ExtraEnchantCharge, tracedEntry.ExtraSoulLevel, tracedEntry.IsQuestItem);
@@ -1212,12 +1293,96 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
     const bool cTrace = spdlog::should_log(spdlog::level::debug) && apItem != nullptr;
     const bool cOverridden = ScopedInventoryOverride::IsOverriden();
     const uint32_t cDstFormId = apMoveToRef ? apMoveToRef->formID : 0u;
-    const int64_t cSrcBefore = cTrace ? apThis->SafeGetItemCountInInventory(apItem) : 0;
-    const int64_t cDstBefore = (cTrace && apMoveToRef) ? apMoveToRef->SafeGetItemCountInInventory(apItem) : 0;
+
+    // Determine whether this call qualifies for an ADR-0017 atomic paired transfer (Player <-> Container or Dead NPC).
+    bool isPairedTransfer = false;
+    bool isWithdraw = false;
+    uint32_t srcServerId = 0;
+    uint32_t srcEpoch = 0;
+    uint32_t dstServerId = 0;
+    uint32_t dstEpoch = 0;
+    Inventory::Entry pairedStack{};
+    const bool cHadOuterExtra = apExtraList != nullptr;
+
+    if (!cOverridden && apItem != nullptr && aCount > 0 && apMoveToRef != nullptr && apMoveToRef != apThis &&
+        World::Get().GetTransport().IsInventoryTransferEnabled())
+    {
+        auto* pPlayer = PlayerCharacter::Get();
+        const bool cSrcIsPlayer = pPlayer && apThis == pPlayer;
+        const bool cDstIsPlayer = pPlayer && apMoveToRef == pPlayer;
+        if (cSrcIsPlayer != cDstIsPlayer)
+        {
+            TESObjectREFR* pShared = cDstIsPlayer ? apThis : apMoveToRef;
+            const bool cSharedIsContainer = pShared->baseForm && pShared->baseForm->formType == FormType::Container;
+            auto* pSharedActor = Cast<Actor>(pShared);
+            const bool cSharedIsDeadNpc = pSharedActor && pSharedActor->formID != pPlayer->formID && pSharedActor->IsDead();
+            if (cSharedIsContainer || cSharedIsDeadNpc)
+            {
+                auto& modSystem = World::Get().GetModSystem();
+                modSystem.GetServerModId(apItem->formID, pairedStack.BaseId);
+                if (apExtraList)
+                {
+                    ScopedExtraDataOverride _;
+                    apThis->GetItemFromExtraData(pairedStack, apExtraList);
+                }
+                pairedStack.Count = 0;
+
+                if (IsStackEligibleForPairedTransfer(pairedStack))
+                {
+                    auto playerToken = Utils::GetLocalOwnershipToken(pPlayer->formID);
+                    std::optional<Utils::ActorOwnershipToken> sharedToken;
+                    bool sharedTokenReady = cSharedIsContainer;
+                    if (cSharedIsDeadNpc)
+                    {
+                        sharedToken = Utils::GetLocalOwnershipToken(pSharedActor->formID);
+                        if (!sharedToken)
+                            sharedToken = Utils::GetRemoteOwnershipToken(pSharedActor->formID);
+                        sharedTokenReady = sharedToken.has_value();
+                    }
+
+                    if (playerToken && sharedTokenReady)
+                    {
+                        isPairedTransfer = true;
+                        isWithdraw = cDstIsPlayer;
+                        if (isWithdraw)
+                        {
+                            srcServerId = sharedToken ? sharedToken->ServerId : 0u;
+                            srcEpoch = sharedToken ? sharedToken->OwnershipEpoch : 0u;
+                            dstServerId = playerToken->ServerId;
+                            dstEpoch = playerToken->OwnershipEpoch;
+                        }
+                        else
+                        {
+                            srcServerId = playerToken->ServerId;
+                            srcEpoch = playerToken->OwnershipEpoch;
+                            dstServerId = sharedToken ? sharedToken->ServerId : 0u;
+                            dstEpoch = sharedToken ? sharedToken->OwnershipEpoch : 0u;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const bool cNeedBalance = cTrace || isPairedTransfer;
+    const int64_t cSrcBefore = cNeedBalance ? apThis->SafeGetItemCountInInventory(apItem) : 0;
+    const int64_t cDstBefore = (cNeedBalance && apMoveToRef) ? apMoveToRef->SafeGetItemCountInInventory(apItem) : 0;
     Inventory::Entry tracedEntry{};
 
     InventoryMutation::Tracker::Capture capture;
-    if (ActorNativeGuard::ShouldEmitInventoryHookEvent(cOverridden))
+    InventoryMutation::Tracker::Capture pairedSrcFence;
+    InventoryMutation::Tracker::Capture pairedDstFence;
+    if (isPairedTransfer)
+    {
+        const uint32_t cFirstForm = std::min(apThis->formID, apMoveToRef->formID);
+        const uint32_t cSecondForm = std::max(apThis->formID, apMoveToRef->formID);
+        InventoryMutation::g_tracker.AwaitFence(pairedSrcFence, cFirstForm);
+        if (cSecondForm != cFirstForm)
+            InventoryMutation::g_tracker.AwaitFence(pairedDstFence, cSecondForm);
+        if (cTrace)
+            tracedEntry = pairedStack;
+    }
+    else if (ActorNativeGuard::ShouldEmitInventoryHookEvent(cOverridden))
     {
         auto& modSystem = World::Get().GetModSystem();
 
@@ -1243,14 +1408,75 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
     spdlog::debug("Removing inventory item {:X} from {:X}", apItem->formID, apThis->formID);
 
     ScopedEquipOverride _;
-    ScopedTransferCorrId corrScope(cTrace);
+    ScopedTransferCorrId corrScope(cTrace || isPairedTransfer);
+    ScopedPairedTransferSuppression pairedSuppression(
+        isPairedTransfer, apThis->formID, cDstFormId, apItem ? apItem->formID : 0u, cHadOuterExtra);
 
     auto* pResult = TiltedPhoques::ThisCall(RealRemoveInventoryItem, apThis, apResult, apItem, aCount, aReason, apExtraList, apMoveToRef, apDropLoc, apRotate);
 
+    const int64_t cSrcAfter = cNeedBalance ? apThis->SafeGetItemCountInInventory(apItem) : 0;
+    const int64_t cDstAfter = (cNeedBalance && apMoveToRef) ? apMoveToRef->SafeGetItemCountInInventory(apItem) : 0;
+
+    if (isPairedTransfer)
+    {
+        const auto cEff = ActorNativeGuard::ComputeEffectiveTransferDeltas(
+            cSrcBefore, cSrcAfter, cDstBefore, cDstAfter, aCount, true);
+        const int64_t cSrcRemoved = cEff.SourceDelta < 0 ? -cEff.SourceDelta : 0;
+        const int64_t cDstAdded = cEff.TargetDelta > 0 ? cEff.TargetDelta : 0;
+        const int64_t cEffectiveMoved = std::min(cSrcRemoved, cDstAdded);
+
+        // If the outer RemoveItem had no ExtraDataList but the nested Add did, adopt its captured extras.
+        if (!cHadOuterExtra && pairedSuppression.State.HasCapturedExtra)
+        {
+            const GameId cSavedBase = pairedStack.BaseId;
+            pairedStack = pairedSuppression.State.CapturedExtra;
+            pairedStack.BaseId = cSavedBase;
+            pairedStack.Count = 0;
+        }
+
+        auto& runner = World::Get().GetRunner();
+        const uint64_t cSession = runner.CaptureSession();
+        if (cEffectiveMoved > 0 && cEffectiveMoved <= std::numeric_limits<int32_t>::max() &&
+            IsStackEligibleForPairedTransfer(pairedStack))
+        {
+            InventoryTransferEvent transferEvent{};
+            transferEvent.SourceFormId = apThis->formID;
+            transferEvent.DestFormId = cDstFormId;
+            transferEvent.SourceServerId = srcServerId;
+            transferEvent.SourceEpoch = srcEpoch;
+            transferEvent.DestServerId = dstServerId;
+            transferEvent.DestEpoch = dstEpoch;
+            transferEvent.Stack = pairedStack;
+            transferEvent.Stack.Count = 0;
+            transferEvent.Quantity = static_cast<uint32_t>(cEffectiveMoved);
+            transferEvent.IsWithdraw = isWithdraw;
+
+            InventoryMutation::Tracker::Capture postSrcCapture;
+            InventoryMutation::Tracker::Capture postDstCapture;
+            InventoryMutation::QueueTransfer(postSrcCapture, postDstCapture, runner, cSession, std::move(transferEvent));
+        }
+
+        // Preserve any asymmetric remainder if only one side actually changed.
+        const int64_t cUnpairedSrc = cSrcRemoved - (IsStackEligibleForPairedTransfer(pairedStack) ? cEffectiveMoved : 0);
+        const int64_t cUnpairedDst = cDstAdded - (IsStackEligibleForPairedTransfer(pairedStack) ? cEffectiveMoved : 0);
+        if (cUnpairedSrc > 0 && cUnpairedSrc <= std::numeric_limits<int32_t>::max())
+        {
+            Inventory::Entry rem = pairedStack;
+            rem.Count = -static_cast<int32_t>(cUnpairedSrc);
+            InventoryMutation::Tracker::Capture remCapture;
+            QueueReferenceInventoryChange(remCapture, apThis, InventoryChangeEvent(apThis->formID, std::move(rem), false), apMoveToRef);
+        }
+        if (cUnpairedDst > 0 && cUnpairedDst <= std::numeric_limits<int32_t>::max())
+        {
+            Inventory::Entry rem = pairedStack;
+            rem.Count = static_cast<int32_t>(cUnpairedDst);
+            InventoryMutation::Tracker::Capture remCapture;
+            QueueReferenceInventoryChange(remCapture, apMoveToRef, InventoryChangeEvent(cDstFormId, std::move(rem), false), apThis);
+        }
+    }
+
     if (cTrace)
     {
-        const int64_t cSrcAfter = apThis->SafeGetItemCountInInventory(apItem);
-        const int64_t cDstAfter = apMoveToRef ? apMoveToRef->SafeGetItemCountInInventory(apItem) : 0;
         const auto cEff = ActorNativeGuard::ComputeEffectiveTransferDeltas(
             cSrcBefore, cSrcAfter, cDstBefore, cDstAfter, aCount, apMoveToRef != nullptr);
         uint32_t spawnedRefId = 0;
@@ -1261,8 +1487,8 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
         }
         const uint64_t cSession = World::Get().GetRunner().CaptureSession();
         spdlog::debug(
-            "inv_hook_trace hook=ref_remove corr={} override={} session={} src={:X} dst={:X} item={:X} reason={} req={} src_before={} src_after={} src_delta={} partial_src={} dst_before={} dst_after={} dst_delta={} partial_dst={} spawned={:X} hp={:.2f} ench={:X}:{:X} charge={} soul={} quest={}",
-            corrScope.Current, cOverridden, cSession, apThis->formID, cDstFormId,
+            "inv_hook_trace hook=ref_remove corr={} override={} paired={} session={} src={:X} dst={:X} item={:X} reason={} req={} src_before={} src_after={} src_delta={} partial_src={} dst_before={} dst_after={} dst_delta={} partial_dst={} spawned={:X} hp={:.2f} ench={:X}:{:X} charge={} soul={} quest={}",
+            corrScope.Current, cOverridden, isPairedTransfer, cSession, apThis->formID, cDstFormId,
             apItem->formID, static_cast<int>(aReason), aCount,
             cSrcBefore, cSrcAfter, cEff.SourceDelta, cEff.IsPartialSource,
             cDstBefore, cDstAfter, cEff.TargetDelta, cEff.IsPartialTarget,

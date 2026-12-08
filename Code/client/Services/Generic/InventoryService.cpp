@@ -8,15 +8,19 @@
 #include <Messages/NotifyInventorySnapshot.h>
 #include <Protocol.h>
 #include <Messages/InventoryCorrectionApplied.h>
+#include <Messages/InventoryTransfer.h>
 #include <Services/InventoryMutation.h>
 #include <InventoryCausalOrder.h>
+#include <InventoryTransferReconcile.h>
 #include <Messages/RequestEquipmentChanges.h>
 #include <Messages/NotifyEquipmentChanges.h>
 #include <Messages/DrawWeaponRequest.h>
 #include <Messages/NotifyDrawWeapon.h>
 
 #include <Events/UpdateEvent.h>
+#include <Events/ConnectedEvent.h>
 #include <Events/InventoryChangeEvent.h>
+#include <Events/InventoryTransferEvent.h>
 #include <Events/DisconnectedEvent.h>
 #include <Events/EquipmentChangeEvent.h>
 
@@ -45,6 +49,48 @@ void InventoryMutation::Queue(Tracker::Capture& aCapture, RunnerService& aRunner
     });
 }
 
+void InventoryMutation::QueueTransfer(Tracker::Capture& aSrcCapture, Tracker::Capture& aDstCapture, RunnerService& aRunner, uint64_t aSession, InventoryTransferEvent aEvent) noexcept
+{
+    g_tracker.BeginTransfer(aSrcCapture, aDstCapture, aSession, std::move(aEvent), [&aRunner, aSession](InventoryTransferEvent aCaptured)
+    {
+        return aRunner.TriggerForSession(aSession, std::move(aCaptured));
+    });
+}
+
+namespace
+{
+constexpr size_t kMaxRetainedObservations = 64;
+constexpr auto kTransferRetryInterval = std::chrono::seconds(3);
+constexpr uint8_t kMaxRecoveryAttempts = 5;
+
+int64_t CountExactNativeStack(TESObjectREFR* apRef, const Inventory::Entry& acStack) noexcept
+{
+    if (!apRef)
+        return 0;
+    const uint32_t cBaseFormId = World::Get().GetModSystem().GetGameId(acStack.BaseId);
+    if (cBaseFormId == 0)
+        return 0;
+    const Inventory cInv = apRef->GetInventory([cBaseFormId](TESForm& aForm) { return aForm.formID == cBaseFormId; });
+    int64_t total = 0;
+    for (const auto& entry : cInv.Entries)
+    {
+        if (entry.Count > 0 && entry.CanBeMerged(acStack))
+            total += entry.Count;
+    }
+    return total;
+}
+
+void ApplyExactStackDelta(TESObjectREFR* apRef, const Inventory::Entry& acStack, int32_t aDelta) noexcept
+{
+    if (!apRef || aDelta == 0)
+        return;
+    Inventory::Entry change = acStack;
+    change.Count = aDelta;
+    ScopedInventoryOverride _;
+    apRef->AddOrRemoveItem(change);
+}
+} // namespace
+
 InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport) noexcept
     : m_world(aWorld)
     , m_dispatcher(aDispatcher)
@@ -52,11 +98,15 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher,
 {
     m_snapshotConnection = m_dispatcher.sink<NotifyInventorySnapshot>().connect<&InventoryService::OnInventorySnapshot>(this);
     m_causalCorrectionConnection = m_dispatcher.sink<NotifyCausalInventoryCorrection>().connect<&InventoryService::OnCausalInventoryCorrection>(this);
+    m_transferResultConnection = m_dispatcher.sink<NotifyInventoryTransferResult>().connect<&InventoryService::OnNotifyInventoryTransferResult>(this);
+    m_transferObservationConnection = m_dispatcher.sink<NotifyInventoryTransferObservation>().connect<&InventoryService::OnNotifyInventoryTransferObservation>(this);
     m_updateConnection = m_dispatcher.sink<UpdateEvent>().connect<&InventoryService::OnUpdate>(this);
     m_inventoryConnection = m_dispatcher.sink<InventoryChangeEvent>().connect<&InventoryService::OnInventoryChangeEvent>(this);
+    m_inventoryTransferConnection = m_dispatcher.sink<InventoryTransferEvent>().connect<&InventoryService::OnInventoryTransferEvent>(this);
     m_equipmentConnection = m_dispatcher.sink<EquipmentChangeEvent>().connect<&InventoryService::OnEquipmentChangeEvent>(this);
     m_inventoryChangeConnection = m_dispatcher.sink<NotifyInventoryChanges>().connect<&InventoryService::OnNotifyInventoryChanges>(this);
     m_equipmentChangeConnection = m_dispatcher.sink<NotifyEquipmentChanges>().connect<&InventoryService::OnNotifyEquipmentChanges>(this);
+    m_connectedConnection = m_dispatcher.sink<ConnectedEvent>().connect<&InventoryService::OnConnected>(this);
     m_disconnectedConnection = m_dispatcher.sink<DisconnectedEvent>().connect<&InventoryService::OnDisconnected>(this);
 }
 
@@ -537,26 +587,170 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
     request.UpdateClients = acEvent.UpdateClients;
     request.OperationId = acEvent.OperationId;
 
-    // F3: the transport reports admission (TC-02). Keep operation order across refusals (see OrderedOutbox).
-    FlushInventoryOutbox();
+    // F3 / ADR-0017: unified causal outbox preserves OperationId order across single-leg and paired transfers.
     const QueuedInventoryBinding cQueued{*iter, serverId, acEvent.OwnershipEpoch, pBinding->CreatedAt};
-    switch (m_inventoryOutbox.Submit(std::move(request), cQueued, [this](const RequestInventoryChanges& acRequest) { return TrySendInventoryChange(acRequest); }))
+    QueuedInventoryItem item{};
+    item.IsTransfer = false;
+    item.Change = std::move(request);
+    if (m_inventoryOutbox.Enqueue(std::move(item), cQueued) == InventoryOutbox::Submission::Overflow)
     {
-    case InventoryOutbox::Submission::Sent:
-        pBinding->LastSentOperation = acEvent.OperationId;
-        spdlog::info("Sending item request, item: {:X}, count: {}, target object: {:X}", acEvent.Item.BaseId.BaseId, acEvent.Item.Count, acEvent.FormId);
-        break;
-    case InventoryOutbox::Submission::Queued:
-        ++pBinding->QueuedOperations;
-        if (m_inventoryOutbox.Size() == 1)
-            spdlog::warn("The transport refused inventory request {} for form {:X}; later inventory requests wait behind it", acEvent.OperationId, acEvent.FormId);
-        break;
-    case InventoryOutbox::Submission::Overflow:
         pBinding->SendFailed = true;
         spdlog::error("Lost inventory request {} for form {:X} (item {:X}, count {}): {} requests already wait for the transport; corrections for this binding stay off until it is recreated",
                       acEvent.OperationId, acEvent.FormId, acEvent.Item.BaseId.BaseId, acEvent.Item.Count, m_inventoryOutbox.Size());
-        break;
+        return;
     }
+    ++pBinding->QueuedOperations;
+    FlushInventoryOutbox();
+}
+
+void InventoryService::OnInventoryTransferEvent(const InventoryTransferEvent& acEvent) noexcept
+{
+    if (!m_transport.IsOnline() || acEvent.Quantity == 0)
+        return;
+
+    const auto& sessionToken = m_transport.GetTransferSessionToken();
+    if (!(m_transport.GetCapabilities() & kCapInventoryTransfer) || !sessionToken.IsValid())
+        return;
+
+    auto findEntityByForm = [this](uint32_t aFormId) -> entt::entity
+    {
+        auto view = m_world.view<FormIdComponent>();
+        for (auto entity : view)
+        {
+            if (view.get<FormIdComponent>(entity).Id == aFormId)
+                return entity;
+        }
+        return entt::null;
+    };
+
+    const uint32_t cPlayerFormId = acEvent.IsWithdraw ? acEvent.DestFormId : acEvent.SourceFormId;
+    const uint32_t cPlayerServerId = acEvent.IsWithdraw ? acEvent.DestServerId : acEvent.SourceServerId;
+    const uint32_t cPlayerEpoch = acEvent.IsWithdraw ? acEvent.DestEpoch : acEvent.SourceEpoch;
+    const uint32_t cSharedFormId = acEvent.IsWithdraw ? acEvent.SourceFormId : acEvent.DestFormId;
+    uint32_t sharedServerId = acEvent.IsWithdraw ? acEvent.SourceServerId : acEvent.DestServerId;
+    const uint32_t cSharedEpoch = acEvent.IsWithdraw ? acEvent.SourceEpoch : acEvent.DestEpoch;
+
+    const entt::entity cPlayerEntity = findEntityByForm(cPlayerFormId);
+    auto* pPlayerLocal = cPlayerEntity != entt::null ? m_world.try_get<LocalComponent>(cPlayerEntity) : nullptr;
+    if (!pPlayerLocal || cPlayerEpoch == 0 || pPlayerLocal->Id != cPlayerServerId || pPlayerLocal->OwnershipEpoch != cPlayerEpoch)
+    {
+        spdlog::debug("Discarded paired inventory transfer {} because local player binding changed", acEvent.OperationId);
+        return;
+    }
+
+    if (InventoryCausalOrder::AdmitLocalChange(acEvent.OperationId, pPlayerLocal->InventoryBinding.CreatedAt) !=
+        InventoryCausalOrder::ChangeAdmission::Send)
+        return;
+
+    // Resolve the shared endpoint (synced container or dead NPC).
+    const entt::entity cSharedEntity = findEntityByForm(cSharedFormId);
+    InventoryBindingState* pSharedBinding = nullptr;
+    uint64_t sharedNativeInstanceId = 0;
+    if (cSharedEpoch == 0)
+    {
+        auto* pObject = cSharedEntity != entt::null ? m_world.try_get<ObjectComponent>(cSharedEntity) : nullptr;
+        if (!pObject)
+        {
+            // Unsynced container (e.g. player home or excluded quest stash): fall back cleanly to
+            // a single-leg player inventory update so the player's own inventory remains synced.
+            RequestInventoryChanges fallback{};
+            fallback.ServerId = cPlayerServerId;
+            fallback.OwnershipEpoch = cPlayerEpoch;
+            fallback.Item = acEvent.Stack;
+            fallback.Item.Count = acEvent.IsWithdraw ? static_cast<int32_t>(acEvent.Quantity)
+                                                     : -static_cast<int32_t>(acEvent.Quantity);
+            fallback.Drop = false;
+            fallback.UpdateClients = true;
+            fallback.OperationId = acEvent.OperationId;
+
+            QueuedInventoryItem item{};
+            item.IsTransfer = false;
+            item.Change = std::move(fallback);
+            const QueuedInventoryBinding cPlayerQueued{cPlayerEntity, cPlayerServerId, cPlayerEpoch, pPlayerLocal->InventoryBinding.CreatedAt};
+            if (m_inventoryOutbox.Enqueue(std::move(item), cPlayerQueued) == InventoryOutbox::Submission::Overflow)
+            {
+                pPlayerLocal->InventoryBinding.SendFailed = true;
+                return;
+            }
+            ++pPlayerLocal->InventoryBinding.QueuedOperations;
+            FlushInventoryOutbox();
+            return;
+        }
+        if (!pObject->IsContainer)
+        {
+            spdlog::warn("Rejected paired inventory transfer {} targeting non-container object {:X}", acEvent.OperationId, cSharedFormId);
+            return;
+        }
+        sharedServerId = pObject->Id;
+        pSharedBinding = &pObject->InventoryBinding;
+    }
+    else
+    {
+        auto* pSharedLocal = cSharedEntity != entt::null ? m_world.try_get<LocalComponent>(cSharedEntity) : nullptr;
+        auto* pSharedRemote = cSharedEntity != entt::null ? m_world.try_get<RemoteComponent>(cSharedEntity) : nullptr;
+        if (pSharedLocal && pSharedLocal->Id == sharedServerId && pSharedLocal->OwnershipEpoch == cSharedEpoch)
+        {
+            pSharedBinding = &pSharedLocal->InventoryBinding;
+        }
+        else if (pSharedRemote && pSharedRemote->Id == sharedServerId && pSharedRemote->OwnershipEpoch == cSharedEpoch)
+        {
+            pSharedBinding = &pSharedRemote->InventoryBinding;
+            sharedNativeInstanceId = pSharedRemote->CachedReference.InstanceId;
+        }
+        else
+        {
+            spdlog::debug("Discarded paired inventory transfer {} for corpse {:X}: ownership changed", acEvent.OperationId, cSharedFormId);
+            return;
+        }
+    }
+
+    if (InventoryCausalOrder::AdmitLocalChange(acEvent.OperationId, pSharedBinding->CreatedAt) !=
+        InventoryCausalOrder::ChangeAdmission::Send)
+        return;
+
+    QueuedTransferData transferData{};
+    transferData.SessionToken = sessionToken;
+    transferData.SourceFormId = acEvent.SourceFormId;
+    transferData.DestFormId = acEvent.DestFormId;
+    transferData.CapturedQuantity = acEvent.Quantity;
+    transferData.IsWithdraw = acEvent.IsWithdraw;
+    transferData.SharedBinding = QueuedInventoryBinding{cSharedEntity, sharedServerId, cSharedEpoch, pSharedBinding->CreatedAt};
+    transferData.SharedNativeInstanceId = sharedNativeInstanceId;
+
+    transferData.Request.Transfer.SessionId = sessionToken.SessionId;
+    transferData.Request.Transfer.OperationId = acEvent.OperationId;
+    if (acEvent.IsWithdraw)
+    {
+        transferData.Request.Transfer.Source = {sharedServerId, cSharedEpoch};
+        transferData.Request.Transfer.Destination = {cPlayerServerId, cPlayerEpoch};
+    }
+    else
+    {
+        transferData.Request.Transfer.Source = {cPlayerServerId, cPlayerEpoch};
+        transferData.Request.Transfer.Destination = {sharedServerId, cSharedEpoch};
+    }
+    transferData.Request.Stack = acEvent.Stack;
+    transferData.Request.Stack.Count = 0;
+    transferData.Request.Quantity = acEvent.Quantity;
+
+    QueuedInventoryItem item{};
+    item.IsTransfer = true;
+    item.Transfer = std::move(transferData);
+    const QueuedInventoryBinding cPlayerQueued{cPlayerEntity, cPlayerServerId, cPlayerEpoch, pPlayerLocal->InventoryBinding.CreatedAt};
+    if (m_inventoryOutbox.Enqueue(std::move(item), cPlayerQueued) == InventoryOutbox::Submission::Overflow)
+    {
+        pPlayerLocal->InventoryBinding.SendFailed = true;
+        pSharedBinding->SendFailed = true;
+        ApplyPlayerDeltaCompensation(
+            acEvent.Stack,
+            InventoryTransferReconcile::ComputePlayerCompensationDelta(acEvent.Quantity, 0, acEvent.IsWithdraw));
+        spdlog::error("Lost paired inventory transfer {} (item {:X}, qty {}): outbox overflow; reversed local player delta",
+                      acEvent.OperationId, acEvent.Stack.BaseId.BaseId, acEvent.Quantity);
+        return;
+    }
+    ++pPlayerLocal->InventoryBinding.QueuedOperations;
+    ++pSharedBinding->QueuedOperations;
+    FlushInventoryOutbox();
 }
 
 InventoryBindingState* InventoryService::ResolveQueuedBinding(const QueuedInventoryBinding& acQueued) noexcept
@@ -581,52 +775,501 @@ InventoryBindingState* InventoryService::ResolveQueuedBinding(const QueuedInvent
     return pBinding && pBinding->CreatedAt == acQueued.CreatedAt ? pBinding : nullptr;
 }
 
-bool InventoryService::TrySendInventoryChange(const RequestInventoryChanges& acRequest) noexcept
+bool InventoryService::HasPendingLocalMutationForEndpoint(uint32_t aServerId, uint32_t aOwnershipEpoch, uint32_t aFormId) const noexcept
 {
-    // The head retains an immutable request. Do not serialize a deterministic over-limit payload
-    // again on every update. It still participates in the existing binding and session fences.
-    if (acRequest.OperationId == m_unrepresentableOperation)
-        return false;
-
-    using SendOutcome = TransportService::SendOutcome;
-    const SendOutcome outcome = m_transport.SendWithOutcome(acRequest);
-    if (outcome == SendOutcome::ExceedsMessageCapacity)
+    if (m_activeTransfer)
     {
-        m_unrepresentableOperation = acRequest.OperationId;
-        spdlog::error("Inventory operation {} for server id {:X} epoch {} exceeds the wire capacity; retaining its place in the outbox",
-                      acRequest.OperationId, acRequest.ServerId, acRequest.OwnershipEpoch);
+        const auto& shared = m_activeTransfer->Data.SharedBinding;
+        if (shared.ServerId == aServerId && shared.OwnershipEpoch == aOwnershipEpoch)
+            return true;
     }
-    return outcome == SendOutcome::Admitted;
+    for (const auto& entry : m_inventoryOutbox.Entries())
+    {
+        if (entry.Request.IsTransfer)
+        {
+            const auto& shared = entry.Request.Transfer.SharedBinding;
+            if (shared.ServerId == aServerId && shared.OwnershipEpoch == aOwnershipEpoch)
+                return true;
+        }
+        else if (entry.Binding.ServerId == aServerId && entry.Binding.OwnershipEpoch == aOwnershipEpoch)
+        {
+            return true;
+        }
+    }
+    (void)aFormId;
+    return false;
+}
+
+int64_t InventoryService::ComputePendingSharedDelta(uint32_t aSharedFormId, const Inventory::Entry& acStack) const noexcept
+{
+    int64_t delta = 0;
+    for (const auto& entry : m_inventoryOutbox.Entries())
+    {
+        if (entry.Request.IsTransfer)
+        {
+            const auto& t = entry.Request.Transfer;
+            if (!t.Request.Stack.CanBeMerged(acStack))
+                continue;
+            if (t.SourceFormId == aSharedFormId)
+                delta -= static_cast<int64_t>(t.CapturedQuantity);
+            else if (t.DestFormId == aSharedFormId)
+                delta += static_cast<int64_t>(t.CapturedQuantity);
+        }
+        else if (m_world.valid(entry.Binding.Entity))
+        {
+            const auto* pForm = m_world.try_get<FormIdComponent>(entry.Binding.Entity);
+            if (pForm && pForm->Id == aSharedFormId && entry.Request.Change.Item.CanBeMerged(acStack))
+                delta += static_cast<int64_t>(entry.Request.Change.Item.Count);
+        }
+    }
+    return delta;
+}
+
+void InventoryService::ApplyPlayerDeltaCompensation(const Inventory::Entry& acStack, int32_t aDelta) noexcept
+{
+    if (aDelta == 0)
+        return;
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!pPlayer)
+        return;
+    spdlog::info("ADR-0017 player delta compensation: item {:X}:{:X} delta {}",
+                 acStack.BaseId.ModId, acStack.BaseId.BaseId, aDelta);
+    ApplyExactStackDelta(pPlayer, acStack, aDelta);
+}
+
+void InventoryService::ReconcileSharedEndpoint(
+    uint32_t aServerId, uint32_t aOwnershipEpoch, const Inventory::Entry& acStack,
+    const InventoryTransfer::StackState& acAuthoritative, const QueuedInventoryBinding* apExpectedBinding,
+    uint64_t aExpectedNativeInstanceId) noexcept
+{
+    if (aOwnershipEpoch == 0)
+    {
+        const auto entity = Utils::FindEntityByServerId(aServerId);
+        if (!entity)
+            return;
+        auto* pObject = m_world.try_get<ObjectComponent>(*entity);
+        const auto* pForm = m_world.try_get<FormIdComponent>(*entity);
+        if (!pObject || !pObject->IsContainer || !pForm || pObject->Id != aServerId)
+            return;
+        if (apExpectedBinding && pObject->InventoryBinding.CreatedAt != apExpectedBinding->CreatedAt)
+            return;
+        if (acAuthoritative.Revision != 0 && !pObject->ConvergenceRevision.Accepts(acAuthoritative.Revision))
+            return;
+
+        auto* pRef = Cast<TESObjectREFR>(TESForm::GetById(pForm->Id));
+        if (!pRef || Cast<Actor>(pRef) || !pRef->baseForm || pRef->baseForm->formType != FormType::Container)
+            return;
+
+        const int64_t cPendingDelta = ComputePendingSharedDelta(pForm->Id, acStack);
+        const int64_t cCurrentCount = CountExactNativeStack(pRef, acStack);
+        const int32_t cDelta = InventoryTransferReconcile::ComputeSharedReconciliationDelta(
+            cCurrentCount, acAuthoritative.Count, cPendingDelta);
+        if (cDelta != 0)
+        {
+            spdlog::info("ADR-0017 container {:X} reconcile: item {:X}:{:X} local {} -> target {} (auth {}, pending {}, rev {})",
+                         pForm->Id, acStack.BaseId.ModId, acStack.BaseId.BaseId, cCurrentCount,
+                         cCurrentCount + cDelta, acAuthoritative.Count, cPendingDelta, acAuthoritative.Revision);
+            ApplyExactStackDelta(pRef, acStack, cDelta);
+        }
+        if (acAuthoritative.Revision != 0 && m_world.valid(*entity))
+        {
+            if (auto* pObjPost = m_world.try_get<ObjectComponent>(*entity); pObjPost && pObjPost->Id == aServerId)
+                pObjPost->ConvergenceRevision.Record(acAuthoritative.Revision);
+        }
+        return;
+    }
+
+    // Actor endpoint (corpse or remote player replica; never overwrite local player 0x14 here).
+    entt::entity actorEntity = entt::null;
+    bool isRemote = false;
+    {
+        auto remoteView = m_world.view<RemoteComponent>(entt::exclude<LocalComponent>);
+        for (auto entity : remoteView)
+        {
+            const auto& remote = remoteView.get<RemoteComponent>(entity);
+            if (remote.Id == aServerId && remote.OwnershipEpoch == aOwnershipEpoch)
+            {
+                actorEntity = entity;
+                isRemote = true;
+                break;
+            }
+        }
+    }
+    if (actorEntity == entt::null)
+    {
+        auto localView = m_world.view<LocalComponent>();
+        for (auto entity : localView)
+        {
+            const auto& local = localView.get<LocalComponent>(entity);
+            if (local.Id == aServerId && local.OwnershipEpoch == aOwnershipEpoch)
+            {
+                actorEntity = entity;
+                break;
+            }
+        }
+    }
+    if (actorEntity == entt::null)
+        return;
+
+    const auto* pForm = m_world.try_get<FormIdComponent>(actorEntity);
+    if (!pForm || pForm->Id == 0x14)
+        return;
+
+    if (isRemote)
+    {
+        auto& remote = m_world.get<RemoteComponent>(actorEntity);
+        if (apExpectedBinding && remote.InventoryBinding.CreatedAt != apExpectedBinding->CreatedAt)
+            return;
+        if (aExpectedNativeInstanceId != 0 && remote.CachedReference.InstanceId != aExpectedNativeInstanceId)
+            return;
+        if (acAuthoritative.Revision != 0 && acAuthoritative.Revision < remote.LastRecoveredInventoryRevision)
+            return;
+
+        if (auto* pWaiting = m_world.try_get<WaitingFor3D>(actorEntity))
+        {
+            int64_t currentSnap = 0;
+            for (const auto& entry : pWaiting->SpawnRequest.InventoryContent.Entries)
+            {
+                if (entry.Count > 0 && entry.CanBeMerged(acStack))
+                    currentSnap += entry.Count;
+            }
+            const int32_t cSnapDelta = InventoryTransferReconcile::ComputeSharedReconciliationDelta(
+                currentSnap, acAuthoritative.Count, 0);
+            if (cSnapDelta != 0)
+            {
+                Inventory::Entry change = acStack;
+                change.Count = cSnapDelta;
+                pWaiting->SpawnRequest.InventoryContent.AddOrRemoveEntry(change);
+                pWaiting->MarkSnapshotChanged();
+            }
+            if (acAuthoritative.Revision != 0)
+                remote.LastRecoveredInventoryRevision = acAuthoritative.Revision;
+            return;
+        }
+    }
+    else
+    {
+        auto& local = m_world.get<LocalComponent>(actorEntity);
+        if (apExpectedBinding && local.InventoryBinding.CreatedAt != apExpectedBinding->CreatedAt)
+            return;
+        if (acAuthoritative.Revision != 0 && !local.ConvergenceRevision.Accepts(acAuthoritative.Revision))
+            return;
+    }
+
+    auto* pActor = Cast<Actor>(TESForm::GetById(pForm->Id));
+    if (!pActor || !pActor->GetNiNode())
+        return;
+
+    const int64_t cPendingDelta = ComputePendingSharedDelta(pForm->Id, acStack);
+    const int64_t cCurrentCount = CountExactNativeStack(pActor, acStack);
+    const int32_t cDelta = InventoryTransferReconcile::ComputeSharedReconciliationDelta(
+        cCurrentCount, acAuthoritative.Count, cPendingDelta);
+    if (cDelta != 0)
+    {
+        spdlog::info("ADR-0017 actor {:X} reconcile: item {:X}:{:X} local {} -> target {} (auth {}, pending {}, rev {})",
+                     pForm->Id, acStack.BaseId.ModId, acStack.BaseId.BaseId, cCurrentCount,
+                     cCurrentCount + cDelta, acAuthoritative.Count, cPendingDelta, acAuthoritative.Revision);
+        ApplyExactStackDelta(pActor, acStack, cDelta);
+    }
+
+    if (acAuthoritative.Revision != 0 && m_world.valid(actorEntity))
+    {
+        if (isRemote)
+        {
+            if (auto* pRemotePost = m_world.try_get<RemoteComponent>(actorEntity);
+                pRemotePost && pRemotePost->Id == aServerId && pRemotePost->OwnershipEpoch == aOwnershipEpoch)
+                pRemotePost->LastRecoveredInventoryRevision = acAuthoritative.Revision;
+        }
+        else
+        {
+            if (auto* pLocalPost = m_world.try_get<LocalComponent>(actorEntity);
+                pLocalPost && pLocalPost->Id == aServerId && pLocalPost->OwnershipEpoch == aOwnershipEpoch)
+                pLocalPost->ConvergenceRevision.Record(acAuthoritative.Revision);
+        }
+    }
+}
+
+void InventoryService::RetainObservation(
+    const InventoryTransfer::Endpoint& acBinding, const Inventory::Entry& acStack,
+    const InventoryTransfer::StackState& acState) noexcept
+{
+    for (auto& existing : m_retainedObservations)
+    {
+        if (existing.Binding == acBinding && existing.Stack.CanBeMerged(acStack))
+        {
+            if (acState.Revision >= existing.State.Revision)
+                existing.State = acState;
+            return;
+        }
+    }
+    if (m_retainedObservations.size() >= kMaxRetainedObservations)
+        m_retainedObservations.pop_front();
+    m_retainedObservations.push_back(RetainedObservation{acBinding, acStack, acState});
+}
+
+void InventoryService::DrainRetainedObservations() noexcept
+{
+    if (m_retainedObservations.empty() || !m_transport.IsOnline())
+        return;
+
+    std::deque<RetainedObservation> remaining;
+    while (!m_retainedObservations.empty())
+    {
+        auto obs = std::move(m_retainedObservations.front());
+        m_retainedObservations.pop_front();
+        if (HasPendingLocalMutationForEndpoint(obs.Binding.ServerId, obs.Binding.OwnershipEpoch, 0))
+        {
+            remaining.push_back(std::move(obs));
+            continue;
+        }
+        ReconcileSharedEndpoint(obs.Binding.ServerId, obs.Binding.OwnershipEpoch, obs.Stack, obs.State, nullptr, 0);
+    }
+    m_retainedObservations = std::move(remaining);
 }
 
 void InventoryService::FlushInventoryOutbox() noexcept
 {
-    if (m_inventoryOutbox.Empty() || !m_transport.IsConnected())
+    if (!m_transport.IsOnline())
         return;
 
-    const size_t cSent = m_inventoryOutbox.Flush(
+    using SendOutcome = TransportService::SendOutcome;
+    using SendDisposition = InventoryOutbox::SendDisposition;
+    const auto now = std::chrono::steady_clock::now();
+
+    // Phase 0: resolve any cross-session pending transfer recovery before issuing new mutations.
+    if (m_pendingRecoveryTransfer)
+    {
+        if (!(m_transport.GetCapabilities() & kCapInventoryTransfer))
+        {
+            ApplyPlayerDeltaCompensation(
+                m_pendingRecoveryTransfer->OriginalRequest.Stack,
+                InventoryTransferReconcile::ComputePlayerCompensationDelta(
+                    m_pendingRecoveryTransfer->CapturedQuantity, 0, m_pendingRecoveryTransfer->IsWithdraw));
+            m_pendingRecoveryTransfer.reset();
+        }
+        else if (now >= m_pendingRecoveryTransfer->NextRetryAt)
+        {
+            if (m_pendingRecoveryTransfer->Attempts >= kMaxRecoveryAttempts)
+            {
+                spdlog::warn("ADR-0017 cross-session recovery timed out for op {}; compensating local player delta",
+                             m_pendingRecoveryTransfer->OriginalRequest.Transfer.OperationId);
+                ApplyPlayerDeltaCompensation(
+                    m_pendingRecoveryTransfer->OriginalRequest.Stack,
+                    InventoryTransferReconcile::ComputePlayerCompensationDelta(
+                        m_pendingRecoveryTransfer->CapturedQuantity, 0, m_pendingRecoveryTransfer->IsWithdraw));
+                m_pendingRecoveryTransfer.reset();
+            }
+            else
+            {
+                RequestInventoryTransferRecovery rec{};
+                rec.OriginalSession = m_pendingRecoveryTransfer->OriginalSession;
+                rec.OriginalRequest = m_pendingRecoveryTransfer->OriginalRequest;
+                if (m_transport.SendWithOutcome(rec) == SendOutcome::Admitted)
+                {
+                    ++m_pendingRecoveryTransfer->Attempts;
+                    m_pendingRecoveryTransfer->NextRetryAt = now + kTransferRetryInterval;
+                }
+                return;
+            }
+        }
+        else
+        {
+            return;
+        }
+    }
+
+    // Phase 1: progress the active in-flight paired transfer (at most one per session).
+    if (m_activeTransfer)
+    {
+        if (m_activeTransfer->CurrentPhase == ActiveTransferState::Phase::AwaitingReceiptAdmission)
+        {
+            const SendOutcome outcome = m_transport.SendWithOutcome(m_activeTransfer->Receipt);
+            if (outcome == SendOutcome::Admitted)
+            {
+                const uint64_t cOpId = m_activeTransfer->Data.Request.Transfer.OperationId;
+                if (auto* pPlayerBinding = ResolveQueuedBinding(m_activeTransfer->PlayerBinding))
+                {
+                    pPlayerBinding->LastSentOperation = std::max(pPlayerBinding->LastSentOperation, cOpId);
+                    if (pPlayerBinding->QueuedOperations != 0)
+                        --pPlayerBinding->QueuedOperations;
+                }
+                if (auto* pSharedBinding = ResolveQueuedBinding(m_activeTransfer->Data.SharedBinding))
+                {
+                    pSharedBinding->LastSentOperation = std::max(pSharedBinding->LastSentOperation, cOpId);
+                    if (pSharedBinding->QueuedOperations != 0)
+                        --pSharedBinding->QueuedOperations;
+                }
+                m_activeTransfer.reset();
+                DrainRetainedObservations();
+            }
+            else
+            {
+                return;
+            }
+        }
+        else
+        {
+            if (now >= m_activeTransfer->NextRetryAt)
+            {
+                const SendOutcome outcome = m_transport.SendWithOutcome(m_activeTransfer->Data.Request);
+                if (outcome == SendOutcome::Admitted)
+                {
+                    ++m_activeTransfer->ResendCount;
+                    m_activeTransfer->NextRetryAt = now + kTransferRetryInterval;
+                }
+            }
+            return;
+        }
+    }
+
+    if (m_inventoryOutbox.Empty())
+    {
+        DrainRetainedObservations();
+        return;
+    }
+
+    // Phase 2: drain unified FIFO outbox in strict OperationId order; stop immediately if a paired
+    // transfer becomes active or if transport refuses transiently; unblock permanently oversize
+    // heads (Astra I3) without wedging unrelated bindings.
+    const size_t cSent = m_inventoryOutbox.FlushWithDisposition(
         [this](const QueuedInventoryBinding& acQueued) { return ResolveQueuedBinding(acQueued) != nullptr; },
-        [this](const RequestInventoryChanges& acRequest) { return TrySendInventoryChange(acRequest); },
+        [this, now](const QueuedInventoryItem& acItem) -> SendDisposition
+        {
+            if (m_activeTransfer)
+                return SendDisposition::RetryLater;
+
+            if (!acItem.IsTransfer)
+            {
+                const SendOutcome outcome = m_transport.SendWithOutcome(acItem.Change);
+                if (outcome == SendOutcome::Admitted)
+                    return SendDisposition::Admitted;
+                if (outcome == SendOutcome::ExceedsMessageCapacity)
+                    return SendDisposition::Unrepresentable;
+                return SendDisposition::RetryLater;
+            }
+
+            if (acItem.Transfer.SessionToken != m_transport.GetTransferSessionToken())
+                return SendDisposition::Unrepresentable;
+
+            const SendOutcome outcome = m_transport.SendWithOutcome(acItem.Transfer.Request);
+            if (outcome == SendOutcome::Admitted)
+                return SendDisposition::Admitted;
+            if (outcome == SendOutcome::ExceedsMessageCapacity)
+                return SendDisposition::Unrepresentable;
+            return SendDisposition::RetryLater;
+        },
+        [this, now](const InventoryOutbox::Entry& acEntry)
+        {
+            if (!acEntry.Request.IsTransfer)
+            {
+                if (auto* pBinding = ResolveQueuedBinding(acEntry.Binding))
+                {
+                    pBinding->LastSentOperation = std::max(pBinding->LastSentOperation, acEntry.Request.Change.OperationId);
+                    if (pBinding->QueuedOperations != 0)
+                        --pBinding->QueuedOperations;
+                }
+                return;
+            }
+
+            ActiveTransferState active{};
+            active.CurrentPhase = ActiveTransferState::Phase::AwaitingResult;
+            active.PlayerBinding = acEntry.Binding;
+            active.Data = acEntry.Request.Transfer;
+            active.NextRetryAt = now + kTransferRetryInterval;
+            m_activeTransfer.emplace(std::move(active));
+        },
         [this](const InventoryOutbox::Entry& acEntry)
         {
-            if (auto* pBinding = ResolveQueuedBinding(acEntry.Binding))
+            if (acEntry.Request.IsTransfer)
             {
-                pBinding->LastSentOperation = std::max(pBinding->LastSentOperation, acEntry.Request.OperationId);
-                if (pBinding->QueuedOperations != 0)
-                    --pBinding->QueuedOperations;
+                if (auto* pSharedBinding = ResolveQueuedBinding(acEntry.Request.Transfer.SharedBinding))
+                {
+                    if (pSharedBinding->QueuedOperations != 0)
+                        --pSharedBinding->QueuedOperations;
+                }
+                spdlog::debug("Discarded queued paired transfer {}: binding was replaced",
+                              acEntry.Request.Transfer.Request.Transfer.OperationId);
+            }
+            else
+            {
+                spdlog::debug("Discarded queued inventory request {} for server id {:X}: its binding was replaced",
+                              acEntry.Request.Change.OperationId, acEntry.Binding.ServerId);
             }
         },
-        [](const InventoryOutbox::Entry& acEntry)
+        [this](const InventoryOutbox::Entry& acEntry)
         {
-            spdlog::debug("Discarded queued inventory request {} for server id {:X}: its binding was replaced", acEntry.Request.OperationId, acEntry.Binding.ServerId);
+            // Astra I3: permanently unrepresentable head must never wedge unrelated targets up to kCapacity.
+            if (acEntry.Request.IsTransfer)
+            {
+                const auto& t = acEntry.Request.Transfer;
+                spdlog::error("Astra I3: paired inventory transfer {} exceeds wire capacity or session changed; reversing local player delta and unblocking outbox",
+                              t.Request.Transfer.OperationId);
+                ApplyPlayerDeltaCompensation(
+                    t.Request.Stack,
+                    InventoryTransferReconcile::ComputePlayerCompensationDelta(t.CapturedQuantity, 0, t.IsWithdraw));
+                if (auto* pPlayerBinding = ResolveQueuedBinding(acEntry.Binding))
+                {
+                    pPlayerBinding->SendFailed = true;
+                    if (pPlayerBinding->QueuedOperations != 0)
+                        --pPlayerBinding->QueuedOperations;
+                }
+                if (auto* pSharedBinding = ResolveQueuedBinding(t.SharedBinding))
+                {
+                    pSharedBinding->SendFailed = true;
+                    if (pSharedBinding->QueuedOperations != 0)
+                        --pSharedBinding->QueuedOperations;
+                }
+            }
+            else
+            {
+                spdlog::error("Astra I3: inventory operation {} for server id {:X} epoch {} exceeds wire capacity; marking binding for recovery and unblocking outbox",
+                              acEntry.Request.Change.OperationId, acEntry.Request.Change.ServerId, acEntry.Request.Change.OwnershipEpoch);
+                if (auto* pBinding = ResolveQueuedBinding(acEntry.Binding))
+                {
+                    pBinding->SendFailed = true;
+                    if (pBinding->QueuedOperations != 0)
+                        --pBinding->QueuedOperations;
+                }
+            }
         });
-    if (cSent != 0 && m_inventoryOutbox.Empty())
-        spdlog::info("The transport admitted the queued inventory requests ({} in the last flush)", cSent);
+    if (cSent != 0 && m_inventoryOutbox.Empty() && !m_activeTransfer)
+    {
+        spdlog::debug("The transport admitted {} queued inventory operation(s)", cSent);
+        DrainRetainedObservations();
+    }
+}
+
+void InventoryService::OnConnected(const ConnectedEvent&) noexcept
+{
+    if (m_pendingRecoveryTransfer)
+    {
+        m_pendingRecoveryTransfer->NextRetryAt = {};
+        FlushInventoryOutbox();
+    }
 }
 
 void InventoryService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
-    m_unrepresentableOperation = 0;
+    m_retainedObservations.clear();
+
+    if (m_activeTransfer)
+    {
+        if (m_activeTransfer->CurrentPhase == ActiveTransferState::Phase::AwaitingResult)
+        {
+            // Preserve the exact original intent + SessionToken so the next connection can prove
+            // whether the server committed before disconnect (never re-submitting as a new transfer).
+            PendingRecoveryState rec{};
+            rec.OriginalSession = m_activeTransfer->Data.SessionToken;
+            rec.OriginalRequest = m_activeTransfer->Data.Request;
+            rec.CapturedQuantity = m_activeTransfer->Data.CapturedQuantity;
+            rec.IsWithdraw = m_activeTransfer->Data.IsWithdraw;
+            m_pendingRecoveryTransfer.emplace(std::move(rec));
+            spdlog::info("Session ended with unresolved paired transfer {}; armed cross-session recovery query",
+                         m_pendingRecoveryTransfer->OriginalRequest.Transfer.OperationId);
+        }
+        m_activeTransfer.reset();
+    }
+
     if (m_inventoryOutbox.Empty())
         return;
 
@@ -639,7 +1282,104 @@ void InventoryService::OnDisconnected(const DisconnectedEvent&) noexcept
                 pBinding->SendFailed = true;
                 pBinding->QueuedOperations = 0;
             }
+            if (acEntry.Request.IsTransfer)
+            {
+                if (auto* pSharedBinding = ResolveQueuedBinding(acEntry.Request.Transfer.SharedBinding))
+                {
+                    pSharedBinding->SendFailed = true;
+                    pSharedBinding->QueuedOperations = 0;
+                }
+                // Never admitted to the server: reverse local optimistic player delta cleanly.
+                ApplyPlayerDeltaCompensation(
+                    acEntry.Request.Transfer.Request.Stack,
+                    InventoryTransferReconcile::ComputePlayerCompensationDelta(
+                        acEntry.Request.Transfer.CapturedQuantity, 0, acEntry.Request.Transfer.IsWithdraw));
+            }
         });
+}
+
+void InventoryService::OnNotifyInventoryTransferResult(const NotifyInventoryTransferResult& acMessage) noexcept
+{
+    if (!m_transport.IsOnline() || !(m_transport.GetCapabilities() & kCapInventoryTransfer))
+        return;
+
+    // Branch A: cross-session recovery response for an interrupted prior session.
+    if (m_pendingRecoveryTransfer &&
+        m_pendingRecoveryTransfer->OriginalRequest.Transfer == acMessage.Transfer)
+    {
+        const uint32_t cCaptured = m_pendingRecoveryTransfer->CapturedQuantity;
+        const uint32_t cApplied = (acMessage.Result == InventoryTransfer::Result::Applied && acMessage.AppliedQuantity <= cCaptured)
+            ? acMessage.AppliedQuantity : 0u;
+        const int32_t cPlayerDelta = InventoryTransferReconcile::ComputePlayerCompensationDelta(
+            cCaptured, cApplied, m_pendingRecoveryTransfer->IsWithdraw);
+        spdlog::info("ADR-0017 cross-session recovery op {} resolved: result={} applied={}/{} player_delta={}",
+                     acMessage.Transfer.OperationId, static_cast<int>(acMessage.Result), cApplied, cCaptured, cPlayerDelta);
+        ApplyPlayerDeltaCompensation(m_pendingRecoveryTransfer->OriginalRequest.Stack, cPlayerDelta);
+        m_pendingRecoveryTransfer.reset();
+        FlushInventoryOutbox();
+        return;
+    }
+
+    // Branch B: live session active transfer result.
+    if (!m_activeTransfer || m_activeTransfer->CurrentPhase != ActiveTransferState::Phase::AwaitingResult)
+        return;
+    if (m_activeTransfer->Data.Request.Transfer != acMessage.Transfer)
+        return;
+
+    const auto& data = m_activeTransfer->Data;
+    if (acMessage.Result == InventoryTransfer::Result::Applied && acMessage.AppliedQuantity > data.CapturedQuantity)
+    {
+        spdlog::warn("Ignored inconsistent NotifyInventoryTransferResult op {}: applied {} > captured {}",
+                     acMessage.Transfer.OperationId, acMessage.AppliedQuantity, data.CapturedQuantity);
+        return;
+    }
+
+    const uint32_t cApplied = acMessage.Result == InventoryTransfer::Result::Applied ? acMessage.AppliedQuantity : 0u;
+    const int32_t cPlayerDelta = InventoryTransferReconcile::ComputePlayerCompensationDelta(
+        data.CapturedQuantity, cApplied, data.IsWithdraw);
+
+    spdlog::info("ADR-0017 transfer result op {}: result={} applied={}/{} player_delta={}",
+                 acMessage.Transfer.OperationId, static_cast<int>(acMessage.Result),
+                 cApplied, data.CapturedQuantity, cPlayerDelta);
+
+    // 1. Compensate sender's own player inventory by additive delta (preserves subsequent mutations).
+    ApplyPlayerDeltaCompensation(data.Request.Stack, cPlayerDelta);
+
+    // 2. Reconcile the shared endpoint (chest or corpse) against authoritative count + queued local deltas.
+    const auto& sharedState = data.IsWithdraw ? acMessage.Source : acMessage.Destination;
+    if (sharedState.has_value())
+    {
+        ReconcileSharedEndpoint(
+            data.SharedBinding.ServerId, data.SharedBinding.OwnershipEpoch, data.Request.Stack,
+            *sharedState, &data.SharedBinding, data.SharedNativeInstanceId);
+    }
+
+    // 3. Advance to receipt admission before unlocking subsequent queued operations.
+    m_activeTransfer->Receipt.Transfer = acMessage.Transfer;
+    m_activeTransfer->CurrentPhase = ActiveTransferState::Phase::AwaitingReceiptAdmission;
+    FlushInventoryOutbox();
+}
+
+void InventoryService::OnNotifyInventoryTransferObservation(const NotifyInventoryTransferObservation& acMessage) noexcept
+{
+    if (!m_transport.IsOnline() || !(m_transport.GetCapabilities() & kCapInventoryTransfer))
+        return;
+
+    const auto applyOrRetain = [this, &acMessage](const std::optional<NotifyInventoryTransferObservation::EndpointState>& acEndpoint)
+    {
+        if (!acEndpoint)
+            return;
+        if (HasPendingLocalMutationForEndpoint(acEndpoint->Binding.ServerId, acEndpoint->Binding.OwnershipEpoch, 0))
+        {
+            RetainObservation(acEndpoint->Binding, acMessage.Stack, acEndpoint->Stack);
+            return;
+        }
+        ReconcileSharedEndpoint(acEndpoint->Binding.ServerId, acEndpoint->Binding.OwnershipEpoch, acMessage.Stack,
+                                acEndpoint->Stack, nullptr, 0);
+    };
+
+    applyOrRetain(acMessage.Source);
+    applyOrRetain(acMessage.Destination);
 }
 
 void InventoryService::OnEquipmentChangeEvent(const EquipmentChangeEvent& acEvent) noexcept

@@ -1392,7 +1392,9 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, Extra
     Inventory::Entry tracedEntry{};
 
     InventoryMutation::Tracker::Capture capture;
-    if (ActorNativeGuard::ShouldEmitInventoryHookEvent(cOverridden))
+    const bool cSuppressedByTransfer = !cOverridden && apItem != nullptr &&
+        TESObjectREFR::TrySuppressNestedInventoryAdd(apThis->formID, cOldOwnerFormId, apItem->formID, apExtraData, aCount);
+    if (!cSuppressedByTransfer && ActorNativeGuard::ShouldEmitInventoryHookEvent(cOverridden))
     {
         auto& modSystem = World::Get().GetModSystem();
 
@@ -1416,8 +1418,8 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, Extra
         const int64_t cAfter = apThis->SafeGetItemCountInInventory(apItem);
         const uint64_t cSession = World::Get().GetRunner().CaptureSession();
         spdlog::debug(
-            "inv_hook_trace hook=actor_add corr={} override={} session={} dst={:X} old_owner={:X} item={:X} req={} before={} after={} delta={} partial={} hp={:.2f} ench={:X}:{:X} soul={} quest={}",
-            TESObjectREFR::GetActiveInventoryTransferCorrelationId(), cOverridden, cSession, apThis->formID, cOldOwnerFormId,
+            "inv_hook_trace hook=actor_add corr={} override={} suppressed={} session={} dst={:X} old_owner={:X} item={:X} req={} before={} after={} delta={} partial={} hp={:.2f} ench={:X}:{:X} soul={} quest={}",
+            TESObjectREFR::GetActiveInventoryTransferCorrelationId(), cOverridden, cSuppressedByTransfer, cSession, apThis->formID, cOldOwnerFormId,
             apItem->formID, aCount, cBefore, cAfter, cAfter - cBefore, (cAfter - cBefore) != aCount,
             tracedEntry.ExtraHealth, tracedEntry.ExtraEnchantId.ModId, tracedEntry.ExtraEnchantId.BaseId,
             tracedEntry.ExtraSoulLevel, tracedEntry.IsQuestItem);

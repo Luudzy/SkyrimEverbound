@@ -352,7 +352,7 @@ TEST_CASE("Protagonist mode survives login and live settings changes", "[protoco
                 if constexpr (std::is_same_v<MessageType, AuthenticationResponse>)
                 {
                     CHECK(result.PlayerId == 300);
-                    CHECK(result.Capabilities == kProtocolCapabilities);
+                    CHECK(result.Capabilities == (kProtocolCapabilities & ~kCapInventoryTransfer));
                 }
             }
         }
@@ -362,7 +362,28 @@ TEST_CASE("Protagonist mode survives login and live settings changes", "[protoco
     login.Type = AuthenticationResponse::ResponseType::kAccepted;
     login.PlayerId = 300;
     login.Settings.Difficulty = 4;
+    login.Capabilities = kProtocolCapabilities & ~kCapInventoryTransfer;
     checkSettings(login);
+
+    // v7 login carries TransferSession alongside ProtagonistMode.
+    AuthenticationResponse loginV7;
+    loginV7.Type = AuthenticationResponse::ResponseType::kAccepted;
+    loginV7.PlayerId = 300;
+    loginV7.Settings.Difficulty = 4;
+    loginV7.Settings.ProtagonistMode = true;
+    loginV7.Capabilities = kProtocolCapabilities;
+    loginV7.TransferSession = {0x1111, 0x2222, 0x3333};
+    Buffer v7Buf(512);
+    Buffer::Writer v7Writer(&v7Buf);
+    loginV7.Serialize(v7Writer);
+    ViewBuffer v7View(const_cast<uint8_t*>(v7Buf.GetData()), (v7Writer.GetBitPosition() + 7) / 8);
+    Buffer::Reader v7Reader(&v7View);
+    auto v7Decoded = factory.Extract(v7Reader);
+    REQUIRE(v7Decoded);
+    const auto& v7Result = *static_cast<const AuthenticationResponse*>(v7Decoded.get());
+    CHECK(v7Result.Settings.ProtagonistMode);
+    CHECK(v7Result.Capabilities == kProtocolCapabilities);
+    CHECK(v7Result.TransferSession == loginV7.TransferSession);
 
     NotifySettingsChange update;
     update.Settings.Difficulty = 4;

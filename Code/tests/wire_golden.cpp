@@ -6,6 +6,8 @@
 #include <PreAuthGate.h>
 #include <Protocol.h>
 #include <Messages/AuthenticationRequest.h>
+#include <Messages/AuthenticationResponse.h>
+#include <Messages/AssignObjectsRequest.h>
 #include <Messages/ClientMessageFactory.h>
 #include <Messages/DrawWeaponRequest.h>
 #include <Messages/NotifyDeathStateChange.h>
@@ -359,4 +361,68 @@ TEST_CASE("Inventory observation carries only the endpoint in view", "[wire.gold
     TiltedPhoques::ViewBuffer view(bytes.data(), bytes.size());
     TiltedPhoques::Buffer::Reader reader(&view);
     CHECK_FALSE(ServerMessageFactory{}.Extract(reader));
+}
+
+TEST_CASE("Cross-session transfer recovery and AuthenticationResponse session token enforce canonical wire", "[wire.golden][inventory.transfer]")
+{
+    AuthenticationResponse auth;
+    auth.Type = AuthenticationResponse::ResponseType::kAccepted;
+    auth.Version = "evb-v7";
+    auth.PlayerId = 4;
+    auth.ProtocolVersion = kProtocolVersion;
+    auth.Capabilities = kProtocolCapabilities;
+    auth.Settings.ProtagonistMode = true;
+    auth.TransferSession = {0x9988776655443322ull, 0x1122334455667788ull, 0xAABBCCDDEEFF0011ull};
+    const auto cAuthBytes = SerializeServer(auth);
+    const auto cDecodedAuth = ExtractServer<AuthenticationResponse>(cAuthBytes);
+    CHECK(cDecodedAuth.ProtocolVersion == 7);
+    CHECK(cDecodedAuth.Capabilities == kProtocolCapabilities);
+    CHECK(cDecodedAuth.TransferSession == auth.TransferSession);
+
+    // Without kCapInventoryTransfer, TransferSession stays zeroed.
+    AuthenticationResponse authV6 = auth;
+    authV6.ProtocolVersion = 6;
+    authV6.Capabilities = kProtocolCapabilities & ~kCapInventoryTransfer;
+    authV6.TransferSession = {};
+    const auto cDecodedV6 = ExtractServer<AuthenticationResponse>(SerializeServer(authV6));
+    CHECK(cDecodedV6.TransferSession == InventoryTransfer::SessionToken{});
+
+    // RequestInventoryTransferRecovery strict round-trip & rejection of mismatched SessionId.
+    RequestInventoryTransferRecovery recovery;
+    recovery.OriginalSession = auth.TransferSession;
+    recovery.OriginalRequest.Transfer = {auth.TransferSession.SessionId, 11, {0x1234, 0}, {0x5678, 1}};
+    recovery.OriginalRequest.Stack.BaseId = GameId(0, 0x63B44);
+    recovery.OriginalRequest.Quantity = 1;
+    const auto cRecBytes = SerializeClient(recovery);
+    CHECK(cRecBytes.front() == static_cast<uint8_t>(kRequestInventoryTransferRecovery));
+    CHECK_FALSE(Protocol::IsPreAuthPacketAllowed(cRecBytes.data(), cRecBytes.size()));
+    const auto cDecodedRec = ExtractClient<RequestInventoryTransferRecovery>(cRecBytes);
+    CHECK(cDecodedRec.OriginalSession == recovery.OriginalSession);
+    CHECK(cDecodedRec.OriginalRequest.Transfer == recovery.OriginalRequest.Transfer);
+    CHECK(cDecodedRec.OriginalRequest.Quantity == 1);
+
+    // Mismatched SessionId between OriginalSession and OriginalRequest must fail decode.
+    auto badRec = recovery;
+    badRec.OriginalRequest.Transfer.SessionId ^= 1ull;
+    auto badBytes = SerializeClient(badRec);
+    {
+        TiltedPhoques::ViewBuffer view(badBytes.data(), badBytes.size());
+        TiltedPhoques::Buffer::Reader reader(&view);
+        CHECK_FALSE(ClientMessageFactory{}.Extract(reader));
+    }
+
+    // ObjectData::IsContainer distinguishes containers from doors on the wire.
+    AssignObjectsRequest assign;
+    ObjectData door{};
+    door.Id = GameId(0, 0x1001);
+    door.IsContainer = false;
+    ObjectData chest{};
+    chest.Id = GameId(0, 0x1002);
+    chest.IsContainer = true;
+    assign.Objects.push_back(door);
+    assign.Objects.push_back(chest);
+    const auto cDecodedAssign = ExtractClient<AssignObjectsRequest>(SerializeClient(assign));
+    REQUIRE(cDecodedAssign.Objects.size() == 2);
+    CHECK_FALSE(cDecodedAssign.Objects[0].IsContainer);
+    CHECK(cDecodedAssign.Objects[1].IsContainer);
 }

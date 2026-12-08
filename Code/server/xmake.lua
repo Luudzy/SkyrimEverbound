@@ -11,6 +11,7 @@ local function build_server()
     add_files("**.cpp")
     if is_plat("windows") then
         add_files("server.rc")
+        add_syslinks("bcrypt")
     end
     if is_plat("linux") then
         add_cxxflags("-fvisibility=hidden")

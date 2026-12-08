@@ -12,6 +12,7 @@
 #include <Messages/InventoryCorrectionApplied.h>
 #include <Messages/InventoryTransfer.h>
 #include <Events/UpdateEvent.h>
+#include <Events/PlayerLeaveEvent.h>
 #include <Protocol.h>
 #include <Messages/RequestEquipmentChanges.h>
 #include <Messages/NotifyEquipmentChanges.h>
@@ -70,8 +71,9 @@ void RefreshTransferObservation(const World& acWorld, const Player& acPlayer, co
     {
         const auto* pOwner = acWorld.try_get<OwnerComponent>(cEntity);
         const auto* pInventory = acWorld.try_get<InventoryComponent>(cEntity);
+        const auto* pObject = acWorld.try_get<ObjectComponent>(cEntity);
         const bool cMatches = pOwner ? pOwner->GetOwner() && pOwner->OwnershipEpoch == aEndpoint->Binding.OwnershipEpoch
-                                     : aEndpoint->Binding.OwnershipEpoch == 0 && acWorld.all_of<ObjectComponent>(cEntity);
+                                     : aEndpoint->Binding.OwnershipEpoch == 0 && pObject && pObject->IsContainer;
         if (pInventory && cMatches)
         {
             if (const auto cCount = pInventory->CountStack(acStack))
@@ -100,13 +102,29 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher)
     : m_world(aWorld)
 {
     m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&InventoryService::OnUpdate>(this);
+    m_playerLeaveConnection = aDispatcher.sink<PlayerLeaveEvent>().connect<&InventoryService::OnPlayerLeave>(this);
     m_correctionAppliedConnection = aDispatcher.sink<PacketEvent<InventoryCorrectionApplied>>().connect<&InventoryService::OnCorrectionApplied>(this);
     m_inventoryChangeConnection = aDispatcher.sink<PacketEvent<RequestInventoryChanges>>().connect<&InventoryService::OnInventoryChanges>(this);
     m_inventoryTransferConnection = aDispatcher.sink<PacketEvent<RequestInventoryTransfer>>().connect<&InventoryService::OnInventoryTransfer>(this);
+    m_inventoryTransferRecoveryConnection = aDispatcher.sink<PacketEvent<RequestInventoryTransferRecovery>>().connect<&InventoryService::OnInventoryTransferRecovery>(this);
     m_inventoryTransferAppliedConnection = aDispatcher.sink<PacketEvent<InventoryTransferApplied>>().connect<&InventoryService::OnInventoryTransferApplied>(this);
     m_equipmentChangeConnection = aDispatcher.sink<PacketEvent<RequestEquipmentChanges>>().connect<&InventoryService::OnEquipmentChanges>(this);
     m_inventorySnapshotConnection = aDispatcher.sink<PacketEvent<RequestInventorySnapshot>>().connect<&InventoryService::OnInventorySnapshotRequest>(this);
     m_drawWeaponConnection = aDispatcher.sink<PacketEvent<DrawWeaponRequest>>().connect<&InventoryService::OnWeaponDrawnRequest>(this);
+}
+
+void InventoryService::OnPlayerLeave(const PlayerLeaveEvent& acEvent) noexcept
+{
+    auto* pPlayer = acEvent.pPlayer;
+    if (!pPlayer)
+        return;
+
+    const auto& token = pPlayer->GetTransferSessionToken();
+    if (!token.IsValid())
+        return;
+
+    if (const auto* pOutcome = pPlayer->GetInventoryTransfers().GetLastOutcome())
+        m_transferArchive.Archive(token, pOutcome->Request, pOutcome->Response, InventoryTransferArchive::Clock::now());
 }
 
 void InventoryService::OnInventorySnapshotRequest(const PacketEvent<RequestInventorySnapshot>& acEvent) noexcept
@@ -189,7 +207,8 @@ void InventoryService::OnUpdate(const UpdateEvent&) noexcept
             const auto& playerCell = pPlayer->GetCellComponent();
             if (aBinding.Epoch == 0)
             {
-                if (!m_world.all_of<ObjectComponent>(entity))
+                const auto* pObject = m_world.try_get<ObjectComponent>(entity);
+                if (!pObject || !pObject->IsContainer)
                     return Resolution::Missing();
                 if (playerCell && (!pCell || !*pCell || !playerCell.IsInRange(*pCell, false)))
                     return Resolution::TemporarilyUnavailable();
@@ -228,6 +247,7 @@ void InventoryService::OnUpdate(const UpdateEvent&) noexcept
             });
     }
 
+    m_transferArchive.Prune(now);
     // Kick can synchronously remove Player objects from the manager.
     for (ConnectionId_t connection : expiredObservers)
     {
@@ -242,11 +262,48 @@ void InventoryService::OnUpdate(const UpdateEvent&) noexcept
 void InventoryService::OnInventoryTransferApplied(const PacketEvent<InventoryTransferApplied>& acEvent) noexcept
 {
     auto* pSender = acEvent.GetSender();
-    if (!pSender || !(pSender->GetCapabilities() & kCapInventoryTransfer) ||
-        acEvent.Packet.Transfer.SessionId != pSender->GetId())
+    if (!pSender || !(pSender->GetCapabilities() & kCapInventoryTransfer))
+        return;
+
+    const auto& token = pSender->GetTransferSessionToken();
+    if (!token.IsValid() || acEvent.Packet.Transfer.SessionId != token.SessionId)
         return;
 
     (void)pSender->GetInventoryTransfers().MarkApplied(acEvent.Packet.Transfer);
+}
+
+void InventoryService::OnInventoryTransferRecovery(const PacketEvent<RequestInventoryTransferRecovery>& acEvent) noexcept
+{
+    auto* pSender = acEvent.GetSender();
+    if (!pSender || !(pSender->GetCapabilities() & kCapInventoryTransfer))
+        return;
+
+    const auto& packet = acEvent.Packet;
+    const auto now = InventoryTransferArchive::Clock::now();
+
+    // Check current live session first if the client proves possession of its active token.
+    if (pSender->GetTransferSessionToken().IsValid() &&
+        pSender->GetTransferSessionToken().ConstantTimeMatches(packet.OriginalSession))
+    {
+        if (const auto* pLive = pSender->GetInventoryTransfers().Find(packet.OriginalRequest))
+        {
+            pSender->Send(*pLive);
+            return;
+        }
+    }
+
+    // Check archived outcomes from prior sessions on this server process. Never mutates inventories.
+    if (const auto* pArchived = m_transferArchive.Find(packet.OriginalSession, packet.OriginalRequest, now))
+    {
+        pSender->Send(*pArchived);
+        return;
+    }
+
+    // Unknown, expired, server restarted, or the original request never reached the server.
+    NotifyInventoryTransferResult response;
+    response.Transfer = packet.OriginalRequest.Transfer;
+    response.Result = InventoryTransfer::Result::RecoveryRequired;
+    pSender->Send(response);
 }
 
 void InventoryService::OnInventoryTransfer(const PacketEvent<RequestInventoryTransfer>& acEvent) noexcept
@@ -254,8 +311,11 @@ void InventoryService::OnInventoryTransfer(const PacketEvent<RequestInventoryTra
     auto* pSender = acEvent.GetSender();
     const auto& request = acEvent.Packet;
     const auto& transfer = request.Transfer;
-    if (!pSender || !(pSender->GetCapabilities() & kCapInventoryTransfer) ||
-        transfer.SessionId != pSender->GetId())
+    if (!pSender || !(pSender->GetCapabilities() & kCapInventoryTransfer))
+        return;
+
+    const auto& token = pSender->GetTransferSessionToken();
+    if (!token.IsValid() || transfer.SessionId != token.SessionId)
         return;
 
     NotifyInventoryTransferResult response;
@@ -309,7 +369,7 @@ void InventoryService::OnInventoryTransfer(const PacketEvent<RequestInventoryTra
 
                 if (const auto* pObject = m_world.try_get<ObjectComponent>(aEntity))
                 {
-                    if (aEpoch != 0 || pObject->CurrentLockData.IsLocked)
+                    if (aEpoch != 0 || !pObject->IsContainer || pObject->CurrentLockData.IsLocked)
                         return nullptr;
                 }
                 else
@@ -372,6 +432,30 @@ void InventoryService::OnInventoryTransfer(const PacketEvent<RequestInventoryTra
                         if (recipient.SeesDestination)
                             observation.Destination = ObservationEndpoint{transfer.Destination, {}};
                         recipient.Observer->GetInventoryTransfers().QueueObservation(std::move(observation), now);
+                    }
+                    // Preserve mixed-capability observer compatibility if a peer lacks kCapInventoryTransfer.
+                    for (Player* pObserver : m_world.GetPlayerManager())
+                    {
+                        if (pObserver == pSender || (pObserver->GetCapabilities() & kCapInventoryTransfer))
+                            continue;
+                        if (CanObserveTransferEndpoint(m_world, *pObserver, cSource))
+                        {
+                            NotifyInventoryChanges legacySrc;
+                            legacySrc.ServerId = transfer.Source.ServerId;
+                            legacySrc.OwnershipEpoch = transfer.Source.OwnershipEpoch;
+                            legacySrc.Item = request.Stack;
+                            legacySrc.Item.Count = -static_cast<int32_t>(response.AppliedQuantity);
+                            pObserver->Send(legacySrc);
+                        }
+                        if (CanObserveTransferEndpoint(m_world, *pObserver, cDestination))
+                        {
+                            NotifyInventoryChanges legacyDst;
+                            legacyDst.ServerId = transfer.Destination.ServerId;
+                            legacyDst.OwnershipEpoch = transfer.Destination.OwnershipEpoch;
+                            legacyDst.Item = request.Stack;
+                            legacyDst.Item.Count = static_cast<int32_t>(response.AppliedQuantity);
+                            pObserver->Send(legacyDst);
+                        }
                     }
                 }
             }
@@ -447,6 +531,13 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         spdlog::warn(
             "Rejected inventory change from player {:X} because object {:X} unexpectedly carried ownership epoch {}",
             acMessage.pPlayer->GetId(), message.ServerId, message.OwnershipEpoch);
+        return;
+    }
+    else if (const auto* pObjectComponent = m_world.try_get<ObjectComponent>(*it); pObjectComponent && !pObjectComponent->IsContainer)
+    {
+        spdlog::debug(
+            "Rejected inventory change from player {:X} for non-container object {:X}",
+            acMessage.pPlayer->GetId(), message.ServerId);
         return;
     }
 

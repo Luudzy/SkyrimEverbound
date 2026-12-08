@@ -37,7 +37,7 @@ private:
 
     BSTEventResult OnEvent(const TESActivateEvent*, const EventDispatcher<TESActivateEvent>*) override;
 
-    entt::entity CreateObjectEntity(const uint32_t acFormId, const uint32_t acServerId) noexcept;
+    entt::entity CreateObjectEntity(const uint32_t acFormId, const uint32_t acServerId, const bool aIsContainer) noexcept;
 
     World& m_world;
     TransportService& m_transport;

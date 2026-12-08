@@ -1,7 +1,11 @@
 #include <EncodingPch.h>
+#include <Protocol.h>
+#include <InventoryCausalOrder.h>
+#include <InventoryTransferReconcile.h>
 #include <server/Game/InventoryTransferSession.h>
 #include <catch2/catch.hpp>
 #include <limits>
+#include <vector>
 
 TEST_CASE("Inventory transfer retries and receipts stay bound to the stored result", "[inventory.transfer]")
 {
@@ -118,4 +122,153 @@ TEST_CASE("Inventory observation refusal retains bounded ordered publication", "
         return true;
     }));
     CHECK(attempts == 2);
+}
+
+TEST_CASE("Protocol capability negotiation strips kCapInventoryTransfer when prerequisites are missing", "[inventory.transfer][protocol]")
+{
+    CHECK(Protocol::NegotiateCapabilities(kProtocolCapabilities, kProtocolCapabilities) == kProtocolCapabilities);
+    CHECK((Protocol::NegotiateCapabilities(kProtocolCapabilities, kProtocolCapabilities) & kCapInventoryTransfer) != 0);
+
+    // Missing any prerequisite bit strips 0x40.
+    const uint64_t cMissingSnapshot = kProtocolCapabilities & ~kCapInventorySnapshotRecovery;
+    CHECK((Protocol::NegotiateCapabilities(cMissingSnapshot, kProtocolCapabilities) & kCapInventoryTransfer) == 0);
+    const uint64_t cMissingCausal = kProtocolCapabilities & ~kCapCausalInventoryCorrection;
+    CHECK((Protocol::NegotiateCapabilities(cMissingCausal, kProtocolCapabilities) & kCapInventoryTransfer) == 0);
+    const uint64_t cMissingRevision = kProtocolCapabilities & ~kCapInventoryCorrectionRevision;
+    CHECK((Protocol::NegotiateCapabilities(cMissingRevision, kProtocolCapabilities) & kCapInventoryTransfer) == 0);
+
+    // Legacy peer (0) stays 0.
+    CHECK(Protocol::NegotiateCapabilities(0, kProtocolCapabilities) == 0);
+}
+
+TEST_CASE("InventoryTransferArchive replays immutable outcomes only with matching secret and intent", "[inventory.transfer]")
+{
+    InventoryTransferArchive archive;
+    using Clock = InventoryTransferArchive::Clock;
+    const Clock::time_point cNow{};
+
+    const InventoryTransfer::SessionToken cToken{0xCAFE1234ull, 0x1111222233334444ull, 0x5555666677778888ull};
+    RequestInventoryTransfer request;
+    request.Transfer = {cToken.SessionId, 42, {10, 0}, {20, 1}};
+    request.Stack.BaseId = GameId(0, 0x63B44);
+    request.Quantity = 1;
+
+    NotifyInventoryTransferResult response;
+    response.Transfer = request.Transfer;
+    response.Result = InventoryTransfer::Result::Applied;
+    response.AppliedQuantity = 1;
+    response.Source = InventoryTransfer::StackState{2, 0};
+    response.Destination = InventoryTransfer::StackState{1, 1};
+
+    archive.Archive(cToken, request, response, cNow);
+    REQUIRE(archive.Size() == 1);
+    CHECK(archive.ContainsSessionId(cToken.SessionId));
+
+    // Exact match returns immutable response idempotently.
+    const auto* pFound1 = archive.Find(cToken, request, cNow + std::chrono::seconds(10));
+    REQUIRE(pFound1 != nullptr);
+    CHECK(pFound1->Result == InventoryTransfer::Result::Applied);
+    CHECK(pFound1->AppliedQuantity == 1);
+
+    const auto* pFound2 = archive.Find(cToken, request, cNow + std::chrono::seconds(20));
+    REQUIRE(pFound2 != nullptr);
+    CHECK(pFound2->AppliedQuantity == 1);
+
+    // Wrong secret is rejected.
+    auto wrongSecret = cToken;
+    wrongSecret.SecretLow ^= 1ull;
+    CHECK(archive.Find(wrongSecret, request, cNow) == nullptr);
+
+    // Altered intent is rejected.
+    auto alteredReq = request;
+    alteredReq.Quantity = 2;
+    CHECK(archive.Find(cToken, alteredReq, cNow) == nullptr);
+
+    // Expiration prunes the archived outcome.
+    CHECK(archive.Find(cToken, request, cNow + InventoryTransferArchive::kRetention) == nullptr);
+    CHECK(archive.Size() == 0);
+
+    // Capacity bound evicts oldest sessions.
+    for (uint64_t i = 1; i <= InventoryTransferArchive::kCapacity + 5; ++i)
+    {
+        InventoryTransfer::SessionToken tok{i, i * 17, i * 31};
+        RequestInventoryTransfer req = request;
+        req.Transfer.SessionId = i;
+        NotifyInventoryTransferResult res = response;
+        res.Transfer.SessionId = i;
+        archive.Archive(tok, req, res, cNow);
+    }
+    CHECK(archive.Size() == InventoryTransferArchive::kCapacity);
+    CHECK_FALSE(archive.ContainsSessionId(1));
+    CHECK(archive.ContainsSessionId(InventoryTransferArchive::kCapacity + 5));
+}
+
+TEST_CASE("ADR-0017 client delta compensation and shared reconciliation conserve stacks across concurrent races", "[inventory.transfer][reconcile]")
+{
+    using namespace InventoryTransferReconcile;
+
+    // S1a / S5: simultaneous withdraw of last Ruby/Pelt (captured 1, applied 0 -> loser reverses -1 on player, chest stays 0).
+    CHECK(ComputePlayerCompensationDelta(1, 0, true) == -1);
+    CHECK(ComputeSharedReconciliationDelta(0, 0, 0) == 0);
+
+    // Winner of S1a: captured 1, applied 1 -> 0 compensation on player, chest matches 0.
+    CHECK(ComputePlayerCompensationDelta(1, 1, true) == 0);
+    CHECK(ComputeSharedReconciliationDelta(0, 0, 0) == 0);
+
+    // S2: chest starts 2, P1 & P2 both optimistically withdraw 1 -> P2 local chest=1, server says count=0 -> delta -1!
+    CHECK(ComputePlayerCompensationDelta(1, 1, true) == 0);
+    CHECK(ComputeSharedReconciliationDelta(1, 0, 0) == -1);
+
+    // S3: opposite directions (chest 2; P1 withdraws 1, P2 deposits 1 -> P2 local chest=3, server says count=2 -> delta -1).
+    CHECK(ComputePlayerCompensationDelta(1, 1, false) == 0);
+    CHECK(ComputeSharedReconciliationDelta(3, 2, 0) == -1);
+
+    // Denied deposit restores +deficit to local player without overwriting later player mutations.
+    CHECK(ComputePlayerCompensationDelta(3, 1, false) == 2);
+    CHECK(ComputePlayerCompensationDelta(3, 0, false) == 3);
+
+    // S4: denied withdraw followed by queued local deposit (+1 pending) preserves queued deposit on chest.
+    CHECK(ComputeSharedReconciliationDelta(1, 0, +1) == 0);
+    // And if chest locally had 0 while server has 2 and another withdraw (-1) is still queued:
+    CHECK(ComputeSharedReconciliationDelta(0, 2, -1) == +1);
+}
+
+TEST_CASE("Astra I3 OrderedOutbox unblocks permanently unrepresentable head while preserving transient refusal order", "[inventory.outbox][astra.i3]")
+{
+    using Outbox = InventoryCausalOrder::OrderedOutbox<uint64_t, uint32_t>;
+    Outbox outbox;
+
+    REQUIRE(outbox.Enqueue(1, 100) == Outbox::Submission::Queued);
+    REQUIRE(outbox.Enqueue(2, 200) == Outbox::Submission::Queued);
+    REQUIRE(outbox.Enqueue(3, 200) == Outbox::Submission::Queued);
+
+    std::vector<uint64_t> admitted;
+    std::vector<uint64_t> unrepresentable;
+
+    // 1. Transient refusal at head (op 1) keeps strict FIFO order — op 2 and op 3 MUST NOT overtake it.
+    const size_t cSentTransient = outbox.FlushWithDisposition(
+        [](uint32_t) { return true; },
+        [](uint64_t) { return Outbox::SendDisposition::RetryLater; },
+        [&](const Outbox::Entry& acEntry) { admitted.push_back(acEntry.Request); },
+        [](const Outbox::Entry&) {},
+        [&](const Outbox::Entry& acEntry) { unrepresentable.push_back(acEntry.Request); });
+    CHECK(cSentTransient == 0);
+    CHECK(admitted.empty());
+    CHECK(unrepresentable.empty());
+    CHECK(outbox.Size() == 3);
+
+    // 2. Permanent unrepresentable head (op 1 on target 100) is evicted for recovery and unblocks op 2 and op 3 on target 200.
+    const size_t cSentAfter = outbox.FlushWithDisposition(
+        [](uint32_t) { return true; },
+        [](uint64_t aOp)
+        {
+            return aOp == 1 ? Outbox::SendDisposition::Unrepresentable : Outbox::SendDisposition::Admitted;
+        },
+        [&](const Outbox::Entry& acEntry) { admitted.push_back(acEntry.Request); },
+        [](const Outbox::Entry&) {},
+        [&](const Outbox::Entry& acEntry) { unrepresentable.push_back(acEntry.Request); });
+    CHECK(cSentAfter == 2);
+    CHECK(unrepresentable == std::vector<uint64_t>{1});
+    CHECK(admitted == std::vector<uint64_t>{2, 3});
+    CHECK(outbox.Empty());
 }

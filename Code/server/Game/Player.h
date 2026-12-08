@@ -48,6 +48,8 @@ struct Player
     // Negotiated protocol capabilities (ADR-0012). 0 until the handshake completes.
     void SetCapabilities(uint64_t aCapabilities) noexcept { m_capabilities = aCapabilities; }
     [[nodiscard]] uint64_t GetCapabilities() const noexcept { return m_capabilities; }
+    void SetTransferSessionToken(const InventoryTransfer::SessionToken& acToken) noexcept { m_transferSessionToken = acToken; }
+    [[nodiscard]] const InventoryTransfer::SessionToken& GetTransferSessionToken() const noexcept { return m_transferSessionToken; }
 
     void SetCellComponent(const CellIdComponent& aCellComponent) noexcept;
 
@@ -100,6 +102,7 @@ private:
     uint32_t m_stringCacheId{0};
     uint16_t m_level{0};
     uint64_t m_capabilities{0};
+    InventoryTransfer::SessionToken m_transferSessionToken{};
     uint64_t m_lastInventoryOperation{};
     InventoryTransferSession m_inventoryTransfers;
     InventoryCausalOrder::PendingCorrections m_pendingInventoryCorrections;
