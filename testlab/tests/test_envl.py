@@ -243,3 +243,158 @@ def test_devbench_client_discovers_runtime_json_and_validates_tool_names(tmp_pat
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_provision_rejects_protected_paths_and_junction_traversal(tmp_path: Path):
+    import subprocess
+    from envl.provision import stage_devbench_instance_config
+
+    safe_inst = tmp_path / "inst-p1"
+    safe_inst.mkdir()
+    res = stage_devbench_instance_config(safe_inst, port=8920)
+    assert res["applied"] is True
+    assert json.loads((safe_inst / "Data" / "SKSE" / "Plugins" / "devbench" / "config.json").read_text("utf-8"))["port"] == 8920
+
+    # Reject steamapps/common protected directory
+    steam_dir = tmp_path / "steamapps" / "common" / "Skyrim Special Edition"
+    steam_dir.mkdir(parents=True)
+    with pytest.raises(ValueError, match="protected"):
+        stage_devbench_instance_config(steam_dir, port=8920)
+
+    # Reject NTFS junction in Data/ pointing outside instance_root (G10 containment)
+    escaped_target = tmp_path / "outside-target"
+    escaped_target.mkdir()
+    junc_inst = tmp_path / "inst-junc"
+    junc_inst.mkdir()
+    mk = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junc_inst / "Data"), str(escaped_target)],
+        capture_output=True,
+        text=True,
+    )
+    if mk.returncode == 0:
+        with pytest.raises(ValueError, match="symlink/junction"):
+            stage_devbench_instance_config(junc_inst, port=8920)
+        assert not (escaped_target / "SKSE").exists()
+
+
+def test_live_harness_verify_instance_isolation_fail_closed(tmp_path: Path):
+    from envl.live_harness import LiveSession
+
+    envl_root = tmp_path / "envl"
+    for sub in ("server-v1", "bin-v1-p1", "bin-v1-p2", "inst-p1/Data/SKSE/Plugins/devbench", "inst-p2/Data/SKSE/Plugins/devbench"):
+        (envl_root / sub).mkdir(parents=True)
+    (envl_root / "bin-v1-p1" / "SkyrimTogether.exe").write_bytes(b"stub")
+    (envl_root / "bin-v1-p2" / "SkyrimTogether.exe").write_bytes(b"stub")
+    (envl_root / "inst-p1/Data/SKSE/Plugins/devbench/config.json").write_text(json.dumps({"port": 8920}), encoding="utf-8")
+    (envl_root / "inst-p2/Data/SKSE/Plugins/devbench/config.json").write_text(json.dumps({"port": 8921}), encoding="utf-8")
+
+    sess = LiveSession("TEST-ISO-OK", envl_root=envl_root)
+    ok, details = sess.verify_instance_isolation()
+    assert ok is True, details
+
+    # Port mismatch in config.json must fail closed
+    (envl_root / "inst-p2/Data/SKSE/Plugins/devbench/config.json").write_text(json.dumps({"port": 8920}), encoding="utf-8")
+    ok_bad_port, _ = sess.verify_instance_isolation()
+    assert ok_bad_port is False
+
+    # External bin path outside envl_root must fail closed
+    outside_bin = tmp_path / "outside-bin"
+    outside_bin.mkdir()
+    (outside_bin / "SkyrimTogether.exe").write_bytes(b"stub")
+    sess_esc = LiveSession("TEST-ISO-ESC", envl_root=envl_root, bin_p1=outside_bin)
+    ok_esc, _ = sess_esc.verify_instance_isolation()
+    assert ok_esc is False
+
+    # Restore valid port, then test identical P1/P2 bin root fails closed
+    (envl_root / "inst-p2/Data/SKSE/Plugins/devbench/config.json").write_text(json.dumps({"port": 8921}), encoding="utf-8")
+    sess_same = LiveSession("TEST-ISO-SAME", envl_root=envl_root, bin_p2=envl_root / "bin-v1-p1")
+    ok_same, details_same = sess_same.verify_instance_isolation()
+    assert ok_same is False
+    assert details_same["checks"]["distinct_client_roots"]["ok"] is False
+
+    # Intermediate NTFS junction inst-p1/Data/SKSE -> inst-p2/Data/SKSE (cross-instance escape inside envl_root) must fail closed
+    import shutil
+    import subprocess
+    shutil.rmtree(envl_root / "inst-p1/Data/SKSE")
+    mk = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(envl_root / "inst-p1/Data/SKSE"), str(envl_root / "inst-p2/Data/SKSE")],
+        capture_output=True,
+        text=True,
+    )
+    if mk.returncode == 0:
+        sess_junc = LiveSession("TEST-ISO-JUNC", envl_root=envl_root)
+        ok_junc, details_junc = sess_junc.verify_instance_isolation()
+        assert ok_junc is False
+        assert details_junc["checks"]["P1_devbench_config"]["reparse"] is True
+
+
+def test_live_harness_close_propagates_client_crash_exit_code(tmp_path: Path):
+    from envl.live_harness import LiveSession
+
+    class FakeProc:
+        def __init__(self, pid: int, rc: int):
+            self.pid = pid
+            self._rc = rc
+        def poll(self):
+            return self._rc
+        def wait(self, timeout=None):
+            return self._rc
+        def terminate(self):
+            pass
+
+    envl_root = tmp_path / "envl"
+    (envl_root / "bin-v1-p1" / "logs").mkdir(parents=True)
+    (envl_root / "bin-v1-p2" / "logs").mkdir(parents=True)
+    (envl_root / "server-v1").mkdir(parents=True)
+    sess = LiveSession("TEST-CRASH-PROP", envl_root=envl_root)
+    sess.started["P1"] = FakeProc(11111, 0)
+    sess.started["P2"] = FakeProc(22222, 3221225477)  # 0xC0000005 crash
+    assert sess.close(0) == 9
+
+
+def test_bug05_fault_log_parser_extracts_exact_server_and_temp_form():
+    from envl.bug05_spawn_suite import parse_bug05_fault_log
+
+    sample_log = "\n".join([
+        "[2026-12-07 01:10:01.100] [warn] [tid 1] [fault] TP_FAULT_LOSE_REMOTE_SPAWN: abandoning remote server=1F form=FF000848 (5 left)",
+        "[2026-12-07 01:10:01.101] [warn] [tid 1] Remote spawn of server id 1F (player: true) lost its native actor FF000848 (deleted); deferring.",
+        "[2026-12-07 01:10:05.200] [info] [tid 1] CharacterSpawnRequest, server id: 1F, form id: FF000895, dead: false",
+        "[2026-12-07 01:10:06.300] [info] [tid 1] CharacterSpawnRequest, server id: 2A, form id: 00013485, dead: false",
+    ])
+    parsed = parse_bug05_fault_log(sample_log)
+    assert len(parsed["consumed_events"]) == 1
+    assert parsed["consumed_events"][0]["server_id"] == "1F"
+    assert parsed["consumed_events"][0]["form_id"] == "FF000848"
+    assert parsed["consumed_events"][0]["remaining"] == 5
+    # Non-player static NPC 2A (Delphine 00013485) MUST NOT be included in remote_player_sids
+    assert parsed["remote_player_sids"] == ["1F"]
+
+
+def test_coop_soak_evaluate_passed_uses_exact_schema_keys():
+    from envl.v1_coop_soak_suite import evaluate_soak_passed
+
+    base = {
+        "phases": {
+            "phase_a_qasmoke": {"protagonist_passed": True, "container_passed": True},
+            "phase_b_exterior_combat": [{"cycle": 1, "passed": True}, {"cycle": 2, "passed": True}],
+            "phase_c_inn_and_reconnect": {"reconnect_passed": True, "p2_old_disconnected": True},
+        },
+        "soak_health": {"both_alive_end": True, "p1_frame_progress": 1000, "p2_frame_progress": 1000},
+    }
+    assert evaluate_soak_passed(base) is True
+
+    # Each failing gate must flip evaluate_soak_passed to False
+    bad_wolf = json.loads(json.dumps(base))
+    bad_wolf["phases"]["phase_b_exterior_combat"][1]["passed"] = False
+    assert evaluate_soak_passed(bad_wolf) is False
+
+    bad_disconn = json.loads(json.dumps(base))
+    bad_disconn["phases"]["phase_c_inn_and_reconnect"]["p2_old_disconnected"] = False
+    assert evaluate_soak_passed(bad_disconn) is False
+
+    bad_stall = json.loads(json.dumps(base))
+    bad_stall["soak_health"]["p2_frame_progress"] = 0
+    assert evaluate_soak_passed(bad_stall) is False
+
+
+
