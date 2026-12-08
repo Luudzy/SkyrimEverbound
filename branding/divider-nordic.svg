@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="6" viewBox="0 0 1200 6" fill="none" role="img" aria-label="Section divider">
+  <defs>
+    <linearGradient id="everbound-nordic" x1="0" y1="0" x2="1200" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#25374a" stop-opacity="0.15"/>
+      <stop offset="22%" stop-color="#354b60" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="#ab8959" stop-opacity="1"/>
+      <stop offset="78%" stop-color="#354b60" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#25374a" stop-opacity="0.15"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="2" width="1200" height="2" rx="1" fill="url(#everbound-nordic)"/>
+  <polygon points="600,0 606,3 600,6 594,3" fill="#ab8959"/>
+</svg>
