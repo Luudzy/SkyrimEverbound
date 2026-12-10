@@ -1,0 +1,211 @@
+name: Experimental Windows package
+
+# Packages ONE pinned candidate (CANDIDATE_SHA) as an experimental, uncertified Windows x64 ZIP for manual validation.
+# It reuses the build and packaging steps of windows.yml (same toolset, same xmake configuration, same layout, same
+# testlab/scripts/verify_build_identity.py and package_manifest.py) but checks out the pinned SHA instead of the pushed
+# commit. It never publishes a release and never touches everbound-dev or the Foundation 1.0 release.
+
+on:
+  push:
+    branches:
+      - 'agent/experimental-1.0.1-package'
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_SHA: 925829d7be6ed9a8d2e06477d6ad06266382ee0f
+  PACKAGE_NAME: SkyrimEverbound-1.0.1-Experimental-Windows-x64
+  BUILD_MODE: release
+  SKYRIM_VERSION: latest
+  VS_TOOLSET: '14.44'
+
+jobs:
+  package:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout submodules
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --force --recursive --depth=1
+
+      - name: Confirm the exact source identity
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          echo "EXPECTED_DESCRIBE=$(git describe --tags --always)" >> "$GITHUB_ENV"
+          git diff --quiet HEAD || { echo "tracked files differ from the pinned commit" >&2; exit 1; }
+          mkdir -p package-verification
+          {
+            echo "head=$(git rev-parse HEAD)"
+            echo "describe=$(git describe --tags --always)"
+            echo "workflow_commit=$GITHUB_SHA"
+            echo "tracked_changes_before_build=none"
+            git submodule status --recursive
+          } | tee package-verification/source-identity.txt
+
+      - name: Cache xmake dependencies
+        uses: actions/cache@v6
+        with:
+          path: ~/AppData/Local/.xmake/packages
+          key: ${{ runner.os }}-xmake-vs${{ env.VS_TOOLSET }}-${{ hashFiles('**/xmake.lua') }}
+
+      - name: Setup xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: 3.1.0
+          actions-cache-folder: '.xmake-cache'
+          actions-cache-key: windows-2022
+
+      - name: Configure xmake and install dependencies
+        run: xmake config --plat=windows --arch=x64 --mode="$BUILD_MODE" --skyrim_version="$SKYRIM_VERSION" --vs_toolset="$VS_TOOLSET" --yes -vD
+
+      - name: Build client, server and tests (Release)
+        run: |
+          xmake -y
+          echo "STR_BUILD_DIR=build/windows/x64/$BUILD_MODE/" >> "$GITHUB_ENV"
+
+      - name: Output distrib binaries via xmake
+        run: |
+          xmake install -o distrib
+          cp -rf distrib/bin/* "$STR_BUILD_DIR"
+
+      - name: Run unit tests
+        shell: pwsh
+        run: ./Tools/Scripts/run-unit-tests.ps1 -BuildDir "${{ env.STR_BUILD_DIR }}" -LogDir "$env:RUNNER_TEMP/unit-test-logs"
+
+      - name: Generate default server config
+        run: |
+          "$STR_BUILD_DIR/SkyrimTogetherServer.exe" --generate-config "$STR_BUILD_DIR/config/STServer.ini"
+          cat "$STR_BUILD_DIR/config/STServer.ini"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/iron
+          cache-dependency-path: Code/skyrim_ui/pnpm-lock.yaml
+          cache: pnpm
+
+      - name: Build the UI
+        run: |
+          pnpm --prefix Code/skyrim_ui/ install
+          pnpm --prefix Code/skyrim_ui/ deploy:production
+          cp -r Code/skyrim_ui/dist/UI "$STR_BUILD_DIR"
+
+      - name: Package build and organize directories
+        run: |
+          mkdir -p str-build/SkyrimTogetherReborn str-pdb
+          mv "$STR_BUILD_DIR"/* str-build/SkyrimTogetherReborn/
+          cp -r GameFiles/Skyrim/* str-build/
+          # Debug symbols never ship inside the playable ZIP.
+          find str-build -name '*.pdb' -exec mv {} str-pdb/ \;
+          rm -f str-build/SkyrimTogetherReborn/*.lib str-build/SkyrimTogetherReborn/*.exp
+          rm -f str-build/SkyrimTogetherReborn/*Tests.exe
+
+      - name: Verify binary identity (client, server, server library)
+        run: |
+          runtime="str-build/SkyrimTogetherReborn"
+          python testlab/scripts/verify_build_identity.py \
+            "$runtime/SkyrimTogether.exe" "$runtime/SkyrimTogetherServer.exe" "$runtime/STServer.dll" \
+            | tee package-verification/binary-identity.txt
+          # Every binary must embed exactly the version string of the pinned commit.
+          test "$(grep -c "$EXPECTED_DESCRIBE" package-verification/binary-identity.txt)" -eq 3
+          if grep -E 'MIXED|NO VERSION STRING' package-verification/binary-identity.txt; then exit 1; fi
+
+      - name: Create ZIP and verify content and integrity
+        run: |
+          mkdir -p release-assets
+          (cd str-build && 7z a -tzip "../release-assets/$PACKAGE_NAME.zip" .)
+          (cd str-pdb && 7z a -tzip "../release-assets/$PACKAGE_NAME-debug-symbols.zip" .)
+
+          runtime="str-build/SkyrimTogetherReborn"
+          for file in \
+            SkyrimTogether.exe SkyrimTogetherServer.exe STServer.dll TPProcess.exe EarlyLoad.dll \
+            discord_game_sdk.dll libcef.dll chrome_elf.dll icudtl.dat v8_context_snapshot.bin resources.pak locales/en-US.pak \
+            config/STServer.ini UI/index.html UI/runtime.js UI/polyfills.js UI/main.js UI/styles.css; do
+            test -s "$runtime/$file" || { echo "Required release file missing or empty: $runtime/$file" >&2; exit 1; }
+          done
+          for file in SkyrimTogether.esp SkyrimTogetherQuestPatches.esp scripts/SkyrimTogetherVerifyLaunchScript.pex; do
+            test -s "str-build/$file" || { echo "Required release file missing or empty: str-build/$file" >&2; exit 1; }
+          done
+
+          python testlab/scripts/package_manifest.py --dir str-build --include '*' --recursive \
+            --archive "release-assets/$PACKAGE_NAME.zip" \
+            --out package-verification/manifest.json --sha256sums package-verification/SHA256SUMS.txt
+
+          # Re-extract the final ZIP into a clean directory and compare every file against the staging manifest.
+          mkdir -p verify-extract
+          7z x -y -o"verify-extract" "release-assets/$PACKAGE_NAME.zip" > /dev/null
+          python testlab/scripts/package_manifest.py --dir verify-extract --include '*' --recursive \
+            --verify package-verification/manifest.json --strict
+
+          # No development tooling, symbols, logs or test binaries in the playable package.
+          unzip -Z1 "release-assets/$PACKAGE_NAME.zip" > package-verification/zip-entries.txt
+          if grep -Ei '\.(pdb|lib|exp|ilk|obj|log|tmp|map)$|Tests\.exe$|(^|/)node_modules/|(^|/)\.git' package-verification/zip-entries.txt; then
+            echo "Forbidden development or test files found in the package" >&2
+            exit 1
+          fi
+          echo "zip_entries=$(wc -l < package-verification/zip-entries.txt)" | tee -a package-verification/source-identity.txt
+
+          sha256sum "release-assets/$PACKAGE_NAME.zip" "release-assets/$PACKAGE_NAME-debug-symbols.zip" | tee package-verification/PACKAGE-SHA256.txt
+          {
+            git diff --quiet HEAD && echo "tracked_changes_after_build=none" || echo "tracked_changes_after_build=PRESENT"
+          } | tee -a package-verification/source-identity.txt
+
+      - name: Smoke the extracted server (non-gating)
+        continue-on-error: true
+        run: |
+          cd verify-extract/SkyrimTogetherReborn
+          cat config/STServer.ini
+          timeout 20 ./SkyrimTogetherServer.exe > "$GITHUB_WORKSPACE/package-verification/server-smoke.log" 2>&1 || echo "server exit code $? (124 means still running at timeout)"
+          cat "$GITHUB_WORKSPACE/package-verification/server-smoke.log" | head -60
+
+      - name: Upload experimental ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PACKAGE_NAME }}.zip
+          archive: false
+          retention-days: 30
+          if-no-files-found: error
+          path: release-assets/${{ env.PACKAGE_NAME }}.zip
+
+      - name: Upload debug symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PACKAGE_NAME }}-debug-symbols.zip
+          archive: false
+          retention-days: 30
+          if-no-files-found: error
+          path: release-assets/${{ env.PACKAGE_NAME }}-debug-symbols.zip
+
+      - name: Upload verification evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PACKAGE_NAME }}-verification
+          retention-days: 30
+          if-no-files-found: error
+          path: package-verification/
+
+      - name: Upload unit test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PACKAGE_NAME }}-unit-test-logs
+          retention-days: 30
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/unit-test-logs/
