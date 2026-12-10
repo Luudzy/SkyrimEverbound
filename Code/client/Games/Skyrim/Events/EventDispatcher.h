@@ -124,9 +124,18 @@ struct TESGrabReleaseEvent
 
 struct TESHitEvent
 {
+    // Verified for Skyrim 1.7.104.0 from the publisher (43849) and OnHit argument packer (54241).
     TESObjectREFR* hit;
     TESObjectREFR* hitter;
+    uint32_t SourceFormId;
+    uint32_t ProjectileFormId;
+    uint8_t Flags;
 };
+static_assert(offsetof(TESHitEvent, hit) == 0x0);
+static_assert(offsetof(TESHitEvent, hitter) == 0x8);
+static_assert(offsetof(TESHitEvent, SourceFormId) == 0x10);
+static_assert(offsetof(TESHitEvent, ProjectileFormId) == 0x14);
+static_assert(offsetof(TESHitEvent, Flags) == 0x18);
 
 struct TESLoadGameEvent
 {
@@ -371,6 +380,7 @@ static_assert(sizeof(EventDispatcherManager) == 4752);
 static_assert(offsetof(EventDispatcherManager, activateEvent) == 88);
 static_assert(offsetof(EventDispatcherManager, deathEvent) == 880);
 static_assert(offsetof(EventDispatcherManager, destructionStageChangedEventDispatcher) == 0x3C8);
+static_assert(offsetof(EventDispatcherManager, hitEvent) == 0x5D8);
 static_assert(offsetof(EventDispatcherManager, lockChangedEvent) == 1760);
 static_assert(offsetof(EventDispatcherManager, furnitureEvent) == 1320);
 static_assert(offsetof(EventDispatcherManager, resetEvent) == 2904);
