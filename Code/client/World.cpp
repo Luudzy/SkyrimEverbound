@@ -6,6 +6,7 @@
 
 #include <EngineBridge/ActorBindingTracker.h>
 #include <EngineBridge/EquipmentDispatch.h>
+#include <EngineBridge/EnvironmentTrace.h>
 
 #include <Services/DiscoveryService.h>
 #include <Services/InputService.h>
@@ -142,6 +143,9 @@ void World::Update() noexcept
     // Force run this before so we get the tasks scheduled to run
     m_runner.OnUpdate(UpdateEvent(cDeltaSeconds));
     m_dispatcher.trigger(UpdateEvent(cDeltaSeconds));
+#if (!IS_MASTER) && !defined(TP_SKYRIM_1_6_1170)
+    EngineBridge::EnvironmentTrace::Flush();
+#endif
 }
 
 RunnerService& World::GetRunner() noexcept

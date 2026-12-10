@@ -9,7 +9,7 @@ namespace EngineBridge::EnvironmentTrace
 inline constexpr uint32_t kBleakFallsCell = 0x000371DE;
 
 void Start() noexcept;
-void Stop() noexcept;
+void Flush() noexcept;
 bool IsEnabled() noexcept;
 }
 #endif

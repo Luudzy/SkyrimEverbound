@@ -52,9 +52,9 @@ void CombatService::OnProjectileLaunchedEvent(const ProjectileLaunchedEvent& acE
     if (EngineBridge::EnvironmentTrace::IsEnabled() && acEvent.ParentCellID == EngineBridge::EnvironmentTrace::kBleakFallsCell)
     {
         spdlog::info("environment_trace launch_local cell={:08X} source={:08X} projectile={:08X} weapon={:08X} ammo={:08X} "
-                     "origin=({:.2f},{:.2f},{:.2f}) has_local_binding={}",
+                     "origin=({:.2f},{:.2f},{:.2f}) tick_ms={} has_local_binding={}",
                      acEvent.ParentCellID, shooterFormId, acEvent.ProjectileBaseID, acEvent.WeaponID, acEvent.AmmoID,
-                     acEvent.Origin.x, acEvent.Origin.y, acEvent.Origin.z, shooterEntityIt != std::end(view));
+                     acEvent.Origin.x, acEvent.Origin.y, acEvent.Origin.z, GetTickCount64(), shooterEntityIt != std::end(view));
     }
 #endif
 
@@ -134,7 +134,7 @@ void CombatService::OnNotifyProjectileLaunch(const NotifyProjectileLaunch& acMes
 
     m_world.GetActorBindings().ExecuteRemoteOperation(
         acMessage.ShooterID, 0, ActorBindings::Operation::MoveTo, Lifecycle::Operation::ForceAction,
-        [&acMessage, pParentCell, pProjectileBase, cFromWeaponId, cFromAmmoId, cSpellId](Actor* apShooter)
+        [&acMessage, pParentCell, pProjectileBase, cFromWeaponId, cFromAmmoId, cSpellId, cParentCellId, cProjectileBaseId](Actor* apShooter)
         {
             if (apShooter->IsDead() || !apShooter->GetNiNode())
                 return;
@@ -166,16 +166,17 @@ void CombatService::OnNotifyProjectileLaunch(const NotifyProjectileLaunch& acMes
             launchData.bUnkBool2 = acMessage.UnkBool2;
 
             BSPointerHandle<Projectile> result;
-            Projectile::Launch(&result, launchData);
 #if (!IS_MASTER) && !defined(TP_SKYRIM_1_6_1170)
-            if (EngineBridge::EnvironmentTrace::IsEnabled() &&
-                pParentCell->formID == EngineBridge::EnvironmentTrace::kBleakFallsCell)
+            const bool cCreated = Projectile::Launch(&result, launchData) != nullptr;
+            if (EngineBridge::EnvironmentTrace::IsEnabled() && cParentCellId == EngineBridge::EnvironmentTrace::kBleakFallsCell)
             {
                 spdlog::info("environment_trace launch_remote cell={:08X} source_server={:08X} projectile={:08X} "
-                             "weapon={:08X} ammo={:08X} origin=({:.2f},{:.2f},{:.2f}) created={}",
-                             pParentCell->formID, acMessage.ShooterID, pProjectileBase->formID, cFromWeaponId, cFromAmmoId,
-                             acMessage.OriginX, acMessage.OriginY, acMessage.OriginZ, static_cast<bool>(result));
+                             "weapon={:08X} ammo={:08X} origin=({:.2f},{:.2f},{:.2f}) tick_ms={} created={}",
+                             cParentCellId, acMessage.ShooterID, cProjectileBaseId, cFromWeaponId, cFromAmmoId,
+                             acMessage.OriginX, acMessage.OriginY, acMessage.OriginZ, GetTickCount64(), cCreated);
             }
+#else
+            Projectile::Launch(&result, launchData);
 #endif
         });
 }

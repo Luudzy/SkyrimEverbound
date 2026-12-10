@@ -130,9 +130,6 @@ bool TiltedOnlineApp::BeginMain()
 
 bool TiltedOnlineApp::EndMain()
 {
-#if (!IS_MASTER) && !defined(TP_SKYRIM_1_6_1170)
-    EngineBridge::EnvironmentTrace::Stop();
-#endif
     UninstallHooks();
     if (m_pDevice)
         m_pDevice->Release();
