@@ -46,12 +46,14 @@ jobs:
           # neither the established embedded-version convention (vX.Y.Z-N-g<sha>, as in every earlier candidate) nor
           # testlab/scripts/verify_build_identity.py recognises. Drop that single tag from this throwaway checkout only; the tag on
           # origin is untouched.
+          DESCRIBE_BEFORE_TAG_DROP="$(git describe --tags --always)"
           if git rev-parse -q --verify refs/tags/1.0 > /dev/null; then git tag -d 1.0; fi
           echo "EXPECTED_DESCRIBE=$(git describe --tags --always)" >> "$GITHUB_ENV"
           git diff --quiet HEAD || { echo "tracked files differ from the pinned commit" >&2; exit 1; }
           mkdir -p package-verification
           {
             echo "head=$(git rev-parse HEAD)"
+            echo "describe_before_tag_drop=$DESCRIBE_BEFORE_TAG_DROP"
             echo "describe=$(git describe --tags --always)"
             echo "workflow_commit=$GITHUB_SHA"
             echo "tracked_changes_before_build=none"
@@ -159,8 +161,14 @@ jobs:
             --verify package-verification/manifest.json --strict
 
           # No development tooling, symbols, logs or test binaries in the playable package.
-          unzip -Z1 "release-assets/$PACKAGE_NAME.zip" > package-verification/zip-entries.txt
-          if grep -Ei '\.(pdb|lib|exp|ilk|obj|log|tmp|map)$|Tests\.exe$|(^|/)node_modules/|(^|/)\.git' package-verification/zip-entries.txt; then
+          FORBIDDEN='\.(pdb|lib|exp|ilk|obj|log|tmp|map)$|Tests\.exe$|(^|/)node_modules/|(^|/)\.git'
+          python -c "import sys, zipfile; sys.stdout.buffer.write(('\n'.join(sorted(n for n in zipfile.ZipFile(sys.argv[1]).namelist() if not n.endswith('/'))) + '\n').encode())" \
+            "release-assets/$PACKAGE_NAME.zip" > package-verification/zip-entries.txt
+          test -s package-verification/zip-entries.txt
+          if grep -q $'\r' package-verification/zip-entries.txt; then echo "CR in zip-entries.txt" >&2; exit 1; fi
+          # Prove the scan can fire before trusting a clean result.
+          printf 'x/y.pdb\nz/FooTests.exe\n' | grep -Eiq "$FORBIDDEN" || { echo "forbidden-file scan self-test failed" >&2; exit 1; }
+          if grep -Ei "$FORBIDDEN" package-verification/zip-entries.txt; then
             echo "Forbidden development or test files found in the package" >&2
             exit 1
           fi
