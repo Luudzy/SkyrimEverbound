@@ -10,6 +10,7 @@ namespace details
 void InternalRegisterSink(void* apEventDispatcher, void* apSink) noexcept;
 void InternalUnRegisterSink(void* apEventDispatcher, void* apSink) noexcept;
 void InternalPushEvent(void* apEventDispatcher, void* apEvent) noexcept;
+void InternalSendHitEvent(void* apEventDispatcher, void* apEvent) noexcept;
 } // namespace details
 
 template <class T> struct EventDispatcher
@@ -317,6 +318,10 @@ struct TESFastTravelEndEvent
 struct EventDispatcherManager
 {
     static EventDispatcherManager* Get() noexcept;
+
+    // Dispatches through the exact function the engine uses to publish TESHitEvent (ID 38668, called by the projectile
+    // impact publisher 43849). The caller keeps the referenced objects alive for the duration of the call.
+    void SendHitEvent(const TESHitEvent& acEvent) noexcept;
 
     EventDispatcher<BGSEventProcessedEvent> eventProcessedEvent;
     EventDispatcher<TESActivateEvent> activateEvent;

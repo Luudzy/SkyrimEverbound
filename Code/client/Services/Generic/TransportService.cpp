@@ -149,6 +149,10 @@ void TransportService::OnConnected()
     request.Version = BUILD_COMMIT;
     request.SKSEActive = IsScriptExtenderLoaded();
     request.MO2Active = GetModuleHandleW(kMO2DllName);
+#if defined(TP_SKYRIM_1_6_1170)
+    // The root-hit handlers are no-ops on this runtime (layout and dispatcher are verified for 1.7.104.0 only).
+    request.Capabilities &= ~kCapEnvironmentalHit;
+#endif
 
     request.Token = m_serverPassword;
     m_serverPassword = "";

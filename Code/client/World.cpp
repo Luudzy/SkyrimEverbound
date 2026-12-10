@@ -121,6 +121,9 @@ World::World()
 World::~World()
 {
     GetOverlayService().CloseCommandIngress();
+    // Engine threads can still deliver hit and stage events; stop them from reaching the runner before it shuts down.
+    if (auto* pObjectService = ctx().find<ObjectService>())
+        pObjectService->DetachEngineSinks();
     m_runner.Shutdown();
     m_equipmentDispatch.reset();
     m_actorBindings.reset();

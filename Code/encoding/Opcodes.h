@@ -59,6 +59,7 @@ enum ClientOpcode : unsigned char
     kRequestInventoryTransfer,
     kInventoryTransferApplied,
     kRequestInventoryTransferRecovery,
+    kEnvironmentalHitRequest,
     kClientOpcodeMax
 };
 
@@ -124,5 +125,6 @@ enum ServerOpcode : unsigned char
     kNotifyCausalInventoryCorrection,
     kNotifyInventoryTransferResult,
     kNotifyInventoryTransferObservation,
+    kNotifyEnvironmentalHit,
     kServerOpcodeMax
 };

@@ -207,6 +207,8 @@ struct TESObjectREFR : TESForm
     const float GetHeight() noexcept;
     void EnableImpl() noexcept;
     OpenState GetOpenState() noexcept;
+    // ObjectReference.GetCurrentDestructionStage on 1.7.104.0 (ID 14170): -1 until the reference is first damaged.
+    int32_t GetCurrentDestructionStage() noexcept;
 
     Inventory GetInventory() const noexcept;
     Inventory GetInventory(std::function<bool(TESForm&)> aFilter) const noexcept;

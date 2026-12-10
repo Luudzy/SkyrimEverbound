@@ -16,6 +16,12 @@
 #include <Messages/NotifyLockChange.h>
 #include <Messages/ScriptAnimationRequest.h>
 #include <Messages/NotifyScriptAnimation.h>
+#include <Messages/EnvironmentalHitRequest.h>
+#include <Messages/NotifyEnvironmentalHit.h>
+#include <Protocol.h>
+#include <Services/RunnerService.h>
+#include <Services/TransportService.h>
+#include <Games/ActorExtension.h>
 
 #include <PlayerCharacter.h>
 #include <Forms/TESObjectCELL.h>
@@ -39,8 +45,14 @@ ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher, Trans
     m_assignObjectConnection = aDispatcher.sink<AssignObjectsResponse>().connect<&ObjectService::OnAssignObjectsResponse>(this);
     m_scriptAnimationConnection = aDispatcher.sink<ScriptAnimationEvent>().connect<&ObjectService::OnScriptAnimationEvent>(this);
     m_scriptAnimationNotifyConnection = aDispatcher.sink<NotifyScriptAnimation>().connect<&ObjectService::OnNotifyScriptAnimation>(this);
+    m_environmentalHitNotifyConnection = aDispatcher.sink<NotifyEnvironmentalHit>().connect<&ObjectService::OnEnvironmentalHitNotify>(this);
 
     EventDispatcherManager::Get()->activateEvent.RegisterSink(this);
+#if !defined(TP_SKYRIM_1_6_1170)
+    // The TESHitEvent layout and its dispatcher are verified for Skyrim SE 1.7.104.0 only.
+    EventDispatcherManager::Get()->hitEvent.RegisterSink(this);
+    EventDispatcherManager::Get()->destructionStageChangedEventDispatcher.RegisterSink(this);
+#endif
 }
 
 bool IsPlayerHome(const TESObjectCELL* pCell) noexcept
@@ -110,6 +122,12 @@ bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectRE
 
 void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
+    // Roots, ledgers and budgets belong to one session.
+    m_pendingRoots.Reset();
+    m_nativeHits.Reset();
+    m_replayedTargets.Reset();
+    m_environmentalHitLimiter.Reset();
+
     // Clear stale server object bindings so reconnecting to a new session cannot route container deltas
     // to an unrelated FormId when ServerIds are reused.
     const auto view = m_world.view<ObjectComponent>();
@@ -522,3 +540,305 @@ BSTEventResult ObjectService::OnEvent(const TESActivateEvent* acEvent, const Eve
 
     return BSTEventResult::kOk;
 }
+
+#if !defined(TP_SKYRIM_1_6_1170)
+namespace
+{
+// Set only while this client replays a remote root hit into its own dispatcher, so that its own sink never echoes it.
+thread_local bool t_replayingEnvironmentalHit = false;
+
+struct ScopedReplayFlag
+{
+    ScopedReplayFlag() noexcept { t_replayingEnvironmentalHit = true; }
+    ~ScopedReplayFlag() noexcept { t_replayingEnvironmentalHit = false; }
+    ScopedReplayFlag(const ScopedReplayFlag&) = delete;
+    ScopedReplayFlag& operator=(const ScopedReplayFlag&) = delete;
+};
+
+// Source kinds the engine itself accepts for a direct hit (enchantment, spell, ingredient, weapon, potion); a root hit is
+// always one of these. An explosion or hazard is a consequence of the chain and is never a root.
+bool IsRootSourceType(const FormType aType) noexcept
+{
+    return aType == FormType::Enchantment || aType == FormType::Spell || aType == FormType::Ingredient || aType == FormType::Weapon ||
+           aType == FormType::Alchemy;
+}
+
+uint64_t SteadyNowMs() noexcept
+{
+    return GetTickCount64();
+}
+
+// A saturated queue refuses every event; log the first and then one in 256 so the log is not flooded.
+void LogRefusedEnvironmentalEvent(const char* apKind, const uint32_t aFormId) noexcept
+{
+    static std::atomic<uint32_t> s_refused{0};
+    const uint32_t cCount = s_refused.fetch_add(1, std::memory_order_relaxed);
+    if ((cCount & 0xFF) == 0)
+        spdlog::warn("environmental_hit {} event dropped: runner queue refused {:08X} ({} refused so far)", apKind, aFormId, cCount + 1);
+}
+
+// Resolves a relayed source or projectile and refuses anything that is not the kind of form a direct hit can carry.
+uint32_t ResolveRelayedForm(ModSystem& aModSystem, const GameId& acId, const bool aProjectile) noexcept
+{
+    if (acId == GameId{})
+        return 0;
+    const uint32_t cFormId = aModSystem.GetGameId(acId);
+    const TESForm* pForm = cFormId != 0 ? TESForm::GetById(cFormId) : nullptr;
+    if (!pForm)
+    {
+        spdlog::warn("environmental_hit relayed form {:x}:{:x} does not resolve, replaying without it", acId.ModId, acId.BaseId);
+        return 0;
+    }
+    const bool cValid = aProjectile ? pForm->formType == FormType::Projectile : IsRootSourceType(pForm->formType);
+    if (!cValid)
+    {
+        spdlog::warn("environmental_hit relayed form {:08X} has type {} which a direct hit cannot carry, replaying without it", cFormId,
+                     static_cast<uint32_t>(pForm->formType));
+        return 0;
+    }
+    return cFormId;
+}
+} // namespace
+
+BSTEventResult ObjectService::OnEvent(const TESHitEvent* apEvent, const EventDispatcher<TESHitEvent>*)
+{
+    if (m_engineSinksDetached.load(std::memory_order_acquire) || t_replayingEnvironmentalHit || !apEvent || !apEvent->hit)
+        return BSTEventResult::kOk;
+
+    // Actor hits are handled by the combat pipeline; only world objects are roots of an environmental chain.
+    if (apEvent->hit->formType == Actor::Type)
+        return BSTEventResult::kOk;
+
+    // Native references are retained for the duration of this callback only: copy scalars, decide on the main thread.
+    const bool cQueued = m_world.GetRunner().QueueForSession(
+        [this, cTarget = apEvent->hit->formID, cAttacker = apEvent->hitter ? apEvent->hitter->formID : 0u, cSource = apEvent->SourceFormId,
+         cProjectile = apEvent->ProjectileFormId, cFlags = apEvent->Flags, cHitMs = SteadyNowMs()]() { OnEnvironmentalHit(cTarget, cAttacker, cSource, cProjectile, cFlags, cHitMs); });
+    if (!cQueued)
+        LogRefusedEnvironmentalEvent("hit", apEvent->hit->formID);
+
+    return BSTEventResult::kOk;
+}
+
+BSTEventResult ObjectService::OnEvent(const TESDestructionStageChangedEvent* apEvent, const EventDispatcher<TESDestructionStageChangedEvent>*)
+{
+    // Only a stage that advances confirms a root. Stage changes are rare, so every one is queued with its tick: whether the
+    // hit or the stage reaches the main thread first, the pending table pairs them.
+    if (m_engineSinksDetached.load(std::memory_order_acquire) || !apEvent || !apEvent->pReference ||
+        static_cast<int32_t>(apEvent->CurrentStage) <= static_cast<int32_t>(apEvent->OldStage))
+        return BSTEventResult::kOk;
+
+    if (!m_world.GetRunner().QueueForSession([this, cReference = apEvent->pReference->formID, cStageMs = SteadyNowMs()]() { OnDestructionStage(cReference, cStageMs); }))
+        LogRefusedEnvironmentalEvent("stage", apEvent->pReference->formID);
+    return BSTEventResult::kOk;
+}
+
+void ObjectService::OnEnvironmentalHit(const uint32_t aTargetId, const uint32_t aAttackerId, const uint32_t aSourceId, const uint32_t aProjectileId, const uint8_t aFlags,
+                                       const uint64_t aHitMs) noexcept
+{
+    auto* pTarget = Cast<TESObjectREFR>(TESForm::GetById(aTargetId));
+    if (!pTarget || pTarget->formType == Actor::Type)
+        return;
+
+    // Any native hit, whoever landed it, starts the local chain within about 0.1 s: remember it for the settle window so that
+    // a relayed copy of the same root is not replayed on top of it. After the window the stage decides.
+    m_nativeHits.Note(aTargetId, aHitMs);
+
+    if (aAttackerId == 0 || !m_transport.IsOnline() || (m_transport.GetCapabilities() & kCapEnvironmentalHit) == 0)
+        return;
+
+    auto* pAttacker = Cast<Actor>(TESForm::GetById(aAttackerId));
+    if (!pAttacker)
+        return;
+
+    // Only the client that simulates the attacker reports the hit. A hit by a remote actor (for instance a relayed arrow
+    // that landed natively on this client) is the replica of what its owner reports.
+    const auto* pAttackerExtension = pAttacker->GetExtension();
+    if (!pAttackerExtension || pAttackerExtension->IsRemote() || (!pAttackerExtension->IsLocalPlayer() && !pAttackerExtension->IsLocal()))
+        return;
+
+    const TESForm* pSource = aSourceId != 0 ? TESForm::GetById(aSourceId) : nullptr;
+    if (pSource && !IsRootSourceType(pSource->formType))
+        return;
+
+    PendingRoot confirmed{};
+    const PendingRoot cRoot{aAttackerId, aSourceId, aProjectileId, EnvironmentalHit::SanitizeFlags(aFlags)};
+    switch (m_pendingRoots.Park(aTargetId, cRoot, aHitMs, SteadyNowMs(), confirmed))
+    {
+    case EnvironmentalHit::PendingRootTable<PendingRoot>::Outcome::Confirmed:
+        // The stage change was dispatched before this hit task ran.
+        ReportEnvironmentalHit(aTargetId, confirmed);
+        break;
+    case EnvironmentalHit::PendingRootTable<PendingRoot>::Outcome::Refused:
+        spdlog::warn("environmental_hit dropped: {} roots are waiting for a stage change", m_pendingRoots.PendingCount());
+        break;
+    case EnvironmentalHit::PendingRootTable<PendingRoot>::Outcome::Parked:
+        break;
+    }
+}
+
+void ObjectService::OnDestructionStage(const uint32_t aReferenceId, const uint64_t aStageMs) noexcept
+{
+    PendingRoot confirmed{};
+    if (m_pendingRoots.OnStage(aReferenceId, aStageMs, SteadyNowMs(), confirmed))
+        ReportEnvironmentalHit(aReferenceId, confirmed);
+}
+
+void ObjectService::ReportEnvironmentalHit(const uint32_t aTargetId, const PendingRoot& acRoot) noexcept
+{
+    if (!m_transport.IsOnline() || (m_transport.GetCapabilities() & kCapEnvironmentalHit) == 0)
+        return;
+
+    auto* pTarget = Cast<TESObjectREFR>(TESForm::GetById(aTargetId));
+    auto* pAttacker = Cast<Actor>(TESForm::GetById(acRoot.Attacker));
+    if (!pTarget || !pAttacker)
+    {
+        spdlog::info("environmental_hit not sent: target {:08X} or attacker {:08X} is gone", aTargetId, acRoot.Attacker);
+        return;
+    }
+
+    // The cheap per-target budget runs before any lookup.
+    if (!m_environmentalHitLimiter.TryAdmit(aTargetId, SteadyNowMs()))
+    {
+        spdlog::info("environmental_hit not sent: target {:08X} is over its budget", aTargetId);
+        return;
+    }
+
+    EnvironmentalHitRequest request;
+    ModSystem& modSystem = m_world.GetModSystem();
+    // Dynamic references (0xFF prefix) carry the reserved mod id and cannot be named by a peer.
+    if (!modSystem.GetServerModId(pTarget->formID, request.Target) || request.Target.ModId == UINT32_MAX)
+    {
+        spdlog::info("environmental_hit not sent: target {:08X} has no persistent server id", aTargetId);
+        return;
+    }
+
+    TESObjectCELL* pCell = pTarget->GetParentCellEx();
+    if (!pCell || !modSystem.GetServerModId(pCell->formID, request.CellId))
+    {
+        spdlog::info("environmental_hit not sent: target {:08X} has no persistent cell", aTargetId);
+        return;
+    }
+
+    const auto view = m_world.view<FormIdComponent>();
+    const auto pEntity = std::find_if(std::begin(view), std::end(view), [id = pAttacker->formID, view](entt::entity entity) { return view.get<FormIdComponent>(entity).Id == id; });
+    if (pEntity == std::end(view))
+    {
+        spdlog::info("environmental_hit not sent: attacker {:08X} has no entity", acRoot.Attacker);
+        return;
+    }
+    const std::optional<uint32_t> cAttackerServerId = Utils::GetServerId(*pEntity);
+    if (!cAttackerServerId.has_value())
+    {
+        spdlog::info("environmental_hit not sent: attacker {:08X} has no server id", acRoot.Attacker);
+        return;
+    }
+
+    request.AttackerId = cAttackerServerId.value();
+    if (acRoot.Source != 0)
+        modSystem.GetServerModId(acRoot.Source, request.Source);
+    if (acRoot.Projectile != 0)
+        modSystem.GetServerModId(acRoot.Projectile, request.Projectile);
+    request.Flags = acRoot.Flags;
+
+    spdlog::info("environmental_hit send target={:08X} attacker={:08X} server_attacker={:X} source={:08X} projectile={:08X} stage={}", pTarget->formID,
+                 pAttacker->formID, request.AttackerId, acRoot.Source, acRoot.Projectile, pTarget->GetCurrentDestructionStage());
+    m_transport.Send(request);
+}
+
+void ObjectService::OnEnvironmentalHitNotify(const NotifyEnvironmentalHit& acMessage) noexcept
+{
+    ModSystem& modSystem = m_world.GetModSystem();
+
+    Actor* pAttacker = Utils::GetByServerId<Actor>(acMessage.AttackerId);
+    if (!pAttacker || !pAttacker->GetExtension() || !pAttacker->GetExtension()->IsRemote())
+    {
+        spdlog::warn("environmental_hit ignored: attacker server id {:X} is not a remote actor on this client", acMessage.AttackerId);
+        return;
+    }
+
+    const uint32_t cTargetId = modSystem.GetGameId(acMessage.Target);
+    auto* pTarget = cTargetId != 0 ? Cast<TESObjectREFR>(TESForm::GetById(cTargetId)) : nullptr;
+    if (!pTarget || pTarget->formType == Actor::Type)
+    {
+        spdlog::warn("environmental_hit ignored: target {:x}:{:x} is not a world object on this client", acMessage.Target.ModId, acMessage.Target.BaseId);
+        return;
+    }
+
+    // The target must be loaded in the cell this client occupies, otherwise the replay would run against unloaded state.
+    const PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    TESObjectCELL* pCell = pTarget->GetParentCellEx();
+    if (!pPlayer || !pCell || pCell != pPlayer->GetParentCellEx())
+    {
+        spdlog::info("environmental_hit ignored: target {:08X} is not in the player's cell", pTarget->formID);
+        return;
+    }
+
+    // A native hit on this client (the replica of a relayed arrow, or a second shooter) already drives the local chain.
+    const uint64_t cNow = SteadyNowMs();
+    if (m_nativeHits.WasRecent(pTarget->formID, cNow, EnvironmentalHit::kNativeHitSettleMs))
+    {
+        spdlog::info("environmental_hit skipped: target {:08X} was hit natively on this client a moment ago", pTarget->formID);
+        return;
+    }
+    if (m_replayedTargets.WasRecent(pTarget->formID, cNow, EnvironmentalHit::kTargetCooldownMs))
+    {
+        spdlog::info("environmental_hit skipped: target {:08X} was already replayed", pTarget->formID);
+        return;
+    }
+
+    // Idempotence: a root is replayed only onto an intact target. A target that already advanced was reached by its own
+    // chain or by an earlier replay.
+    const int32_t cStage = pTarget->GetCurrentDestructionStage();
+    if (!EnvironmentalHit::IsIntactStage(cStage))
+    {
+        spdlog::info("environmental_hit skipped: target {:08X} already at stage {}", pTarget->formID, cStage);
+        return;
+    }
+
+    TESHitEvent hit{};
+    hit.hit = pTarget;
+    hit.hitter = pAttacker;
+    hit.SourceFormId = ResolveRelayedForm(modSystem, acMessage.Source, false);
+    hit.ProjectileFormId = ResolveRelayedForm(modSystem, acMessage.Projectile, true);
+    hit.Flags = EnvironmentalHit::SanitizeFlags(acMessage.Flags);
+
+    spdlog::info("environmental_hit replay target={:08X} attacker={:08X} source={:08X} projectile={:08X} stage={}", pTarget->formID, pAttacker->formID,
+                 hit.SourceFormId, hit.ProjectileFormId, cStage);
+
+    // A second relay of the same root (retransmission, two reporters) must find the target marked.
+    m_replayedTargets.Note(pTarget->formID, cNow);
+
+    // Both references are held by this scope for the whole synchronous dispatch; the scripts attached to the target run
+    // as they would for a native hit, with the remote actor as the aggressor, and the chain that follows is local.
+    {
+        const ScopedReplayFlag cReplaying;
+        EventDispatcherManager::Get()->SendHitEvent(hit);
+    }
+}
+#else
+BSTEventResult ObjectService::OnEvent(const TESHitEvent*, const EventDispatcher<TESHitEvent>*)
+{
+    return BSTEventResult::kOk;
+}
+
+BSTEventResult ObjectService::OnEvent(const TESDestructionStageChangedEvent*, const EventDispatcher<TESDestructionStageChangedEvent>*)
+{
+    return BSTEventResult::kOk;
+}
+
+void ObjectService::OnEnvironmentalHit(uint32_t, uint32_t, uint32_t, uint32_t, uint8_t, uint64_t) noexcept
+{
+}
+
+void ObjectService::OnDestructionStage(uint32_t, uint64_t) noexcept
+{
+}
+
+void ObjectService::ReportEnvironmentalHit(uint32_t, const PendingRoot&) noexcept
+{
+}
+
+void ObjectService::OnEnvironmentalHitNotify(const NotifyEnvironmentalHit&) noexcept
+{
+}
+#endif

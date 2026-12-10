@@ -10,6 +10,8 @@
 // v5: causal inventory corrections and application receipts.
 // v6: application receipts identify the exact admitted inventory revision.
 // v7 (ADR-0017): atomic two-endpoint inventory transfers, observer fanout, and cross-session recovery tokens.
+// v7 + kCapEnvironmentalHit (RQ/STAB-030): replication of the root hit of an environmental destruction chain. Additive:
+// the two new opcodes are appended and only exchanged between peers that both advertise the bit.
 inline constexpr uint32_t kProtocolVersion = 7;
 
 // Capability bits. A sender may use a feature only if the peer advertised the bit (ADR-0012 phase (c) rule).
@@ -24,11 +26,13 @@ inline constexpr uint64_t kCapCausalInventoryCorrection = 1ull << 4;
 inline constexpr uint64_t kCapInventoryCorrectionRevision = 1ull << 5;
 // Complete v7 atomic inventory transfer contract (ADR-0017). Requires snapshot recovery + causal correction + revisions.
 inline constexpr uint64_t kCapInventoryTransfer = 1ull << 6;
+// Root hit of an environmental destruction chain (EnvironmentalHitRequest / NotifyEnvironmentalHit).
+inline constexpr uint64_t kCapEnvironmentalHit = 1ull << 7;
 inline constexpr uint64_t kInventoryTransferPrerequisites =
     kCapInventorySnapshotRecovery | kCapCausalInventoryCorrection | kCapInventoryCorrectionRevision;
 inline constexpr uint64_t kProtocolCapabilities =
     kCapServerShutdownNotice | kCapOwnershipEpochEvents | kCapInventorySnapshotRecovery | kCapMovementOwnershipEpoch |
-    kCapCausalInventoryCorrection | kCapInventoryCorrectionRevision | kCapInventoryTransfer;
+    kCapCausalInventoryCorrection | kCapInventoryCorrectionRevision | kCapInventoryTransfer | kCapEnvironmentalHit;
 
 namespace Protocol
 {

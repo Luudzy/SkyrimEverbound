@@ -5,6 +5,8 @@
 
 enum class FormType : uint8_t
 {
+    Enchantment = 21,
+    Spell = 22,
     Armor = 26,
     Book = 27,
     Container = 28,
@@ -15,6 +17,7 @@ enum class FormType : uint8_t
     Npc = 43,
     LeveledCharacter = 44,
     Alchemy = 46,
+    Projectile = 50,
     LeveledItem = 53,
     Character = 62,
     QuestItem = 77,

@@ -290,7 +290,10 @@ TEST_CASE("Handshake carries protocol version and tolerates legacy peers", "[pro
 
     SECTION("legacy packet (the two trailing varints removed) decodes as protocol 0")
     {
-        ViewBuffer view(const_cast<uint8_t*>(full.GetData()), total - 2);
+        // Both trailing fields are varints. The capability set grew past 7 bits (kCapEnvironmentalHit), so its width is computed.
+        const auto varintBytes = [](uint64_t aValue) { size_t bytes = 1; while (aValue >= 0x80) { aValue >>= 7; ++bytes; } return bytes; };
+        const size_t trailing = varintBytes(kProtocolVersion) + varintBytes(kProtocolCapabilities);
+        ViewBuffer view(const_cast<uint8_t*>(full.GetData()), total - trailing);
         Buffer::Reader reader(&view);
         auto decoded = CastUnique<AuthenticationRequest>(factory.Extract(reader));
         REQUIRE(decoded);

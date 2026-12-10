@@ -33,7 +33,23 @@ void InternalPushEvent(void* apEventDispatcher, void* apEvent) noexcept
 
     TiltedPhoques::ThisCall(s_pushEvent, apEventDispatcher, apEvent);
 }
+void InternalSendHitEvent(void* apEventDispatcher, void* apEvent) noexcept
+{
+    TP_THIS_FUNCTION(TSendHitEvent, void, void, void* apEvent);
+
+    // BSTEventSource<TESHitEvent>::SendEvent, verified on 1.7.104.0: the projectile impact publisher (ID 43849) builds
+    // the event on its stack with both references retained and calls this function with the dispatcher at manager
+    // offset 0x5D8.
+    POINTER_SKYRIMSE(TSendHitEvent, s_sendHitEvent, 38668);
+
+    TiltedPhoques::ThisCall(s_sendHitEvent, apEventDispatcher, apEvent);
+}
 } // namespace details
+
+void EventDispatcherManager::SendHitEvent(const TESHitEvent& acEvent) noexcept
+{
+    details::InternalSendHitEvent(reinterpret_cast<void*>(&hitEvent), const_cast<TESHitEvent*>(&acEvent));
+}
 
 EventDispatcherManager* EventDispatcherManager::Get() noexcept
 {

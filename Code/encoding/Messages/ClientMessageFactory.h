@@ -21,6 +21,7 @@
 #include <Messages/RequestActorMaxValueChanges.h>
 #include <Messages/RequestHealthChangeBroadcast.h>
 #include <Messages/ActivateRequest.h>
+#include <Messages/EnvironmentalHitRequest.h>
 #include <Messages/LockChangeRequest.h>
 #include <Messages/AssignObjectsRequest.h>
 #include <Messages/RequestDeathStateChange.h>
@@ -75,7 +76,7 @@ struct ClientMessageFactory
             RequestOwnershipTransfer, RequestOwnershipClaim, RequestObjectInventoryChanges, SpellCastRequest, ProjectileLaunchRequest, InterruptCastRequest, AddTargetRequest, ScriptAnimationRequest, DrawWeaponRequest, MountRequest, NewPackageRequest, RequestRespawn, SyncExperienceRequest,
             RequestEquipmentChanges, SendChatMessageRequest, TeleportCommandRequest, PlayerRespawnRequest, DialogueRequest, SubtitleRequest, PlayerDialogueRequest, PlayerLevelRequest, TeleportRequest, RequestPlayerHealthUpdate, RequestWeatherChange, RequestCurrentWeather, RequestSetWaypoint,
             RequestRemoveWaypoint, RemoveSpellRequest, SetTimeCommandRequest, RequestActionEvents, RequestInventorySnapshot, InventoryCorrectionApplied, RequestInventoryTransfer, InventoryTransferApplied,
-            RequestInventoryTransferRecovery>;
+            RequestInventoryTransferRecovery, EnvironmentalHitRequest>;
 
         return s_visitor(std::forward<T>(func));
     }

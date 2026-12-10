@@ -615,6 +615,15 @@ TESObjectREFR::OpenState TESObjectREFR::GetOpenState() noexcept
     return s_pGetOpenState(this);
 }
 
+int32_t TESObjectREFR::GetCurrentDestructionStage() noexcept
+{
+    using ObjectReference = TESObjectREFR;
+
+    PAPYRUS_FUNCTION(int32_t, ObjectReference, GetCurrentDestructionStage);
+
+    return s_pGetCurrentDestructionStage(this);
+}
+
 ExtraContainerChanges::Data* TESObjectREFR::GetContainerChanges() const noexcept
 {
     TP_THIS_FUNCTION(TGetContainterChanges, ExtraContainerChanges::Data*, const TESObjectREFR);
