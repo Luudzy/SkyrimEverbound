@@ -42,6 +42,11 @@ jobs:
       - name: Confirm the exact source identity
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          # The Foundation release tag "1.0" (no "v") now precedes this commit, so git describe yields "1.0-11-g...", a form that
+          # neither the established embedded-version convention (vX.Y.Z-N-g<sha>, as in every earlier candidate) nor
+          # testlab/scripts/verify_build_identity.py recognises. Drop that single tag from this throwaway checkout only; the tag on
+          # origin is untouched.
+          if git rev-parse -q --verify refs/tags/1.0 > /dev/null; then git tag -d 1.0; fi
           echo "EXPECTED_DESCRIBE=$(git describe --tags --always)" >> "$GITHUB_ENV"
           git diff --quiet HEAD || { echo "tracked files differ from the pinned commit" >&2; exit 1; }
           mkdir -p package-verification
