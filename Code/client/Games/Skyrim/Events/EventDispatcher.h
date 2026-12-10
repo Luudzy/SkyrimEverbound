@@ -80,7 +80,15 @@ struct TESDeathEvent
 
 struct TESDestructionStageChangedEvent
 {
+    // Skyrim 1.7.104.0: Address Library 14158 constructs this record for dispatcher 14204.
+    TESObjectREFR* pReference;
+    uint32_t OldStage;
+    uint32_t CurrentStage;
 };
+static_assert(sizeof(TESDestructionStageChangedEvent) == 0x10);
+static_assert(offsetof(TESDestructionStageChangedEvent, pReference) == 0x0);
+static_assert(offsetof(TESDestructionStageChangedEvent, OldStage) == 0x8);
+static_assert(offsetof(TESDestructionStageChangedEvent, CurrentStage) == 0xC);
 
 struct TESEnterBleedoutEvent
 {
@@ -362,6 +370,7 @@ struct EventDispatcherManager
 static_assert(sizeof(EventDispatcherManager) == 4752);
 static_assert(offsetof(EventDispatcherManager, activateEvent) == 88);
 static_assert(offsetof(EventDispatcherManager, deathEvent) == 880);
+static_assert(offsetof(EventDispatcherManager, destructionStageChangedEventDispatcher) == 0x3C8);
 static_assert(offsetof(EventDispatcherManager, lockChangedEvent) == 1760);
 static_assert(offsetof(EventDispatcherManager, furnitureEvent) == 1320);
 static_assert(offsetof(EventDispatcherManager, resetEvent) == 2904);

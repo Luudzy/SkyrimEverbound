@@ -7,6 +7,7 @@
 #include <WindowsHook.hpp>
 
 #include <World.h>
+#include <EngineBridge/EnvironmentTrace.h>
 
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/rotating_file_sink.h>
@@ -114,6 +115,9 @@ void* TiltedOnlineApp::GetMainAddress() const
 bool TiltedOnlineApp::BeginMain()
 {
     World::Create();
+#if (!IS_MASTER) && !defined(TP_SKYRIM_1_6_1170)
+    EngineBridge::EnvironmentTrace::Start();
+#endif
     World::Get().ctx().at<DiscordService>().Init();
     World::Get().ctx().emplace<RenderSystemD3D11>(World::Get().ctx().at<OverlayService>(), World::Get().ctx().at<ImguiService>());
 
@@ -126,6 +130,9 @@ bool TiltedOnlineApp::BeginMain()
 
 bool TiltedOnlineApp::EndMain()
 {
+#if (!IS_MASTER) && !defined(TP_SKYRIM_1_6_1170)
+    EngineBridge::EnvironmentTrace::Stop();
+#endif
     UninstallHooks();
     if (m_pDevice)
         m_pDevice->Release();

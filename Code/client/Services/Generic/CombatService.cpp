@@ -10,6 +10,7 @@
 
 #include <Systems/ModSystem.h>
 #include <EngineBridge/ActorBindingTracker.h>
+#include <EngineBridge/EnvironmentTrace.h>
 #include <World.h>
 #include <cmath>
 
@@ -46,6 +47,16 @@ void CombatService::OnProjectileLaunchedEvent(const ProjectileLaunchedEvent& acE
     uint32_t shooterFormId = acEvent.ShooterID;
     auto view = m_world.view<FormIdComponent, LocalComponent>();
     const auto shooterEntityIt = std::find_if(std::begin(view), std::end(view), [shooterFormId, view](entt::entity entity) { return view.get<FormIdComponent>(entity).Id == shooterFormId; });
+
+#if (!IS_MASTER) && !defined(TP_SKYRIM_1_6_1170)
+    if (EngineBridge::EnvironmentTrace::IsEnabled() && acEvent.ParentCellID == EngineBridge::EnvironmentTrace::kBleakFallsCell)
+    {
+        spdlog::info("environment_trace launch_local cell={:08X} source={:08X} projectile={:08X} weapon={:08X} ammo={:08X} "
+                     "origin=({:.2f},{:.2f},{:.2f}) has_local_binding={}",
+                     acEvent.ParentCellID, shooterFormId, acEvent.ProjectileBaseID, acEvent.WeaponID, acEvent.AmmoID,
+                     acEvent.Origin.x, acEvent.Origin.y, acEvent.Origin.z, shooterEntityIt != std::end(view));
+    }
+#endif
 
     if (shooterEntityIt == std::end(view))
         return;
@@ -156,6 +167,16 @@ void CombatService::OnNotifyProjectileLaunch(const NotifyProjectileLaunch& acMes
 
             BSPointerHandle<Projectile> result;
             Projectile::Launch(&result, launchData);
+#if (!IS_MASTER) && !defined(TP_SKYRIM_1_6_1170)
+            if (EngineBridge::EnvironmentTrace::IsEnabled() &&
+                pParentCell->formID == EngineBridge::EnvironmentTrace::kBleakFallsCell)
+            {
+                spdlog::info("environment_trace launch_remote cell={:08X} source_server={:08X} projectile={:08X} "
+                             "weapon={:08X} ammo={:08X} origin=({:.2f},{:.2f},{:.2f}) created={}",
+                             pParentCell->formID, acMessage.ShooterID, pProjectileBase->formID, cFromWeaponId, cFromAmmoId,
+                             acMessage.OriginX, acMessage.OriginY, acMessage.OriginZ, static_cast<bool>(result));
+            }
+#endif
         });
 }
 
