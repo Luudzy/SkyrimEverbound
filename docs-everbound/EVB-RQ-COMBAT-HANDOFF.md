@@ -115,6 +115,10 @@ In Skyrim 1.7.104.0 the hit publisher at Address Library ID 43849 retains target
 Independent recheck of the retrospective bow classification was **APPROVED WITH NOTES**. Client assignment cookies 18 (P1) and 1B (P2) tie placed ref 39FE4 to server actor 37. P1 spawn and binding records tie FF000859 to server actor 1F and owner 2. The hit order varies between clients. Launch identity, attacker and weapon support the paired controlled observations. This record leaves cross-client packet timing and individual projectile-instance identity open.
 
 
+## STAB-030 root-hit replication (10/12/2026)
+
+Production candidate `b0be214c` replicates the root hit of an environmental chain (capability bit 7, opcodes 0x39/0x3C, peers replay a hit with the remote actor as aggressor onto an intact target). Critic APPROVED WITH NOTES after four rounds; TPTests green; native validation NOT RUN (three INCONCLUSIVE_PREFLIGHT lab runs). Reconnect, late join and cell return are not covered. Details, limitations and the certification checklist: `docs-everbound/EVB-RQ-STAB030-ROOT-HIT.md`.
+
 ## Status
 
 No speculative change to authority, no production correction or new candidate from this recovery. The controlled Witchmist Grove runs covered two natural necromancers. Remaining coverage includes longer free-play sessions, target switches, power attacks, confirmed player bow hits, continuous-input Flames and concurrent combat effects. All mutations in future tests must stay inside the isolated lab. Recovery keeps 22e1cfb and the reviewed/rejected diagnostic history intact.
